@@ -1,0 +1,10 @@
+{
+  "subagents": {
+    "agentOverrides": {
+      "worker": {
+        "model": "ark-plan/deepseek-v4-flash-260801",
+        "thinking": "high"
+      }
+    }
+  }
+}

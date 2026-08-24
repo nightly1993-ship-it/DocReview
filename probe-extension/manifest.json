@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "DocReview OA Probe",
+  "version": "0.1.0",
+  "description": "Read-only probe for inspecting OA editor frames and text access.",
+  "permissions": ["activeTab", "scripting", "clipboardWrite"],
+  "host_permissions": ["<all_urls>"],
+  "action": {
+    "default_title": "DocReview OA Probe",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,111 @@
+# Agent 工作规则与文档路由
+
+## 1. 默认读取：只读最小集合
+
+每个任务开始时只读：
+
+1. `PROJECT.md`；
+2. 当前 Task Card；
+3. 相关代码和测试。
+
+只有命中下表时才增加文档：
+
+| 任务类型 | 额外读取 |
+|---|---|
+| 跨模块设计、目录或依赖方向 | `docs/architecture/overview.md` |
+| 模型、Gateway、Provider、网络载荷 | `docs/adr/ADR-001-model-gateway.md` |
+| MAIN world、WPS 写入、用户确认、回滚 | `docs/adr/ADR-002-trusted-wps-write.md` |
+| Session、竞态、取消、MV3 Worker、storage | `docs/adr/ADR-003-runtime-session-lifecycle.md` |
+| 声称某项 WPS 能力“已验证” | `docs/evidence/poc.md` |
+| 评估未批准的新依赖、替换既有选型或核对许可证 | `docs/research/open-source-summary.md` |
+| 实现已有 Contract/Schema | 只读该 Contract，不读其他 Contract |
+| 追溯旧决策或解释历史冲突 | `docs/archive/` 中相关文件 |
+
+**禁止默认读取 `docs/archive/`、完整研究报告、全部 ADR、全部 Contract。**
+
+## 2. 文档职责
+
+- `PROJECT.md`：当前产品范围、版本路线、安全不变量、当前里程碑和主要风险；每个任务必读。
+- `AGENTS.md`：读取路由、工作流、停止条件；不存产品需求细节。
+- `docs/architecture/overview.md`：稳定模块边界和数据流；只在跨模块任务读取。
+- `docs/adr/`：一份文件只记录一个已接受决策；按主题读取。
+- `docs/contracts/`：代码级类型、状态机、消息和错误协议；随对应里程碑创建。
+- `docs/evidence/poc.md`：已验证/未验证事实；不定义产品范围或排期。
+- `docs/research/open-source-summary.md`：只在重新选型时读取；已批准的 WXT/React/TypeScript 基线不需要重复调研。
+- `docs/archive/`：历史追溯；不参与日常实现决策。
+
+冲突顺序：当前用户决定 → `PROJECT.md` → 当前 Task Card → 相关 ADR/Contract → 代码和测试 → PoC 证据。历史归档不能覆盖当前基线。
+
+## 3. 工作流
+
+### 普通任务
+
+```text
+主 Agent → 修改 → 相关检查 → 查看最终差异
+```
+
+### 中风险任务
+
+```text
+Planner → 单一 Worker → Fresh Reviewer → 单一 Worker 修复
+```
+
+### 高风险任务
+
+```text
+Planner
+→ 仅在证据缺口存在时使用 Scout/Researcher
+→ 单一 Worker
+→ Fresh Reviewer
+→ 涉及写入、信任边界或凭据时增加 Security Reviewer
+→ 用户在真实 OA 测试文档/副本中验收
+```
+
+同一工作区同一时间只有一个 Writer。Oracle 仅用于架构/ADR 改变、重大重构或难以逆转的决策。
+
+### 子代理交接与验收
+
+- 一个任务只建立一个顶层 `workflowScript`；并行审查在该脚本内用 `runs.all`，写入和修复始终串行。
+- 长工作流应在主会话上下文稳定时启动；活动期间不主动 reload、切换或替换会话。若已接近压缩阈值，先完成 Compaction 再启动。
+- 编码和修复统一使用 `worker`，项目模型覆盖以 `.pi/settings.json` 为准；其他角色继承当前主会话模型与思考强度。
+- 内置 `reviewer` 按只读角色使用，不要求其运行没有权限的 shell 命令。Reviewer 固定区分 `codeVerdict: PASS | BLOCKED`、`blockingFindings`、`advisoryFindings`、`evidenceLimits` 和 `residualRisks`。
+- 安装、lint、typecheck、test、build 和 Git 证据由 Worker 后的 Host Gate 或主 Agent 重新执行；不得把他人报告冒充为 Reviewer 的独立命令证据。
+- 只有存在已确认的阻塞发现时才启动单一修复 Worker；修复后再进行一次 Fresh Reviewer 静态验收。预期内的工具能力限制写入 `evidenceLimits`，不触发 supervisor 决策。
+- `contact_supervisor` 只用于范围、产品、安全或不可逆决策；已由 Task Card 决定的验收责任不得再次上抛。
+- 异步启动后立即记录 workflow run ID；Fleet 是会话级视图，跨会话以 run ID 查询，不以空 Fleet 推断任务已停止。
+- Worker 默认预留至少 30 个 assistant turns；Reviewer 使用较小预算。父 Agent 负责最终文件清单、状态文档和完成结论。
+
+## 4. Task Card
+
+```text
+目标：
+范围：
+非目标：
+允许修改：
+安全不变量：
+验收标准：
+必须运行的测试：
+```
+
+复杂任务才增加背景、ADR、真实环境验收和停止条件。
+
+## 5. 必须停止并询问
+
+- 改变 `PROJECT.md` 的版本范围；
+- 增加供应商、数据目的地、host permission 或生产依赖；
+- 改变 MAIN world、WPS 写入、自动重试或恢复行为；
+- 持久化正文、上下文、模型原始响应或长期凭据；
+- 提前实现多模型、长文分段或版式写入；
+- 真实 OA 行为与相关 ADR/Contract 或 PoC 证据不一致。
+
+当前探针修正前不得运行“可逆替换测试”。代理不得执行 OA 保存、提交或正式流程流转。
+
+## 6. 完成标准
+
+- Task Card 范围内实现完成；
+- 指定检查通过；
+- 查看实际修改文件；
+- 无未批准权限、依赖、网络目的地或日志变化；
+- 只同步被本任务影响的 ADR/Contract；
+- 记录残余风险；
+- 高风险功能由用户完成真实 OA 验收。
