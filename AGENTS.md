@@ -40,42 +40,50 @@
 
 ## 3. 工作流
 
-### 普通任务
+### 低风险任务
 
 ```text
-主 Agent → 修改 → 相关检查 → 查看最终差异
+主 Agent 规划 → 单一 Worker 编码 → 主 Agent 审查、运行检查并查看最终差异
 ```
+
+纯文档、状态或元数据更新可由主 Agent 直接完成；产品代码、测试和修复默认交给 Worker。
 
 ### 中风险任务
 
 ```text
-Planner → 单一 Worker → Fresh Reviewer → 单一 Worker 修复
+主 Agent 规划 → 单一 Worker → 一个 Fresh Reviewer
+→ 仅在存在阻塞发现时使用单一 Worker 修复
+→ 主 Agent 复核修复并运行最终验收
 ```
 
 ### 高风险任务
 
 ```text
-Planner
+主 Agent 规划
 → 仅在证据缺口存在时使用 Scout/Researcher
 → 单一 Worker
 → Fresh Reviewer
 → 涉及写入、信任边界或凭据时增加 Security Reviewer
+→ 单一 Worker 修复
+→ Fresh Reviewer 复核修复
+→ 主 Agent 运行最终验收
 → 用户在真实 OA 测试文档/副本中验收
 ```
 
-同一工作区同一时间只有一个 Writer。Oracle 仅用于架构/ADR 改变、重大重构或难以逆转的决策。
+同一工作区同一时间只有一个 Writer。独立 Planner/Oracle 仅用于架构或 ADR 改变、重大重构、需求明显歧义或难以逆转的决策；其他任务由主 Agent 规划。
 
 ### 子代理交接与验收
 
-- 一个任务只建立一个顶层 `workflowScript`；并行审查在该脚本内用 `runs.all`，写入和修复始终串行。
+- 只有一个子任务时使用单一 agent 调用；多阶段或并行任务只建立一个顶层 `workflowScript`，并行审查在该脚本内用 `runs.all`，不得再为其子步骤发起第二个顶层编排。
 - 长工作流应在主会话上下文稳定时启动；活动期间不主动 reload、切换或替换会话。若已接近压缩阈值，先完成 Compaction 再启动。
 - 编码和修复统一使用 `worker`，项目模型覆盖以 `.pi/settings.json` 为准；其他角色继承当前主会话模型与思考强度。
-- 内置 `reviewer` 按只读角色使用，不要求其运行没有权限的 shell 命令。Reviewer 固定区分 `codeVerdict: PASS | BLOCKED`、`blockingFindings`、`advisoryFindings`、`evidenceLimits` 和 `residualRisks`。
+- Fresh Reviewer 按风险启用：低风险默认不用，中风险一个，高风险按信任边界增加 Security Reviewer。Reviewer 只读 Git diff、Task Card 和命名代码接缝，不默认加载全仓库。
+- 内置 `reviewer` 不运行其权限之外的 shell 命令，并用精简结构返回 `codeVerdict: PASS | BLOCKED`、`blockingFindings`、`advisoryFindings`、`evidenceLimits` 和 `residualRisks`。
 - 安装、lint、typecheck、test、build 和 Git 证据由 Worker 后的 Host Gate 或主 Agent 重新执行；不得把他人报告冒充为 Reviewer 的独立命令证据。
-- 只有存在已确认的阻塞发现时才启动单一修复 Worker；修复后再进行一次 Fresh Reviewer 静态验收。预期内的工具能力限制写入 `evidenceLimits`，不触发 supervisor 决策。
+- 只有存在已确认的阻塞发现时才启动单一修复 Worker。中风险修复由主 Agent 定向复核；高风险修复再交 Fresh Reviewer 复核。预期内的工具能力限制写入 `evidenceLimits`，不触发 supervisor 决策。
 - `contact_supervisor` 只用于范围、产品、安全或不可逆决策；已由 Task Card 决定的验收责任不得再次上抛。
 - 异步启动后立即记录 workflow run ID；Fleet 是会话级视图，跨会话以 run ID 查询，不以空 Fleet 推断任务已停止。
-- Worker 默认预留至少 30 个 assistant turns；Reviewer 使用较小预算。父 Agent 负责最终文件清单、状态文档和完成结论。
+- 默认调用预算：Worker `maxTurns: 30, graceTurns: 5`；Planner/Reviewer `maxTurns: 12, graceTurns: 2`。父 Agent 负责最终文件清单、状态文档和完成结论。
 
 ## 4. Task Card
 

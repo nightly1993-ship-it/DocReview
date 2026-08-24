@@ -2,6 +2,18 @@
 
 本文件只记录跨会话继续开发所需的工程状态与交接信息，不替代 `PROJECT.md`、Task Card、ADR 或 Contract。按时间倒序追加；不得记录 OA 正文、模型原始响应、Cookie、API Key 或其他凭据。
 
+## 2026-08-24 17:02 +0800
+
+用户确认采用节省上下文的风险分级工作流：
+
+- 主 Agent 默认承担规划；独立 Planner/Oracle 只用于架构/ADR、重大重构、明显歧义或难以逆转的决定；
+- 产品代码、测试和修复交给 Worker；纯文档、状态或元数据可由主 Agent 直接修改；
+- 低风险不启用 Reviewer；中风险使用一个 Fresh Reviewer；高风险按信任边界增加 Security Reviewer，并在修复后进行 Fresh Reviewer 复核；
+- Reviewer 只读 Git diff、Task Card 和命名代码接缝，返回精简结构；命令验收由 Host Gate 或主 Agent 执行；
+- 默认预算：Worker `maxTurns: 30, graceTurns: 5`；Planner/Reviewer `maxTurns: 12, graceTurns: 2`。
+
+该决定已同步到 `AGENTS.md`；未改变产品范围、权限、依赖、网络目的地或 M2 状态。
+
 ## 2026-08-24 16:53 +0800
 
 ### 续接快照
