@@ -19,6 +19,7 @@
 | 声称某项 WPS 能力“已验证” | `docs/evidence/poc.md` |
 | 评估未批准的新依赖、替换既有选型或核对许可证 | `docs/research/open-source-summary.md` |
 | 实现已有 Contract/Schema | 只读该 Contract，不读其他 Contract |
+| 跨会话恢复、继续历史工作 | `docs/project-log.md`（只读最新一条；不替代当前 Task Card） |
 | 追溯旧决策或解释历史冲突 | `docs/archive/` 中相关文件 |
 
 **禁止默认读取 `docs/archive/`、完整研究报告、全部 ADR、全部 Contract。**
@@ -26,6 +27,7 @@
 ## 2. 文档职责
 
 - `PROJECT.md`：当前产品范围、版本路线、安全不变量、当前里程碑和主要风险；每个任务必读。
+- `docs/project-log.md`：跨会话续接所需的最新工程快照；只在恢复工作时读，不存产品需求、OA 正文、模型原始响应或凭据。
 - `AGENTS.md`：读取路由、工作流、停止条件；不存产品需求细节。
 - `docs/architecture/overview.md`：稳定模块边界和数据流；只在跨模块任务读取。
 - `docs/adr/`：一份文件只记录一个已接受决策；按主题读取。
