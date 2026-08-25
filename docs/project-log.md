@@ -2,6 +2,55 @@
 
 本文件只记录跨会话继续开发所需的工程状态与交接信息，不替代 `PROJECT.md`、Task Card、ADR 或 Contract。按时间倒序追加；不得记录 OA 正文、模型原始响应、Cookie、API Key 或其他凭据。
 
+## 2026-08-25 10:42 +0800
+
+### M2 完成快照
+
+- 当前分支：`main`；本条日志与 M2 代码将作为同一个本地 baseline 提交；未 push；
+- 当前阶段：M2 WPS 只读与页面侧栏已完成，M3a 尚未开始；
+- 正式扩展 MAIN 只匹配用户批准的两个内网源，Isolated 只匹配 OA 顶层源；构建无 `permissions`、`host_permissions`、Background、WAR 或 `<all_urls>`；
+- 实现包含：固定 `Application.ActiveDocument.Content.Text` 只读路径、顶层 flat frame registry、全分支完成聚合、DocumentSession/fingerprint、普通 HTTP 下本地纯 TypeScript SHA-256 fallback、Shadow DOM 核稿开关与可收起侧栏；
+- Host Gate 最终通过：frozen install、lint、typecheck、20 个测试文件/284 项测试、build、Manifest verifier、`git diff --check`；项目依赖与 lockfile 未变化；
+- Fresh Reviewer 最终结论 PASS；命名正式源码无网络、storage、正文日志、WPS 写入、任意方法转发或探针写入复用；
+- 用户在真实 OA 专用测试文档完成验收：正式扩展成功只读显示短文档长度与有限预览；重载后无新扩展错误；默认收起开关、展开/收起、结果保留与侧栏头部可见性均正常；未编辑正文，未保存、提交或流转。
+
+残余风险：
+
+- 真实证据仍只覆盖短单段测试文档；中文多段、表格、分页、长文和复杂协作场景未验证；
+- allowlisted 页面可观察/干扰合法形状的页面消息；M2 无网络/写入，M3/M4 使用前必须 fresh reread + fingerprint；
+- 同 frame SPA 无事件切文档、renderer 崩溃无 `pagehide` 或静默跨源跳转可能无法即时检测；
+- 侧栏 safe-top 172px 针对当前 OA 桌面工具栏，OA 布局变化后可能需要重新校准；
+- 本轮子代理交接复盘与 exact 非阻塞唤醒订阅规则已写入 `AGENTS.md`，后续继续沿用。
+
+下一步：新建 M3a Task Card 后再开始 DeepSeek/Gateway 受限接入 Spike；未经用户批准不得新增供应商、网络目的地、生产依赖、权限或凭据处理。
+
+## 2026-08-24 20:06 +0800
+
+### 子代理调用复盘与固定规避
+
+本轮 M2 暴露的子代理不稳定主要来自编排方式，不是模型、容量或基础环境：
+
+- 单子任务被错误包装进 `workflowScript`，长 task 文本造成 JavaScript 解析失败；
+- Writer、Reviewer 和条件 Fix 串在一个长脚本内，放大了 stale extension context 与 continuation 未持久化问题；
+- 未先确认 `resumable` 就尝试恢复旧 child，遇到已清理的状态文件；
+- supervisor detach 后 child 结果可恢复，但顶层 workflow 按 `pi-subagents` 0.56 的 fail-closed 规则报告 continuation 失败；
+- 旧异步失败通知可能晚于新 run 启动，若不先查 run ID 会误报当前状态。
+
+已核验：`subagent doctor` 的 async、session、临时目录、supervisor channel 均正常；spawn budget 无限制；项目 Worker 模型覆盖有效；已安装和 npm 最新版本均为 `pi-subagents` 0.56.0。因此不升级包、不改模型配置，改为以下固定流程：
+
+1. 单一 Worker/Reviewer/Oracle 直接调用 `{ agent, task, async: true }`，不用 `workflowScript` 包装；
+2. 仅并行只读审查使用最小 `workflowScript` + `runs.all`，原始结果交由主 Agent 汇总；
+3. Writer → 主 Agent Host Gate → Fresh Reviewer → 主 Agent 决策 → 必要时单一 Fix Worker 分 wave 推进；
+4. 长 brief 放 Task Card 或直接 `task`；禁止未转义多行 JavaScript task、脚本内盲目 `JSON.parse` 和自动条件 Writer；
+5. 只有 `children.list`/`status` 明确为 `resumable` 才恢复，否则 Fresh Worker；
+6. supervisor handoff 按 child run ID 回复/等待；对用户报告运行状态前必须查询 exact run ID；
+7. 每个异步 direct run 启动后立即记录 exact run ID，并调用 `subagent_wait({ id, nonBlocking: true })` 建立持久唤醒订阅；普通完成通知只代表结果已展示，不代表主 Agent 已获得下一回合。唤醒后按 `status → 读取结果 → Host Gate/Reviewer/Todo` 推进；
+8. 若 exact 订阅仍只显示通知而不触发主 Agent 回合，记录 run/subscription ID，按 Pi Web host 唤醒问题处理；短任务可阻塞等待，用户“继续”作为人工兜底；
+9. 同一时间只有一个 Writer；安装、lint、typecheck、test、build 和 Git 证据继续由主 Agent执行；
+10. 浏览器加载、刷新和人工确认优先请用户操作。
+
+该复盘已同步到 `AGENTS.md`。M2 代码检查已通过 16 个测试文件、220 项测试和 Fresh Reviewer；真实 OA 最终只读验收仍待完成，不得据此把 M2 标记为已完成。
+
 ## 2026-08-24 17:02 +0800
 
 用户确认采用节省上下文的风险分级工作流：

@@ -1,0 +1,166 @@
+/* M2 核稿 UI styles. Loaded inside the Shadow DOM root (cssInjectionMode: 'ui'),
+ * so these styles are isolated from the OA page. */
+
+/* Collapsed launcher: a slim tab pinned to the right-middle edge so it does not
+ * block the OA page and does not overlap bottom-of-page OA controls. */
+.docreview-float-button {
+  position: fixed;
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  /* Page-max z-index, shared with the expanded panel and the Shadow UI host
+     (see src/ui/sidebar-layout.ts). Never exceeds browser chrome. */
+  z-index: 2147483647;
+  width: 40px;
+  box-sizing: border-box;
+  padding: 12px 4px;
+  border: 1px solid #d7deeb;
+  border-right: none;
+  border-radius: 10px 0 0 10px;
+  background: #ffffff;
+  color: #1769e0;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  cursor: pointer;
+  box-shadow: -4px 0 12px rgba(23, 32, 51, 0.08);
+  writing-mode: vertical-rl;
+}
+
+.docreview-float-button:hover {
+  background: #f0f5ff;
+}
+
+/* Vertical placement (top/bottom/max-height/min-height) and z-index of the
+   expanded panel are owned by expandedSidebarStyle() in
+   src/ui/sidebar-layout.ts so the safe-top offset is a single, testable
+   constant. Width/max-width/box-model stay here. */
+.docreview-sidebar {
+  position: fixed;
+  right: 0;
+  width: 300px;
+  max-width: 92vw;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+  color: #172033;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
+    'Microsoft YaHei', sans-serif;
+  font-size: 13px;
+  line-height: 1.6;
+  border-left: 1px solid #e3e8f0;
+  box-shadow: -6px 0 18px rgba(23, 32, 51, 0.08);
+}
+
+.docreview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px;
+  border-bottom: 1px solid #eef1f6;
+  background: #f7f9fc;
+}
+
+.docreview-title {
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.docreview-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.docreview-collapse {
+  border: 1px solid #d7deeb;
+  background: #ffffff;
+  color: #1769e0;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 4px;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+
+.docreview-close {
+  border: none;
+  background: transparent;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  color: #5d6679;
+  padding: 4px 6px;
+}
+
+.docreview-body {
+  flex: 1;
+  overflow: auto;
+  padding: 14px;
+}
+
+.docreview-status {
+  margin: 0 0 10px;
+}
+
+.docreview-reading {
+  color: #1769e0;
+}
+
+.docreview-ready {
+  color: #1a7f37;
+}
+
+.docreview-failed {
+  color: #c0392b;
+}
+
+.docreview-preview {
+  background: #f7f9fc;
+  border: 1px solid #eef1f6;
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.docreview-preview-label {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #5d6679;
+}
+
+.docreview-preview-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  color: #2b3550;
+}
+
+.docreview-footer {
+  padding: 12px 14px;
+  border-top: 1px solid #eef1f6;
+  background: #f7f9fc;
+}
+
+.docreview-footer button {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid #1769e0;
+  background: #1769e0;
+  color: #ffffff;
+  border-radius: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.docreview-note {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: #5d6679;
+}

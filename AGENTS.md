@@ -74,7 +74,11 @@
 
 ### 子代理交接与验收
 
-- 只有一个子任务时使用单一 agent 调用；多阶段或并行任务只建立一个顶层 `workflowScript`，并行审查在该脚本内用 `runs.all`，不得再为其子步骤发起第二个顶层编排。
+- 只有一个子任务时直接使用单一 agent 调用（`{ agent, task, async: true }`），不得再包一层 `workflowScript`。并行只读审查作为一个独立 wave，使用一个顶层 `workflowScript` + `runs.all`；Writer → Host Gate → Reviewer → Fix Worker 由主 Agent 分阶段推进，不放进一个长脚本自动串联。
+- `workflowScript` 只做简单、可静态检查的并行/编排：不嵌入未转义的多行 task 字符串，不在脚本内盲目 `JSON.parse` 子结果，也不根据错误字符串自动启动 Writer。长 brief 写入当前 Task Card 或直接放单一 agent 的 `task` 参数。
+- 恢复旧 child 前必须先通过 `children.list`/`status` 确认其明确标记为 `resumable`；状态文件缺失、continuation 未持久化或不可恢复时启动 Fresh Worker，不猜测恢复。
+- Oracle/Advisor 可能请求 supervisor 决策时优先单独运行；发生 detach 后按 child run ID 回复并等待，不把 child 已完成误报为顶层 workflow 成功。
+- 对用户声称“正在运行”前必须先查询对应 run ID 的 `status`；延迟到达的旧失败通知必须明确标注旧/new run ID，不能当作当前任务状态。
 - 长工作流应在主会话上下文稳定时启动；活动期间不主动 reload、切换或替换会话。若已接近压缩阈值，先完成 Compaction 再启动。
 - 编码和修复统一使用 `worker`，项目模型覆盖以 `.pi/settings.json` 为准；其他角色继承当前主会话模型与思考强度。
 - Fresh Reviewer 按风险启用：低风险默认不用，中风险一个，高风险按信任边界增加 Security Reviewer。Reviewer 只读 Git diff、Task Card 和命名代码接缝，不默认加载全仓库。
@@ -82,7 +86,8 @@
 - 安装、lint、typecheck、test、build 和 Git 证据由 Worker 后的 Host Gate 或主 Agent 重新执行；不得把他人报告冒充为 Reviewer 的独立命令证据。
 - 只有存在已确认的阻塞发现时才启动单一修复 Worker。中风险修复由主 Agent 定向复核；高风险修复再交 Fresh Reviewer 复核。预期内的工具能力限制写入 `evidenceLimits`，不触发 supervisor 决策。
 - `contact_supervisor` 只用于范围、产品、安全或不可逆决策；已由 Task Card 决定的验收责任不得再次上抛。
-- 异步启动后立即记录 workflow run ID；Fleet 是会话级视图，跨会话以 run ID 查询，不以空 Fleet 推断任务已停止。
+- 异步启动后立即记录 workflow/run ID，并对 exact run 调用 `subagent_wait({ id, nonBlocking: true })` 建立持久唤醒订阅；普通“Background task completed”卡片只表示结果已展示，不等于主 Agent 已获得并执行下一轮。被唤醒后先查 exact `status`、读取结果，再推进 Host Gate/Reviewer/Todo。
+- Fleet 是会话级视图，跨会话以 run ID 查询，不以空 Fleet 推断任务已停止；若 exact 唤醒订阅仍只展示通知而没有触发主 Agent 回合，记录 run/subscription ID，视为 Pi Web host 唤醒问题，短任务可改用阻塞 `subagent_wait`，并把用户“继续”作为人工兜底。
 - 默认调用预算：Worker `maxTurns: 30, graceTurns: 5`；Planner/Reviewer `maxTurns: 12, graceTurns: 2`。父 Agent 负责最终文件清单、状态文档和完成结论。
 
 ## 4. Task Card
