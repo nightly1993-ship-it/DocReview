@@ -2,6 +2,27 @@
 
 本文件只记录跨会话继续开发所需的工程状态与交接信息，不替代 `PROJECT.md`、Task Card、ADR 或 Contract。按时间倒序追加；不得记录 OA 正文、模型原始响应、Cookie、API Key 或其他凭据。
 
+## 2026-08-25 10:51 +0800
+
+### 下次续接点
+
+- 当前分支：`main`；M2 基线提交：`8a74d25 feat: complete M2 WPS read-only sidebar`；未 push；
+- 写入本条日志前工作树干净；M2 已完成，M3a 尚未开始；
+- M2 最终 Host Gate：frozen install、lint、typecheck、20 个测试文件/284 项测试、build、Manifest verifier、`git diff --check` 全部通过；
+- 用户真实 OA 验收通过：正式扩展可只读显示短测试文档长度与有限预览；无新扩展错误；默认收起开关、展开/收起、结果保留和侧栏头部可见性正常；未编辑、保存、提交或流转；
+- M2 子代理 mission 已关闭，没有运行中的子代理或后台工作流；
+- `AGENTS.md` 已固化直接单 child、分 wave Host Gate/Reviewer、exact run 状态核验和 `subagent_wait({ id, nonBlocking: true })` 唤醒订阅规则。
+
+下一阶段只做 M3a DeepSeek 受限接入 Spike。当前仅有口头计划，**尚未创建 M3a Task Card、未改代码、未联网、未增加权限/依赖/网络目的地、未配置或接收任何 API Key**。开始前必须由用户明确决定：
+
+1. Gateway 放本机还是公司服务器（当前建议先本机）；
+2. 允许的准确 Gateway 地址和端口；
+3. M3a 是否只使用人工无敏感测试文本（当前建议是）；
+4. 若需新增生产依赖、Background、Manifest 网络权限或其他网络目的地，逐项单独批准；
+5. DeepSeek API Key 只由用户在 Gateway 本地配置，不进入扩展、Git、项目日志或聊天。
+
+下次继续时：先读 `PROJECT.md`、本条最新日志，再根据用户决定新建 M3a Task Card；按路由读取 `docs/architecture/overview.md`、`docs/adr/ADR-001-model-gateway.md` 和 `docs/adr/ADR-003-runtime-session-lifecycle.md`。不要提前实现 M3b 产品 UI、真实 OA 正文发送、写入、长文分段或多模型。
+
 ## 2026-08-25 10:42 +0800
 
 ### M2 完成快照
