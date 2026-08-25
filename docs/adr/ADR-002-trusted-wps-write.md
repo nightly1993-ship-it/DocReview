@@ -1,6 +1,6 @@
 # ADR-002：可信 WPS 写入边界
 
-- **状态**：Accepted；M4 前必须形成可执行 Contract
+- **状态**：Accepted；M4 文本写入 Contract 见 `docs/contracts/M4-text-write.md`。版式写入不得复用本文的 Range 文本语义，须另立 Contract。
 - **何时读取**：MAIN world、WPS 写入、用户确认、Range 校验、恢复或 `uncertain`
 
 ## 信任边界
@@ -36,7 +36,7 @@ prepared → applying → verified
 6. 无法证明成功或安全恢复、frame reload、活动文档变化、返回丢失或恢复失败时进入 `uncertain`，锁死写入。
 7. 通用 Undo 不是一致性保证。
 
-V1.0 只允许正文、同段、纯文本短片段、唯一定位、文档未变化、非只读/非锁定场景。
+V1.0 只允许正文、同段、纯文本短片段、唯一定位、文档未变化、非只读/非锁定场景。GB/T 版式检查与写入属于 V1.3/V2.0，常驻 MAIN 仍不得增加 `APPLY_FORMAT`。
 
 ## PoC 限制
 

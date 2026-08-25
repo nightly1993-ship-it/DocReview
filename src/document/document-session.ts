@@ -125,6 +125,26 @@ export class DocumentSession {
     this.status = 'ready';
   }
 
+  /**
+   * Replaces the ready snapshot after a verified local write. Does not change
+   * the session id. Used so the next Accept can re-locate remaining issues
+   * against the new text without calling the model again.
+   */
+  async commitSnapshot(rawText: string): Promise<boolean> {
+    if (this.status !== 'ready') return false;
+    const normalized = normalizeLineEndings(rawText);
+    let fingerprint: string;
+    try {
+      fingerprint = await this.fingerprintText(rawText);
+    } catch {
+      return false;
+    }
+    this.rawText = rawText;
+    this.normalizedText = normalized.normalizedText;
+    this.fingerprint = fingerprint;
+    return true;
+  }
+
   /** Marks the read as failed. No-op unless the session is currently reading. */
   markFailed(errorCode: DocumentReadErrorCode): void {
     if (this.status !== 'reading') return;

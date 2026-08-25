@@ -3,12 +3,15 @@ import { describe, expect, it } from 'vitest';
 import {
   SIDEBAR_AVAILABLE_CUSTOM_PROPERTY,
   SIDEBAR_BOTTOM_CUSTOM_PROPERTY,
+  SIDEBAR_DEFAULT_WIDTH_PX,
   SIDEBAR_MAX_Z_INDEX,
   SIDEBAR_MIN_HEIGHT_PX,
   SIDEBAR_MIN_USABLE_HEIGHT_PX,
+  SIDEBAR_MIN_WIDTH_PX,
   SIDEBAR_SAFE_BOTTOM_GAP_PX,
   SIDEBAR_SAFE_TOP_PX,
   SIDEBAR_TOP_CUSTOM_PROPERTY,
+  clampSidebarWidth,
   expandedSidebarStyle,
   resolveExpandedSidebarLayout,
 } from '../../src/ui/sidebar-layout';
@@ -69,7 +72,17 @@ describe('sidebar layout contract (expanded panel)', () => {
     expect(style.minHeight).toBe(
       `min(120px, var(--docreview-sidebar-available))`,
     );
+    expect(style.width).toBe(`${SIDEBAR_DEFAULT_WIDTH_PX}px`);
   });
+
+  it('clamps drag width between the minimum and the viewport',
+    () => {
+      expect(clampSidebarWidth(1280, 200)).toBe(SIDEBAR_MIN_WIDTH_PX);
+      expect(clampSidebarWidth(1280, 500)).toBe(500);
+      expect(clampSidebarWidth(1280, 4000)).toBe(1272);
+      expect(clampSidebarWidth(280, 400)).toBe(SIDEBAR_MIN_WIDTH_PX);
+    },
+  );
 });
 
 describe('resolveExpandedSidebarLayout (pure numeric invariants)', () => {

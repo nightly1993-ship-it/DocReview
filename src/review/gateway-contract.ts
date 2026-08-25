@@ -6,6 +6,8 @@
 
 import type { ProfileId, RequestId } from '../domain/review';
 
+import { isTextTooLong } from './gateway-limits';
+
 export interface GatewayReviewRequest {
   requestId: string;
   text: string;
@@ -37,7 +39,8 @@ export type GatewayRequestError =
   | 'request-id-invalid'
   | 'profile-unsupported'
   | 'locale-invalid'
-  | 'text-contains-cr';
+  | 'text-contains-cr'
+  | 'text-too-long';
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const LOCALE_PATTERN = /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/;
@@ -79,6 +82,10 @@ export function buildGatewayReviewRequest(
 
   if (input.text.includes('\r')) {
     errors.push('text-contains-cr');
+  }
+
+  if (isTextTooLong(input.text)) {
+    errors.push('text-too-long');
   }
 
   if (errors.length > 0) {

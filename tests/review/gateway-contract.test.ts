@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { ProfileId, RequestId } from '../../src/domain/review';
 import { buildGatewayReviewRequest } from '../../src/review/gateway-contract';
+import { MAX_TEXT_UTF16 } from '../../src/review/gateway-limits';
 
 const approvedProfiles = new Set<ProfileId>(['official-v1' as ProfileId]);
 const requestId = 'req-123' as RequestId;
@@ -147,5 +148,25 @@ describe('buildGatewayReviewRequest', () => {
       expect(serialized).not.toContain('doc-1');
       expect(serialized).not.toContain('frameId');
     }
+  });
+
+  it('rejects empty and over-cap text as text-too-long (M3a limit)', () => {
+    const empty = buildGatewayReviewRequest(
+      { requestId, text: '', profile: 'official-v1' as ProfileId, locale: 'zh' },
+      { approvedProfiles },
+    );
+    expect(empty).toEqual({ ok: false, errors: ['text-too-long'] });
+
+    const boundary = buildGatewayReviewRequest(
+      { requestId, text: 'a'.repeat(MAX_TEXT_UTF16), profile: 'official-v1' as ProfileId, locale: 'zh' },
+      { approvedProfiles },
+    );
+    expect(boundary.ok).toBe(true);
+
+    const over = buildGatewayReviewRequest(
+      { requestId, text: 'a'.repeat(MAX_TEXT_UTF16 + 1), profile: 'official-v1' as ProfileId, locale: 'zh' },
+      { approvedProfiles },
+    );
+    expect(over).toEqual({ ok: false, errors: ['text-too-long'] });
   });
 });

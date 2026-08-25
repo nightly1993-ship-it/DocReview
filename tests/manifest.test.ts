@@ -3,14 +3,24 @@ import { describe, expect, it } from 'vitest';
 import { extensionManifest } from '../config/manifest';
 
 describe('formal extension manifest source config', () => {
-  it('omits privileged integration declarations from the source config', () => {
-    // M2 content scripts are declared via WXT entrypoints, not in the source
-    // manifest config. The privileged / broad fields must stay absent here;
-    // the built manifest's content_scripts are validated by
+  it('declares exactly the approved M4 permissions and host', () => {
+    expect(extensionManifest.permissions).toEqual([
+      'storage',
+      'scripting',
+      'webNavigation',
+    ]);
+    expect(extensionManifest.host_permissions).toEqual([
+      'https://api.deepseek.com/*',
+      'http://192.168.1.2:8089/*',
+      'http://192.168.1.7:8089/*',
+    ]);
+  });
+
+  it('omits content scripts, background, and web-accessible resources from the source config', () => {
+    // Content scripts and background are declared via WXT entrypoints; the
+    // built manifest's content_scripts and background are validated by
     // scripts/verify-build.mjs.
     for (const field of [
-      'permissions',
-      'host_permissions',
       'content_scripts',
       'background',
       'web_accessible_resources',

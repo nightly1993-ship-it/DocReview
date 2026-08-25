@@ -9,7 +9,8 @@
 |---|---|---|
 | DocumentSession | 页面 Content Script | frame/文档变化后失效并新建 |
 | ReviewSession/当前结果 | Content Script/侧栏 | 页面生命周期结束即丢弃 |
-| 短期 Gateway token | 内存或 `chrome.storage.session` | 缺失/过期即重新认证 |
+| 用户 DeepSeek API Key | 仅 `chrome.storage.local`（禁止 sync） | 缺失则拒绝核稿；不用于恢复请求 |
+| 核稿过程态 | 页面内存 | 页面结束即丢弃；Background 不保存 currentReview |
 | transaction ledger | `chrome.storage.session` | 只去重和失败关闭，不恢复执行 |
 | AbortController | Background 内存 | 仅优化取消，不是安全依据 |
 

@@ -14,12 +14,6 @@ const APPROVED_WPS_MATCH = 'http://192.168.1.7:8089/*';
 const APPROVED_MAIN_MATCHES = [APPROVED_OA_MATCH, APPROVED_WPS_MATCH];
 const APPROVED_ISOLATED_MATCHES = [APPROVED_OA_MATCH];
 
-function assertMissing(field) {
-  if (Object.hasOwn(manifest, field)) {
-    throw new Error(`Built manifest must omit ${field}`);
-  }
-}
-
 function assertMatchesEquals(entry, expected, label) {
   const actual = entry.matches;
   if (
@@ -95,13 +89,40 @@ if (manifest.manifest_version !== 3) {
   throw new Error('Built extension must use Manifest V3');
 }
 
-for (const field of [
-  'permissions',
+function assertExactArray(field, expected, label) {
+  const actual = manifest[field];
+  if (
+    !Array.isArray(actual) ||
+    actual.length !== expected.length ||
+    expected.some((value, index) => actual[index] !== value)
+  ) {
+    throw new Error(
+      `${label} must be exactly ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`,
+    );
+  }
+}
+
+// M4 approved permission set: storage + scripting + webNavigation, one DeepSeek host.
+assertExactArray('permissions', ['storage', 'scripting', 'webNavigation'], 'permissions');
+assertExactArray(
   'host_permissions',
-  'background',
-  'web_accessible_resources',
-]) {
-  assertMissing(field);
+  [
+    'https://api.deepseek.com/*',
+    'http://192.168.1.2:8089/*',
+    'http://192.168.1.7:8089/*',
+  ],
+  'host_permissions',
+);
+
+if (
+  manifest.background === undefined ||
+  typeof manifest.background.service_worker !== 'string'
+) {
+  throw new Error('Built manifest must declare a background service worker');
+}
+
+if (Object.hasOwn(manifest, 'web_accessible_resources')) {
+  throw new Error('Built manifest must omit web_accessible_resources');
 }
 
 if (JSON.stringify(manifest).includes('<all_urls>')) {
@@ -119,6 +140,14 @@ if (outputFiles.some((path) => path.includes('probe-extension'))) {
   throw new Error('Formal build must not contain the isolated probe');
 }
 
+if (outputFiles.some((path) => path.includes('gateway'))) {
+  throw new Error('Formal build must not contain the standalone gateway/ process');
+}
+
+if (outputFiles.some((path) => path.includes('.env'))) {
+  throw new Error('Formal build must not contain .env files');
+}
+
 console.log(
-  `Verified MV3 build: ${outputFiles.length} files; MAIN matches ${APPROVED_MAIN_MATCHES.join(', ')}, Isolated matches ${APPROVED_ISOLATED_MATCHES.join(', ')}; no permissions, host permissions, background, or web-accessible resources.`,
+  `Verified MV3 build: ${outputFiles.length} files; MAIN matches ${APPROVED_MAIN_MATCHES.join(', ')}, Isolated matches ${APPROVED_ISOLATED_MATCHES.join(', ')}; permissions ${JSON.stringify(manifest.permissions)}, host_permissions ${JSON.stringify(manifest.host_permissions)}, background service worker present; no web-accessible resources.`,
 );

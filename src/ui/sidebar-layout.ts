@@ -27,6 +27,11 @@ import type { CSSProperties } from 'react';
 /** CSS maximum integer z-index (never exceeds browser chrome). */
 export const SIDEBAR_MAX_Z_INDEX = 2147483647;
 
+/** Default / minimum expanded width. Users can drag left up to the viewport. */
+export const SIDEBAR_DEFAULT_WIDTH_PX = 420;
+export const SIDEBAR_MIN_WIDTH_PX = 300;
+export const SIDEBAR_VIEWPORT_MARGIN_PX = 8;
+
 /**
  * Conservative vertical offset below the top of the viewport where the
  * expanded panel begins, in CSS px. Chosen so the panel clears the current
@@ -106,10 +111,27 @@ export function resolveExpandedSidebarLayout(
  *
  * A negative `top` is impossible (`max(0px, …)`), a negative available height
  * is impossible (`max(0px, …)`), and `min-height` never exceeds the available
- * height (`min(120px, var(--docreview-sidebar-available))`). Width/max-width/
- * box-model stay in `sidebar.css`.
+ * height (`min(120px, var(--docreview-sidebar-available))`). Width is passed
+ * in so the user can drag or fullscreen; box-model stays in `sidebar.css`.
  */
-export function expandedSidebarStyle(): CSSProperties {
+/** Clamp a requested panel width to [min, viewport - margin]. */
+export function clampSidebarWidth(
+  viewportWidth: number,
+  requestedWidth: number,
+): number {
+  const maxWidth = Math.max(
+    SIDEBAR_MIN_WIDTH_PX,
+    viewportWidth - SIDEBAR_VIEWPORT_MARGIN_PX,
+  );
+  if (!Number.isFinite(requestedWidth)) {
+    return Math.min(SIDEBAR_DEFAULT_WIDTH_PX, maxWidth);
+  }
+  return Math.min(maxWidth, Math.max(SIDEBAR_MIN_WIDTH_PX, requestedWidth));
+}
+
+export function expandedSidebarStyle(
+  widthPx: number = SIDEBAR_DEFAULT_WIDTH_PX,
+): CSSProperties {
   const style: Record<string, string | number> = {
     [SIDEBAR_BOTTOM_CUSTOM_PROPERTY]: `min(${SIDEBAR_SAFE_BOTTOM_GAP_PX}px, 100vh)`,
     [SIDEBAR_TOP_CUSTOM_PROPERTY]: `max(0px, min(${SIDEBAR_SAFE_TOP_PX}px, calc(100vh - var(${SIDEBAR_BOTTOM_CUSTOM_PROPERTY}) - ${SIDEBAR_MIN_USABLE_HEIGHT_PX}px)))`,
@@ -118,6 +140,8 @@ export function expandedSidebarStyle(): CSSProperties {
     bottom: `var(${SIDEBAR_BOTTOM_CUSTOM_PROPERTY})`,
     maxHeight: `var(${SIDEBAR_AVAILABLE_CUSTOM_PROPERTY})`,
     minHeight: `min(${SIDEBAR_MIN_HEIGHT_PX}px, var(${SIDEBAR_AVAILABLE_CUSTOM_PROPERTY}))`,
+    width: `${widthPx}px`,
+    maxWidth: '100vw',
     zIndex: SIDEBAR_MAX_Z_INDEX,
   };
   return style as CSSProperties;

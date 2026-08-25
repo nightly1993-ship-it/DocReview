@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  expectedAfterNormalized,
+  isRestoreVerified,
+  isWriteVerified,
+  locateUniqueRawRange,
+  minimalReplaceSpan,
+  shrinkRangeExcludingBreaks,
+  mapRejectionReason,
+} from '../../src/review/write-transaction';
+
+describe('mapRejectionReason', () => {
+  it('maps resolver rejection reasons to write error codes', () => {
+    expect(mapRejectionReason('source-not-found')).toBe('source-not-found');
+    expect(mapRejectionReason('source-ambiguous')).toBe('source-ambiguous');
+    expect(mapRejectionReason('no-change')).toBe('no-change');
+    expect(mapRejectionReason('unknown-rule-id')).toBe('source-not-found');
+    expect(mapRejectionReason('range-conflict')).toBe('source-ambiguous');
+    expect(mapRejectionReason(undefined)).toBe('source-not-found');
+  });
+});
+
+describe('minimalReplaceSpan', () => {
+  it('replaces only the differing middle', () => {
+    expect(minimalReplaceSpan('明显的冲突和滞后', '明显冲突和滞后')).toEqual({
+      originalStart: 2,
+      originalEnd: 3,
+      insertText: '',
+    });
+    expect(minimalReplaceSpan('以下是内容：', '现将内容说明如下：')).toEqual({
+      originalStart: 0,
+      originalEnd: 5,
+      insertText: '现将内容说明如下',
+    });
+  });
+});
+
+describe('shrinkRangeExcludingBreaks', () => {
+  it('drops trailing paragraph marks from the write range', () => {
+    expect(shrinkRangeExcludingBreaks('abc\rdef', 0, 4)).toEqual({
+      start: 0,
+      end: 3,
+    });
+  });
+});
+
+describe('locateUniqueRawRange', () => {
+  it('finds a unique LF original inside a CR raw document', () => {
+    expect(locateUniqueRawRange('甲\r乙\r丙', '乙')).toEqual({ start: 2, end: 3 });
+    expect(locateUniqueRawRange('foo\r\nbar\r\nbaz', 'foo\nbar')).toEqual({
+      start: 0,
+      end: 8,
+    });
+  });
+
+  it('returns null when the original appears twice', () => {
+    expect(locateUniqueRawRange('是是', '是')).toBeNull();
+  });
+});
+
+describe('expectedAfterNormalized', () => {
+  it('replaces only the single range', () => {
+    expect(
+      expectedAfterNormalized('今天是星期一', { start: 3, end: 6 }, '周二'),
+    ).toBe('今天是周二');
+    expect(expectedAfterNormalized('abc', { start: 0, end: 3 }, 'xyz')).toBe('xyz');
+    expect(expectedAfterNormalized('abc', { start: 0, end: 0 }, 'xyz')).toBe('xyzabc');
+  });
+});
+
+describe('write / restore verification', () => {
+  it('verifies only an exact full-text match', () => {
+    expect(isWriteVerified('今天是周二', '今天是周二')).toBe(true);
+    expect(isWriteVerified('今天是周二。', '今天是周二')).toBe(false);
+    expect(isRestoreVerified('今天是星期一', '今天是星期一')).toBe(true);
+    expect(isRestoreVerified('今天是星期二', '今天是星期一')).toBe(false);
+  });
+});

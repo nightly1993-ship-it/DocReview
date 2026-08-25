@@ -44,6 +44,19 @@ describe('DocumentSession', () => {
     expect(session.snapshot().charCount).toBe(500);
   });
 
+  it('commitSnapshot updates a ready session without changing its id', async () => {
+    const session = new DocumentSession();
+    await session.acceptRawText('hello');
+    const before = session.snapshot();
+    const ok = await session.commitSnapshot('helloX');
+    const after = session.snapshot();
+    expect(ok).toBe(true);
+    expect(after.id).toBe(before.id);
+    expect(after.status).toBe('ready');
+    expect(after.rawText).toBe('helloX');
+    expect(after.fingerprint).not.toBe(before.fingerprint);
+  });
+
   it('markFailed records the error and never becomes ready', () => {
     const session = new DocumentSession();
     session.markFailed('no-wps-api');
