@@ -10,7 +10,7 @@
 
 **Git**
 
-- 分支 `main`；本条与 M3a–M5 代码作为同一本地 baseline 提交；未 push。
+- 分支 `main`；本地 baseline：`049cfcd feat: complete V1.0 text review through sidebar chat`；未 push。
 
 **已完成并经用户认可**
 
