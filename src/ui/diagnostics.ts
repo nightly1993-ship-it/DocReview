@@ -1,8 +1,40 @@
 import { parseReviewUsage } from '../review/provider/usage';
-import type { OneShotLayoutApplyPerformance } from '../wps/one-shot-layout-apply';
+import type { OneShotLayoutApplyCounts, OneShotLayoutApplyPerformance } from '../wps/one-shot-layout-apply';
 import type { DocumentSessionSnapshot } from '../document/document-session';
-import { manualReviewReason, type SidebarReviewState } from '../review/core/review-ui';
+import { manualReviewReason, reviewFailureDetailKind, type SidebarReviewState } from '../review/core/review-ui';
 import { REVIEW_PHASES } from '../review/core/review-diagnostics';
+import type { LayoutReport } from '../layout/report';
+import { layoutDiagnostics } from './layout-view';
+
+/**
+ * Technical details kept out of the sidebar text. Each value is reduced to an
+ * enum, a number or an allowlisted id before it is serialized.
+ */
+export interface DiagnosticExtras {
+  /** Raw failure detail; only its category is serialized. */
+  reviewDetail?: string | null;
+  layoutError?: string | null;
+  chatError?: string | null;
+  layoutApply?: { applied: number; counts?: OneShotLayoutApplyCounts; summary?: string } | null;
+  numbering?: { state: string; paragraphs?: number; labels?: number; failure?: string } | null;
+}
+
+const MODEL_ID = /^[A-Za-z0-9._:@/+-]{1,128}$/u;
+const modelId = (value: unknown) => typeof value === 'string' && MODEL_ID.test(value) ? value : null;
+
+function applyCounts(counts: OneShotLayoutApplyCounts | undefined): Record<string, unknown> | null {
+  if (counts === undefined) return null;
+  const pick = (record: object): Record<string, number | null> =>
+    Object.fromEntries(Object.entries(record).map(([key, value]) => [key, count(value)]));
+  return Object.fromEntries(Object.entries(counts).map(([key, value]) =>
+    [key, typeof value === 'object' && value !== null ? pick(value) : count(value)]));
+}
+
+/** The apply summary is our own fixed-label count string; keep only its numbering counts. */
+function applyNumbering(summary: string | undefined): { recognized: number; skipped: number } | null {
+  const match = /自动编号:识别(\d{1,6})段\/未能确认(\d{1,6})段/u.exec(summary ?? '');
+  return match === null ? null : { recognized: Number(match[1]), skipped: Number(match[2]) };
+}
 
 const CODES = new Set([
   'not-trusted', 'document-changed', 'source-not-found', 'source-ambiguous',
@@ -14,8 +46,10 @@ const CODES = new Set([
   'read-limit-exceeded', 'capacity-exhausted', 'extension-invalidated',
   'no-key', 'upstream-failed', 'transport-failed', 'schema-invalid', 'bad-model-output',
   'request-id-mismatch', 'invalid-message',
-  'source-read-failed',
+  'source-read-failed', 'target-ambiguous', 'internal-error',
 ]);
+const NUMBERING_STATES = ['checking', 'recognized', 'none', 'unmatched', 'fresh-failed', 'failed', 'edited'];
+const NUMBERING_FAILURES = ['unavailable', 'unparseable', 'complex-content', 'styles', 'definitions', 'xml'];
 const code = (value: unknown) => typeof value === 'string' && CODES.has(value) ? value : null;
 const count = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0
   ? Math.round(Math.min(value, 1_000_000_000)) : null;
@@ -33,16 +67,28 @@ export function formatDiagnostics(input: {
   reveal?: NumericRevealDiagnostic | null;
   layoutPerformance?: OneShotLayoutApplyPerformance | null;
   layoutBusy?: boolean; layoutApplyBusy?: boolean; layoutFailed?: boolean;
+  layoutReport?: LayoutReport | null;
+  currentModel?: { id: string } | null;
+  servedModel?: string | null;
+  extras?: DiagnosticExtras;
 }): string {
   const { snapshot, review } = input;
   const timing = review.timing;
+  const extras = input.extras ?? {};
   return JSON.stringify({
-    diagnosticSchema: 2,
+    diagnosticSchema: 3,
     version: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(input.version) ? input.version : 'unknown',
     read: { status: state(snapshot.status, ['reading', 'ready', 'failed']),
       chars: count(snapshot.charCount), rawChars: count(snapshot.rawText?.length), error: code(snapshot.errorCode) },
+    model: { requested: modelId(input.currentModel?.id), served: modelId(input.servedModel) },
+    numbering: extras.numbering == null ? null : {
+      state: state(extras.numbering.state, NUMBERING_STATES), paragraphs: count(extras.numbering.paragraphs),
+      labels: count(extras.numbering.labels), failure: state(extras.numbering.failure, NUMBERING_FAILURES),
+    },
+    chat: { error: code(extras.chatError) },
     review: { status: state(review.status, ['idle', 'requesting', 'validating', 'ready', 'failed', 'stale']),
-      error: code(input.reviewError), suggestions: review.issues.length, accepted: review.accepted.length,
+      error: code(input.reviewError), detail: reviewFailureDetailKind(extras.reviewDetail),
+      suggestions: review.issues.length, accepted: review.accepted.length,
       ignored: review.ignored.length, manual: review.issues.filter((issue) => !review.accepted.includes(issue.candidateIndex) &&
         !review.ignored.includes(issue.candidateIndex) && manualReviewReason(issue) !== null).length },
     write: { status: state(review.writeStatus, ['idle', 'writing', 'verified', 'restored', 'failed', 'uncertain']),
@@ -54,6 +100,12 @@ export function formatDiagnostics(input: {
       divergenceIndex: count(input.reveal.divergenceIndex),
     },
     layout: { checking: input.layoutBusy === true, applying: input.layoutApplyBusy === true, failed: input.layoutFailed === true,
+      error: code(extras.layoutError),
+      report: layoutDiagnostics(input.layoutReport ?? null),
+      apply: extras.layoutApply == null ? null : {
+        applied: count(extras.layoutApply.applied), counts: applyCounts(extras.layoutApply.counts),
+        numbering: applyNumbering(extras.layoutApply.summary),
+      },
       performance: input.layoutPerformance == null ? null : {
         ...(input.layoutPerformance.barrierMs === undefined ? {} : { barrierMs: count(input.layoutPerformance.barrierMs) }),
         ...(input.layoutPerformance.settleDelayMs === undefined ? {} : { settleDelayMs: count(input.layoutPerformance.settleDelayMs) }),

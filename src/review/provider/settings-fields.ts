@@ -26,7 +26,7 @@ export const POPUP_TAB_LABELS: Readonly<Record<PopupTab, string>> = {
  * shown locally on the card and in the sidebar instead.
  */
 export const CODEX_SETTINGS_NOTE =
-  '思考档位目前不发给 Codex（避免 HTTP 400）；对话中询问“你是什么模型”不可靠，实际请求的模型以侧栏「当前请求」显示为准。';
+  '此接入暂不支持调整思考强度。在对话中询问“你是什么模型”并不可靠，实际使用的模型以这里选择的为准（侧栏显示为“模型：…”）。';
 
 /**
  * Expert endpoint fields (protocol / Base URL / path / model name) are only

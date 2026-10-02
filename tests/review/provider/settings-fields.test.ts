@@ -134,9 +134,9 @@ describe('settingsFieldsFor', () => {
 
 describe('CODEX_SETTINGS_NOTE', () => {
   it('explains that thinking is not sent to Codex and model self-reports are unreliable', () => {
-    expect(CODEX_SETTINGS_NOTE).toContain('思考档位目前不发给 Codex');
-    expect(CODEX_SETTINGS_NOTE).toContain('HTTP 400');
+    expect(CODEX_SETTINGS_NOTE).toContain('暂不支持调整思考强度');
     expect(CODEX_SETTINGS_NOTE).toContain('不可靠');
-    expect(CODEX_SETTINGS_NOTE).toContain('当前请求');
+    expect(CODEX_SETTINGS_NOTE).toContain('模型：');
+    expect(CODEX_SETTINGS_NOTE).not.toMatch(/HTTP|当前请求/u);
   });
 });

@@ -66,14 +66,14 @@ export function VendorCatalog(props: VendorCatalogProps) {
             {!known && <option value={selected}>{selected}（已保存 / 手工）</option>}
             {available.map(m => <option key={m.id} value={m.id}>{modelOptionLabel(m)}</option>)}
           </select>
-          <p className="request-id">请求 ID：<code>{selected}</code></p>
+          <p className="request-id">模型 ID：<code>{selected}</code></p>
           <div className="catalog-source" aria-live="polite">
-            <span>{state === 'loading' ? '正在读取模型列表…' : state === 'ready' ? `接口返回 · ${available.length} 个型号` : state === 'failed' ? '刷新未完成 · 使用参考目录' : source.label}</span>
+            <span>{state === 'loading' ? '正在获取模型列表…' : state === 'ready' ? `已获取 ${available.length} 个型号` : state === 'failed' ? '暂时无法获取最新列表，显示内置列表' : source.label}</span>
             {connected && <button type="button" className="text-button" disabled={state === 'loading'} onClick={() => props.onRefresh(preset.id)}>刷新列表</button>}
           </div>
-          {props.refreshed?.[preset.id] && <p className="field-note">更新于 {new Date(props.refreshed[preset.id]!.at).toLocaleTimeString()} · 已读取 {props.refreshed[preset.id]!.pages} 页{props.refreshed[preset.id]!.truncated ? ' · 已达读取上限，可手工填写型号' : ''}</p>}
+          {props.refreshed?.[preset.id] && <p className="field-note">更新于 {new Date(props.refreshed[preset.id]!.at).toLocaleTimeString()}{props.refreshed[preset.id]!.truncated ? ' · 列表较长，未列出的型号可手动填写' : ''}</p>}
           {notice && <p className="notice">{notice}</p>}
-          {!known && !notice && <p className="notice">此 ID 不在本次列表中。已保留原配置，可刷新列表或手动核对。</p>}
+          {!known && !notice && <p className="notice">此模型不在当前列表中，已保留原设置。可刷新列表或手动核对。</p>}
           <div className="card-actions">
             {connected ? <button type="button" className="btn primary" disabled={active && current === selected} onClick={() => props.onChoose(preset, selected)}>{active && current === selected ? '正在使用' : '使用此模型'}</button>
               : device ? <button type="button" className="btn primary" onClick={() => props.onLogin(preset)}>登录订阅</button>
@@ -81,8 +81,8 @@ export function VendorCatalog(props: VendorCatalogProps) {
             {connected && <button type="button" className="btn" onClick={() => props.onConfigure(preset)}>设置</button>}
             {source.url && <a className="btn link-button" href={source.url} target="_blank" rel="noreferrer">官方目录 ↗</a>}
           </div>
-          <details className="access-details"><summary>接入说明与手动型号</summary>
-            <p>{preset.notice ?? '不同接入方式的凭据和可用模型分别管理；目录不代表当前账号已获全部型号权限。'}</p>
+          <details className="access-details"><summary>接入说明与手动填写型号</summary>
+            <p>{preset.notice ?? '不同接入方式需要分别连接；列表中的型号不一定都对你的账号开放。'}</p>
             <label className="field-label" htmlFor={`manual-${preset.id}`}>手动填写模型 ID</label>
             <input id={`manual-${preset.id}`} className="field-input" maxLength={128} value={selected} onChange={e => setPendingModels(prev => ({ ...prev, [preset.id]: e.target.value }))} />
             <p>填好后点击「使用此模型」。未连接时请先配置接入。</p>

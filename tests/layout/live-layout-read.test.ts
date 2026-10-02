@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotLiveLayoutRead } from '../../src/wps/one-shot-live-layout-read';
 import { parseLayoutReportResponse } from '../../src/review/messages';
 import { buildLayoutReport, mergeDocxParagraphMetrics } from '../../src/layout/report';
+import { buildLayoutView, layoutDiagnostics } from '../../src/ui/layout-view';
 
 const buildFiles = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
   'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
@@ -55,6 +56,21 @@ describe('live effective formatting', () => {
     const layout = { ...buildLayoutReport({}), items: live.items };
     expect(parseLayoutReportResponse({ ok: true, layout })).not.toBeNull();
     expect(mergeDocxParagraphMetrics(layout, []).items).toEqual(live.items);
+  });
+  it('produces statistics the sidebar view and diagnostics can parse', async () => {
+    const { ps } = setup();
+    ps[1]!.prop.para_margin_after = 240;
+    const live = await executeOneShotLiveLayoutRead();
+    const report = { ...buildLayoutReport({}), items: live.items };
+    const view = buildLayoutView(report);
+    expect(view.source).toBe('live');
+    expect(view.problems.map(item => [item.label, item.problem])).toEqual([['段后间距', '第 2 段不符合']]);
+    expect(view.problems[0]!.rows[0]?.anchor).toBe('正文乙。');
+    const diagnostics = layoutDiagnostics(report) as { live: Record<string, unknown> & { fields: Record<string, unknown> } };
+    expect(Object.keys(diagnostics.live.fields)).toHaveLength(10);
+    for (const key of ['numberFont', 'numbering', 'fontResources', 'sections', 'pagination', 'keep', 'state']) {
+      expect(diagnostics.live[key], key).not.toBeNull();
+    }
   });
   it('rechecks only the changed paragraph even when text did not change', async () => {
     const { ps } = setup(); await executeOneShotLiveLayoutRead();

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { copyDiagnosticText, formatDiagnostics } from '../../src/ui/diagnostics';
 import { IDLE_SIDEBAR_REVIEW } from '../../src/review/core/review-ui';
 import type { DocumentSessionSnapshot } from '../../src/document/document-session';
+import type { LayoutReport } from '../../src/layout/report';
 
 afterEach(() => vi.unstubAllGlobals());
 describe('diagnostic privacy allowlist', () => {
@@ -35,7 +36,8 @@ describe('diagnostic privacy allowlist', () => {
     });
     expect(result).not.toContain(secret);
     expect(result).not.toMatch(/sk-private|oa.private|fingerprint|originalText|suggestedText|thinkingPreview/u);
-    expect(JSON.parse(result)).toMatchObject({ diagnosticSchema: 2, version: '2.1.14', read: { chars: 3790 },
+    expect(JSON.parse(result)).toMatchObject({ diagnosticSchema: 3, version: '2.1.14', read: { chars: 3790 },
+      model: { requested: null, served: null }, chat: { error: null }, numbering: null,
       write: { error: 'range-mismatch', stage: 'context' }, review: { error: null, suggestions: 1 },
       reveal: { error: 'range-mismatch', stage: 'range', contentLength: 3790, rangeLength: 3825, divergenceIndex: 3790 },
       sources: [{ item: 1, state: 'pending', observationStage: 'accept', initialMatches: 1, currentMatches: 0 }], timing: { totalMs: 60000 } });
@@ -81,10 +83,17 @@ describe('clipboard on secure and HTTP pages', () => {
 it('copies bounded token diagnostics but excludes local layout anchors and unknown usage fields', () => {
   const snapshot = {status:'ready'} as DocumentSessionSnapshot;
   const timing = {totalMs:100,preparationMs:10,roundTripMs:80,localMs:10,finished:true,provider:{},usage:{requestedTokens:131072,finish:'length' as const,outputTokens:131072,reasoningTokens:120000}};
-  const input = {version:'2.1.41',snapshot,review:{...IDLE_SIDEBAR_REVIEW,timing},layoutReport:{items:[{details:[{anchor:'private locator'}]}]}};
+  const layoutReport: LayoutReport = { templateVersion: 'GB/T 9704-2012', unit: 'mm', items: [{
+    id: 'live-font', label: '实时字体', expected: '按公文标题、各级标题和正文分类', status: 'mismatch', source: 'live-editor',
+    observed: '符合1段；不符1段；无法确认0段；表格跳过2段；不符段号2',
+    details: [{ paragraph: 2, observed: '私有字体名', expected: '仿宋_GB2312', status: 'mismatch', anchor: 'private locator' }],
+  }] };
+  const input = {version:'2.1.41',snapshot,review:{...IDLE_SIDEBAR_REVIEW,timing},layoutReport};
   const result = formatDiagnostics(input);
   expect(JSON.parse(result).timing.usage).toEqual(timing.usage);
   expect(result).not.toContain('private locator');
+  expect(result).not.toContain('私有字体名');
+  expect(JSON.parse(result).layout.report.live.fields['live-font']).toEqual({ good: 1, bad: 1, unknown: 0, tableSkipped: 2 });
   const invalidUsage = {...timing.usage,text:'private response'};
   expect(JSON.parse(formatDiagnostics({...input,review:{...input.review,timing:{...timing,usage:invalidUsage}}})).timing.usage).toBeNull();
 });

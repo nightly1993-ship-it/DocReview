@@ -61,15 +61,15 @@ describe('Sidebar (static render, default collapsed)', () => {
     expect(html).toContain('展开 DocReview 核稿助手');
     // The panel must not be mounted while collapsed.
     expect(html).not.toContain('docreview-sidebar');
-    expect(html).not.toContain('已只读读取正文');
+    expect(html).not.toContain('已读取公文');
     expect(html).not.toContain('docreview-collapse');
   });
 });
 
 describe('Sidebar (static render, expanded)', () => {
   it.each([
-    ['read-limit-exceeded', '4096 次读取上限', '编辑器登记数量'],
-    ['capacity-exhausted', '编辑器登记数量已超限', '读取上限'],
+    ['read-limit-exceeded', '已达到读取上限', '编辑器过多'],
+    ['capacity-exhausted', '编辑器过多', '读取上限'],
   ] as const)('distinguishes %s in the expanded error panel', (errorCode, expected, absent) => {
     const html = renderToStaticMarkup(createElement(Sidebar, {
       snapshot: { ...FAILED_SNAPSHOT, errorCode }, onRetry: noop, initialPaneState: 'expanded',
@@ -93,7 +93,7 @@ describe('Sidebar (static render, expanded)', () => {
     expect(html).toContain('收起 DocReview 核稿助手');
     expect(html).not.toContain('docreview-close');
     expect(html).not.toContain('关闭侧栏');
-    expect(html).toContain('已只读读取正文（5 个字符）');
+    expect(html).toContain('已读取公文，共 5 字');
     expect(html).toContain('test');
     expect(html).toContain('重新读取');
     expect(html).toContain('拖动以同时调整核稿侧栏宽度和高度');
@@ -148,9 +148,9 @@ describe('Sidebar (static render, expanded)', () => {
       /id="docreview-panel-review"[^>]*role="tabpanel"[^>]*aria-labelledby="docreview-tab-review"(?![^>]*hidden)/u,
     );
     // Inactive content remains mounted so local child state survives tab changes.
-    expect(html).toContain('正文预览');
+    expect(html).toContain('查看读取的正文');
     expect(html).toContain('与 AI 讨论');
-    expect(html).toContain('公文版式检查');
+    expect(html).toContain('aria-label="格式检查"');
   });
 
   it('renders the expanded panel below the fixed top toolbar with the max z-index and a consistent viewport-adaptive layout', () => {
@@ -191,8 +191,8 @@ describe('Sidebar (static render, expanded)', () => {
         initialPaneState: 'expanded',
       }),
     );
-    expect(html).toContain('正在只读读取当前文档正文…');
-    expect(html).not.toContain('已只读读取正文');
+    expect(html).toContain('正在读取公文…');
+    expect(html).not.toContain('已读取公文');
   });
 
   it('renders a human-readable failure reason', () => {
@@ -203,6 +203,6 @@ describe('Sidebar (static render, expanded)', () => {
         initialPaneState: 'expanded',
       }),
     );
-    expect(html).toContain('没有找到可读取的文档编辑器');
+    expect(html).toContain('没有找到公文编辑器');
   });
 });

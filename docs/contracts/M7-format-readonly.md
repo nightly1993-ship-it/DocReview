@@ -103,7 +103,7 @@ status: match | mismatch | unchecked
 2. 使用当前 OA 页同源 `GET /weaver/weaver.file.FileDownload?fileid=`，`credentials: include`、`redirect: error`；10 秒超时、响应 ≤2MB、PK 魔数守卫（不得把 `f=` 当作下载参数）。
 3. 内存解析 `word/document.xml`：最多 400 个 ZIP 条目、正文 XML ≤1000000 字符、最多 10000 段（引擎安全上限）；只读取 `w:body` 内段落，文本只取前缀 24 字符供本地分类，正文不进入报告/模型；最后一节 `sectPr` 的 `pgSz`/`pgMar` 供纸张/页边（twips）。
 4. method 0 直接读取，method 8 使用 `DecompressionStream('deflate-raw')`；其他压缩方式、`.doc`/OLE2、坏包、缺正文、超时、超限均失败关闭。
-5. docx 检查项（含纸张/页边，若 `sectPr` 可读）标来源「基于已保存正文（未保存的修改不在内）」；WPS PageSetup 只读仅作兑底。通道失败或任一必需属性没有可判定证据时，相应整体项保持 `unchecked`；已观测到的明确不匹配仍为 `mismatch`。原因只使用有限码（fileid-not-found、not-docx、timeout、too-large、network、archive-invalid 等），不伪造符合。
+5. docx 检查项（含纸张/页边，若 `sectPr` 可读）属于已保存来源；WPS PageSetup 只读仅作兑底。侧栏展示（2.1.47 起）：有当前编辑器实时结果时以其为准，已保存来源的同类项不重复列出，仅当当前内容已符合而已保存版本仍有不符合项时，给出一句保存并刷新后复查的提示及可展开的问题列表；没有实时结果时按已保存来源展示并注明“未保存的修改不在其中”。报告对象与判定不因展示合并而改变。通道失败或任一必需属性没有可判定证据时，相应整体项保持 `unchecked`；已观测到的明确不匹配仍为 `mismatch`。原因只使用有限码（fileid-not-found、not-docx、timeout、too-large、network、archive-invalid 等），不伪造符合。
 
 ## 9. 不保证
 

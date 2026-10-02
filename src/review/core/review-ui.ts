@@ -43,7 +43,7 @@ export function manualReviewReason(
     issue.suggestedText !== undefined &&
     issue.originalText === issue.suggestedText
   ) {
-    return '该建议未提供替换文字，请按问题说明手动核对。';
+    return '这条建议没有给出修改后的文字，请按说明手动核对。';
   }
   return null;
 }
@@ -51,7 +51,7 @@ export function manualReviewReason(
 /** Blank-only snippets lack meaningful context for navigation. */
 export function revealReviewReason(issue: Pick<PresentedIssue, 'originalText'>): string | null {
   return issue.originalText.trim().length === 0
-    ? '原文仅含空白，缺少可定位的文字上下文。请在公文中手动核对空行和空格。'
+    ? '这条建议只涉及空格或空行，无法定位，请在公文中手动修改。'
     : null;
 }
 
@@ -169,56 +169,99 @@ export function describeReviewFailure(
 ): string {
   switch (failureReason) {
     case 'no-key':
-      return '未找到 API Key，请点击扩展图标重新保存。';
+      return '尚未配置模型，请点击浏览器工具栏中的 DocReview 图标进行设置。';
     case 'unauthorized':
-      return 'API Key 无效或已过期，请在扩展设置里更换后重试。';
+      return '模型的 Key 无效或已过期，请在设置中更新后重试。';
     case 'rate-limited':
-      return '当前模型请求过于频繁，请稍后再试。';
+      return '请求过于频繁，请稍后再试。';
     case 'timeout':
-      return '核稿超时，请稍后重试，或在设置里把思考档位调低。';
+      return '核稿超时，请稍后重试，或在设置中降低思考档位。';
     case 'schema-invalid':
     case 'request-id-mismatch':
-      return 'AI 返回内容格式异常，已安全停止，请再试一次。';
     case 'bad-model-output':
-      return 'AI 返回内容格式异常，已安全停止，请再试一次。';
+      return 'AI 返回的结果格式不正确，请重新核稿。';
     case 'payload-invalid':
-      return '核稿请求格式无效，已安全停止。';
+      return '核稿请求无效，请点击「重新读取」后再试。';
     case 'internal-error':
-      return '扩展后台异常，请到 chrome://extensions 重新加载 DocReview。';
+      return '插件内部出错，请在扩展管理页重新加载 DocReview 后重试。';
     case 'transport-failed':
-      return '与当前模型通信失败，可能是网络或服务端连接异常，请稍后重试。';
+      return '无法连接模型服务，请检查网络后重试。';
     case 'source-read-failed':
-      return '读取当前公文失败，已停止核稿，请重新读取后再试。';
+      return '读取公文失败，请点击「重新读取」后再试。';
     case 'upstream-failed':
     case 'gateway-failed':
     case null:
-      return '当前模型暂时无法完成核稿，请稍后重试。';
+      return '模型服务暂时不可用，请稍后重试。';
   }
 }
 
+/**
+ * Category of a failure detail for diagnostics. Details may carry upstream
+ * text, so only this fixed category is ever copied.
+ */
+export function reviewFailureDetailKind(detail: string | null | undefined): string | null {
+  if (detail === undefined || detail === null || detail.length === 0) return null;
+  for (const prefix of [
+    'watchdog', 'source-read', 'extension-invalidated', 'background-unreachable',
+    'response-too-large', 'response-interrupted', 'response-unavailable',
+  ]) {
+    if (detail.startsWith(`${prefix};`)) return prefix;
+  }
+  if (/\blength\b/u.test(detail)) return 'length';
+  const http = /\bhttp[- ](\d{3})\b/iu.exec(detail);
+  return http === null ? 'other' : `http-${http[1]}`;
+}
+
+/** Plain-language failure text; codes and details are kept for diagnostics only. */
 export function formatReviewFailure(
   failureReason: ReviewFailureCode | 'gateway-failed' | 'schema-invalid' | null,
   detail?: string,
 ): string {
-  const truncated =
-    detail !== undefined && /\blength\b/.test(detail);
-  const responseFailure = detail?.startsWith('response-too-large;')
-    ? '模型响应超过插件接收上限，本次核稿未完成。'
-    : detail?.startsWith('response-interrupted;')
-      ? '已连接到模型，但接收响应时连接中断，本次核稿未完成。请稍后重试。'
-      : detail?.startsWith('response-unavailable;')
-        ? '模型连接已建立，但无法读取响应，本次核稿未完成。'
-        : undefined;
-  const base = responseFailure ?? (truncated
-    ? 'AI 输出被长度上限截断，本次核稿未完成。请提高模型输出上限，或降低思考档位后再试。'
-    : describeReviewFailure(failureReason));
-  const code = failureReason ?? 'unknown';
-  const extra = detail !== undefined && detail.length > 0 ? ` ${detail}` : '';
-  return `${base}${extra} [${code}]`;
+  switch (reviewFailureDetailKind(detail)) {
+    case 'watchdog':
+      return '长时间没有收到核稿进度，已停止等待。请检查网络后重试；仍无响应时，请在扩展管理页重新加载 DocReview。';
+    case 'extension-invalidated':
+      return '插件已更新或重新加载，请先保存公文，再刷新页面后重试。';
+    case 'background-unreachable':
+      return '无法连接插件后台，请在扩展管理页确认 DocReview 已启用后重试。';
+    case 'response-too-large':
+      return 'AI 返回的内容过长，本次核稿未完成，请重试。';
+    case 'response-interrupted':
+      return '接收 AI 结果时连接中断，本次核稿未完成，请稍后重试。';
+    case 'response-unavailable':
+      return '无法读取 AI 返回的结果，本次核稿未完成，请稍后重试。';
+    case 'length':
+      return 'AI 的输出达到长度上限，结果不完整。请在设置中提高输出上限或降低思考档位后重试。';
+    default:
+      return describeReviewFailure(failureReason);
+  }
+}
+
+/** Plain-language chat failure; the code is kept for diagnostics only. */
+export function describeChatFailure(code: string, detail?: string): string {
+  if (reviewFailureDetailKind(detail)?.startsWith('response-') === true || reviewFailureDetailKind(detail) === 'length') {
+    return '接收 AI 回复时出错，内容可能不完整，请稍后重试。';
+  }
+  switch (code) {
+    case 'no-key':
+      return '尚未配置模型，请点击浏览器工具栏中的 DocReview 图标进行设置。';
+    case 'unauthorized':
+      return '模型的 Key 无效或已过期，请在设置中更新后重试。';
+    case 'rate-limited':
+      return '请求过于频繁，请稍后再试。';
+    case 'timeout':
+      return 'AI 回复超时，请稍后重试。';
+    case 'transport-failed':
+      return '无法连接模型服务，请检查网络后重试。';
+    case 'internal-error':
+      return '插件内部出错，请在扩展管理页重新加载 DocReview 后重试。';
+    default:
+      return '对话失败，请稍后重试。';
+  }
 }
 
 export function describeStale(): string {
-  return '文档已变化，结果已失效，请重新核稿。';
+  return '公文内容已变化，这次核稿结果已失效，请重新核稿。';
 }
 
 export function describeIdleBlock(
@@ -226,10 +269,10 @@ export function describeIdleBlock(
   textLength: number | null,
   maxTextLength: number,
 ): string | null {
-  if (!keyPresent) return '请先点击扩展图标，在设置里配置当前模型的凭据。';
-  if (textLength === null || textLength === 0) return '正文为空，暂不支持核稿。';
+  if (!keyPresent) return '尚未配置模型，请点击浏览器工具栏中的 DocReview 图标进行设置。';
+  if (textLength === null || textLength === 0) return '没有读取到正文，无法核稿。';
   if (textLength > maxTextLength) {
-    return `正文超过 ${maxTextLength} 字，当前版本不分段，无法核稿。`;
+    return `正文超过 ${maxTextLength} 字，暂不支持核稿。`;
   }
   return null;
 }
@@ -299,7 +342,7 @@ export function presentGatewayIssues(
       candidateIndex: index,
       ruleId: candidate.ruleId,
       title: rule?.title ?? 'AI 建议',
-      basis: rule?.basis ?? '未列入本地规范目录，仅供阅读参考。',
+      basis: rule?.basis ?? '仅供参考',
       originalText: candidate.originalText,
       suggestedText: candidate.suggestedText,
       explanation: candidate.explanation,
@@ -314,13 +357,13 @@ export function describeWriteStatus(
 ): string | null {
   switch (status) {
     case 'writing':
-      return '正在写入公文…';
+      return '正在修改公文…';
     case 'verified':
-      return '已写入公文正文。';
+      return '已修改公文。';
     case 'restored':
-      return '写入未确认，已恢复原文。';
+      return '修改未能确认，已恢复原文。';
     case 'uncertain':
-      return '无法确认写入结果，已锁定本页后续写入，请刷新页面。';
+      return '无法确认修改结果，已暂停本页的修改功能，请检查公文后刷新页面。';
     case 'failed':
       return formatWriteFailure(errorCode);
     case 'idle':
@@ -332,42 +375,43 @@ export function describeWriteStatus(
 export function describeWriteError(errorCode: WriteErrorCode | null): string {
   switch (errorCode) {
     case 'not-trusted':
-      return '未检测到可信点击，已拒绝写入。';
+      return '请直接点击按钮操作。';
     case 'document-changed':
-      return '文档已变化，请重新核稿后再接受。';
+      return '公文内容已变化，请重新核稿后再接受。';
     case 'source-not-found':
-      return '正文中找不到对应原文，已拒绝写入。';
+      return '公文中找不到这段原文，请手动核对。';
     case 'source-ambiguous':
-      return '原文在正文中出现多处，无法确定位置，已拒绝写入。';
+      return '这段原文在公文中出现多次，无法确定位置，请手动修改。';
     case 'no-change':
-      return '该建议未提供替换文字，请按问题说明手动核对。';
+      return '这条建议没有给出修改后的文字，请按说明手动核对。';
     case 'target-ambiguous':
-      return '未找到唯一公文编辑器，已拒绝写入。';
+      return '无法确定要修改的公文编辑器，请刷新页面后重试。';
     case 'range-mismatch':
-      return 'WPS 文字范围与核稿原文未能对应，已拒绝写入；这不一定表示正文被修改。';
+      return '无法在编辑器中准确找到这段文字，已取消修改，请手动修改。';
     case 'boundary-unsupported':
-      return '无法确认跨段范围为格式一致的普通文本（可能含编号、表格、修订或编辑器未提供检查能力），未写入，请手动核对。';
+      return '这条修改涉及分段、编号、表格或修订等内容，无法自动修改，请手动修改。';
     case 'write-failed':
-      return '写入失败，请重试。';
+      return '修改失败，请重试。';
     case 'inject-failed':
-      return '无法注入写入程序，请重新加载扩展后重试。';
+      return '无法连接公文编辑器，请刷新页面后重试。';
     case 'verify-failed':
-      return '写入后无法确认结果。';
+      return '修改后无法确认结果，请检查公文。';
     case 'restore-failed':
-      return '无法恢复原文。';
+      return '无法恢复原文，请检查公文。';
     case 'uncertain':
-      return '无法确认写入结果，已锁定本页后续写入，请刷新页面。';
+      return '无法确认修改结果，已暂停本页的修改功能，请检查公文后刷新页面。';
     case 'write-locked':
-      return '本页写入已锁定，请刷新页面后重新核稿。';
+      return '本页的修改功能已暂停，请刷新页面后重新核稿。';
     case 'payload-invalid':
-      return '写入请求格式无效。';
+      return '修改请求无效，请重新核稿后再试。';
     case 'internal-error':
-      return '扩展后台异常，请重新加载 DocReview。';
+      return '插件内部出错，请在扩展管理页重新加载 DocReview 后重试。';
     default:
-      return '写入失败，请重试。';
+      return '修改失败，请重试。';
   }
 }
 
+/** Plain-language write failure; the code stays in the copied diagnostics. */
 export function formatWriteFailure(errorCode: WriteErrorCode | null): string {
-  return `${describeWriteError(errorCode)} [${errorCode ?? 'unknown'}]`;
+  return describeWriteError(errorCode);
 }

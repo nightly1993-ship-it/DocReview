@@ -51,29 +51,30 @@ const ISSUE = {
 };
 
 describe('Sidebar review section (expanded)', () => {
-  it('separates model claims from source evidence and leaves unavailable timing unavailable', () => {
+  it('keeps source evidence and stage timings out of the panel and shows only the total time', () => {
     const html = render({ status: 'ready', issues: [{ ...ISSUE, sourceEvidence: {
       initial: { matches: 1, chars: 100, line: 3, tail: 0 },
       current: { matches: 0, chars: 96, line: null, tail: null }, stage: 'accept',
     }, manualReason: '原文已失效' }], rejectedCount: 0, accepted: [], ignored: [], message: null,
     timing: { totalMs: 1500, preparationMs: 100, roundTripMs: 1200, localMs: 5, provider: { response: 1100, parsed: 1110 }, finished: true } });
-    expect(html).toContain('核稿时曾匹配，本次已找不到');
-    expect(html).toContain('未取得');
-    expect(html).toContain('后台解析与校验');
-    expect(html).toContain('0.01 秒');
-    expect(html).toContain('一键接受修订（0）');
+    expect(html).not.toContain('核稿时曾匹配');
+    expect(html).not.toContain('后台解析与校验');
+    expect(html).not.toContain('tokens');
+    expect(html).toContain('本次核稿用时 2 秒');
+    expect(html).toContain('一键接受（0 条）');
   });
   it('counts only pending writable cards for batch accept and exposes stop/progress state', () => {
     const state: SidebarReviewState = { status: 'ready', issues: [ISSUE,
       { ...ISSUE, candidateIndex: 1 }, { ...ISSUE, candidateIndex: 2 },
       { ...ISSUE, candidateIndex: 3, manualReason: '需手动处理' }],
     accepted: [1], ignored: [2], rejectedCount: 0, message: null };
-    expect(render(state)).toContain('一键接受修订（1）');
+    expect(render(state)).toContain('一键接受（1 条）');
     const html = render({ ...state, batch: { total: 1, completed: 0, manual: 1, status: 'running' } });
-    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>一键接受修订（1）/u);
-    expect(html).toContain('停止后续写入');
-    expect(html).toContain('已确认写入 0 / 1 处');
-    expect(html).toContain('1 处需手动核对');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>一键接受（1 条）/u);
+    expect(html).toMatch(/<button[^>]*>停止<\/button>/u);
+    expect(html).toContain('正在逐条修改：已完成 0 / 1 处');
+    const done = render({ ...state, batch: { total: 1, completed: 1, manual: 1, status: 'complete' } });
+    expect(done).toContain('已完成：成功修改 1 处；1 条需手动处理。');
   });
   it('shows one combined before/after card per paragraph in document order', () => {
     const text = '首段事顶，应当办理。\n末段错误。';
@@ -85,7 +86,7 @@ describe('Sidebar review section (expanded)', () => {
     const html = render({ status: 'ready', issues, rejectedCount: 0, accepted: [], ignored: [], message: null });
     expect(html).toContain('按正文顺序');
     expect(html.replace(/<[^>]*>/gu, '')).toContain('首段事项，需要办理。');
-    expect(html).toContain('接受本段全部修改');
+    expect(html).toContain('接受本段修改');
     expect(html).toContain('用词说明');
     expect(html).toContain('笔误说明');
     expect(html.match(/class="docreview-issue"/gu)).toHaveLength(2);
@@ -99,10 +100,10 @@ describe('Sidebar review section (expanded)', () => {
     });
     expect(html).toContain('空格 × 1，换行 × 2');
     expect(html).toContain('删除原文');
-    expect(html).toContain('缺少可定位的文字上下文');
+    expect(html).toContain('只涉及空格或空行');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>需手动处理<\/button>/u);
     expect(html).toMatch(/<button[^>]*docreview-issue-locate[^>]*disabled=""/u);
-    expect(html).not.toContain('点击查看公文中的原文');
+    expect(html).not.toContain('点击定位到原文');
     expect(html).toContain('忽略');
   });
   it('allows locating nonblank manual cards while keeping Accept disabled', () => {
@@ -111,7 +112,7 @@ describe('Sidebar review section (expanded)', () => {
         manualReason: '实际修改涉及段落边界或多个段落，当前不能自动接受，请手动核对。' }],
       rejectedCount: 0, accepted: [], ignored: [], message: null,
     });
-    expect(html).toContain('点击查看公文中的原文');
+    expect(html).toContain('点击定位到原文');
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>需手动处理<\/button>/u);
     expect(html).toMatch(/<button[^>]*docreview-issue-locate/u);
     expect(html).not.toMatch(/<button[^>]*docreview-issue-locate[^>]*disabled/u);
@@ -138,7 +139,7 @@ describe('Sidebar review section (expanded)', () => {
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );
-    expect(html).toContain('请先点击扩展图标，在设置里配置当前模型的凭据');
+    expect(html).toContain('尚未配置模型，请点击浏览器工具栏中的 DocReview 图标进行设置');
     expect(html).not.toContain('开始核稿');
   });
 
@@ -147,13 +148,13 @@ describe('Sidebar review section (expanded)', () => {
       { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       { normalizedText: 'a'.repeat(MAX_TEXT_UTF16 + 1), charCount: MAX_TEXT_UTF16 + 1 },
     );
-    expect(html).toContain(`正文超过 ${MAX_TEXT_UTF16} 字，当前版本不分段，无法核稿。`);
+    expect(html).toContain(`正文超过 ${MAX_TEXT_UTF16} 字，暂不支持核稿。`);
     expect(html).not.toContain('开始核稿');
   });
 
   it('shows the requesting state', () => {
     const html = render({ status: 'requesting', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null });
-    expect(html).toContain('正在请求 AI 核稿…');
+    expect(html).toContain('AI 正在核稿，请稍候…');
     expect(html).not.toContain('docreview-review-thinking');
   });
 
@@ -167,7 +168,7 @@ describe('Sidebar review section (expanded)', () => {
       message: null,
       thinkingPreview: '先核对主送机关',
     });
-    expect(html).toContain('正在请求 AI 核稿…');
+    expect(html).toContain('AI 正在核稿，请稍候…');
     expect(html).toContain('先核对主送机关');
   });
 
@@ -182,8 +183,8 @@ describe('Sidebar review section (expanded)', () => {
       thinkingPreview: '先核对主送机关',
       thinkingAnswerStarted: true,
     });
-    expect(html).toContain('思考完成，正在生成核稿结果…');
-    expect(html).not.toContain('正在请求 AI 核稿…');
+    expect(html).toContain('AI 正在整理核稿结果…');
+    expect(html).not.toContain('AI 正在核稿，请稍候…');
     expect(html).not.toContain('先核对主送机关');
     expect(html).not.toContain('docreview-review-thinking');
   });
@@ -206,6 +207,7 @@ describe('Sidebar review section (expanded)', () => {
   it('shows a failure message', () => {
     const html = render({ status: 'failed', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: 'AI 核稿失败，请检查网络或 API Key 后重试。' });
     expect(html).toContain('AI 核稿失败，请检查网络或 API Key 后重试。');
+    expect(html).toMatch(/<button[^>]*>重新核稿<\/button>/u);
   });
 
   it('shows the stale message', () => {
@@ -230,7 +232,8 @@ describe('Sidebar review section (expanded)', () => {
     expect(html).toContain('测试说明');
     expect(html).toContain('接受');
     expect(html).toContain('忽略');
-    expect(html).toContain('点击查看公文中的原文');
+    expect(html).toContain('点击定位到原文');
+    expect(html).toContain('说明');
     expect(html).toContain('docreview-issue-locate');
   });
 
@@ -246,7 +249,7 @@ describe('Sidebar review section (expanded)', () => {
       writeMessage: '已写入公文正文。',
       writeLocked: false,
     });
-    expect(html).toContain('已写入公文');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>已修改<\/button>/u);
     expect(html).toContain('已写入公文正文。');
     expect(html).toContain('disabled=""');
     expect(html).not.toContain('已忽略');
@@ -326,17 +329,17 @@ describe('Sidebar review section (expanded)', () => {
     });
     expect(html).toContain('已忽略 · 错别字 / 笔误');
     expect(html).toContain('展开');
-    expect(html).toContain('已忽略 1 条，可展开');
+    expect(html).toContain('已忽略 1 条');
     expect(html).not.toContain('事项（修正）');
     expect(html).not.toContain('取消忽略');
   });
 
   it('shows an empty-ready message when no issues resolved', () => {
     const html = render({ status: 'ready', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null });
-    expect(html).toContain('本次核稿未发现可采纳的问题。');
+    expect(html).toContain('未发现需要修改的问题。');
   });
 
-  it('shows the locally-requested model id in the chat panel', () => {
+  it('shows the requested model by name in the chat panel', () => {
     const html = renderToStaticMarkup(
       createElement(Sidebar, {
         snapshot: READY_SNAPSHOT,
@@ -347,10 +350,11 @@ describe('Sidebar review section (expanded)', () => {
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );
-    expect(html).toContain('当前请求：GPT-5.6 Luna（gpt-5.6-luna）');
+    expect(html).toContain('模型：GPT-5.6 Luna');
+    expect(html).not.toContain('gpt-5.6-luna');
   });
 
-  it('shows the two model lines (request + echoed servedModel) when both exist', () => {
+  it('keeps the echoed served model id out of the panel text', () => {
     const html = renderToStaticMarkup(
       createElement(Sidebar, {
         snapshot: READY_SNAPSHOT,
@@ -362,8 +366,8 @@ describe('Sidebar review section (expanded)', () => {
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );
-    expect(html).toContain('当前请求：Grok 4.5（grok-4.5）');
-    expect(html).toContain('接口返回：grok-4.5');
+    expect(html).toContain('模型：Grok 4.5');
+    expect(html).not.toContain('接口返回');
   });
 
   it('omits the 接口返回 line when no servedModel is available', () => {
@@ -375,7 +379,7 @@ describe('Sidebar review section (expanded)', () => {
 
   it('omits the model line when no model info is available', () => {
     const html = render({ status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null });
-    expect(html).not.toContain('当前请求：');
+    expect(html).not.toContain('模型：');
   });
 });
 
@@ -397,134 +401,60 @@ describe('Sidebar layout section (M7 read and M8 apply)', () => {
     expect(html).toMatch(
       /id="docreview-panel-layout"[^>]*aria-labelledby="docreview-tab-layout"(?![^>]*hidden)/u,
     );
-    expect(html).toContain('检查版式');
-    expect(html).toContain('版式检查只读，不会改公文，也不会调用模型。套用标准格式会修改当前编辑内容');
+    expect(html).toContain('开始检查');
+    expect(html).toContain('套用会直接修改公文，但不会自动保存');
     expect(html).toContain('套用标准格式');
   });
 
-  it('renders merged match/mismatch/unchecked findings with 符合/不符合/未检查', () => {
+  it('groups saved-version findings: problems first, not-applicable kinds folded away', () => {
     const layoutReport = {
       templateVersion: 'GBT-9704-2012',
       unit: 'mm' as const,
       items: [
-        {
-          id: 'paper',
-          label: '纸张',
-          expected: 'A4 210 × 297 mm',
-          observed: '210.0 × 297.0 mm',
-          status: 'match' as const,
-        },
-        {
-          id: 'page',
-          label: '页面设置',
-          expected: '天头 37 mm，订口 28 mm，下白边 35 mm，右白边 26 mm',
-          observed: '天头 37.0 mm，订口 40.0 mm，下白边 35.0 mm，右白边 26.0 mm',
-          status: 'mismatch' as const,
-        },
-        {
-          id: 'body',
-          label: '正文',
-          expected: '仿宋_GB2312，3号（16磅）；首行左空2字，两端对齐；一般每面22行×28字',
-          observed: null,
-          status: 'unchecked' as const,
-          reason: 'not-probed' as const,
-          source: 'saved-docx' as const,
-        },
-        {
-          id: 'doc-title',
-          label: '公文标题',
-          expected: '方正小标宋简体，2号（22磅），居中',
-          observed: null,
-          status: 'unchecked' as const,
-          reason: 'not-probed' as const,
-        },
+        { id: 'paper', label: '纸张', expected: 'A4 210 × 297 mm', observed: '210.0 × 297.0 mm', status: 'match' as const },
+        { id: 'page', label: '页面设置', expected: '天头 37 mm，订口 28 mm，下白边 35 mm，右白边 26 mm',
+          observed: '天头 37.0 mm，订口 40.0 mm，下白边 35.0 mm，右白边 26.0 mm', status: 'mismatch' as const },
+        { id: 'body', label: '正文', expected: '仿宋_GB2312，3号（16磅）', observed: null,
+          status: 'unchecked' as const, reason: 'not-probed' as const, source: 'saved-docx' as const },
+        { id: 'doc-title', label: '公文标题', expected: '方正小标宋简体，2号（22磅），居中', observed: null,
+          status: 'unchecked' as const, reason: 'not-probed' as const },
       ],
     };
     const html = renderToStaticMarkup(
       createElement(Sidebar, {
         snapshot: READY_SNAPSHOT,
         onRetry: noop,
-          initialPaneState: 'expanded',
+        initialPaneState: 'expanded',
         keyPresent: false,
         layoutReport,
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );
-    expect(html).toContain('依据 GBT-9704-2012（单位：毫米）');
-    expect(html).toContain('纸张');
-    expect(html).toContain('页面设置');
-    expect(html).toContain('A4 210 × 297 mm');
-    expect(html).toContain('符合');
-    expect(html).toContain('不符合');
-    expect(html).toContain('未检查');
-    expect(html).toContain('基于已保存正文');
-    expect(html).toContain('当前 210.0 × 297.0 mm → 标准 A4 210 × 297 mm');
-    // Unchecked items still show the confirmed standard value, with the
-    // reason on a muted sub-line; applying does not alter report status.
-    expect(html).toContain('仿宋_GB2312');
-    expect(html).toContain('方正小标宋简体');
-    expect(html).toContain('本切片未探测，显示未检查');
-    expect(html).toContain('套用标准格式');
+    const text = html.replace(/<[^>]*>/gu, '');
+    expect(text).toContain('发现 1 项需要调整');
+    expect(text).toContain('纸张与页边距需调整');
+    expect(text).toContain('当前：210.0 × 297.0 毫米；上 37.0 毫米，左 40.0 毫米，下 35.0 毫米，右 26.0 毫米');
+    expect(text).toContain('应为：A4（210 × 297 毫米）；上 37、左 28、下 35、右 26 毫米');
+    expect(text).toContain('本文未涉及：公文标题、正文');
+    expect(text).toContain('以下按已保存的版本检查');
+    expect(text).toContain('重新检查');
+    for (const jargon of ['基于已保存正文', '本切片未探测', '未检查', '单位：', 'GBT-9704-2012（']) {
+      expect(text).not.toContain(jargon);
+    }
   });
 
-  it('renders the post-apply warning without changing report statuses', () => {
-    const html = renderToStaticMarkup(
-      createElement(Sidebar, {
-        snapshot: READY_SNAPSHOT,
-        onRetry: noop,
-          initialPaneState: 'expanded',
-        layoutApplyMessage: '已尝试套用 2 个段落；对齐:2/2（sel:2），行距:2/2（pos:2），缩进:2/2，字体:1/2；当前环境无法读取字体，请目视确认。',
-        layoutReport: {
-          templateVersion: 'GBT-9704-2012',
-          unit: 'mm' as const,
-          items: [
-            {
-              id: 'body-font',
-              label: '正文 字体与字号',
-              expected: '仿宋_GB2312，3号（16磅）',
-              observed: null,
-              status: 'unchecked' as const,
-              reason: 'not-probed' as const,
-            },
-          ],
-        },
-        review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
-      }),
-    );
-    expect(html).toContain('对齐:2/2（sel:2）');
-    expect(html).toContain('行距:2/2（pos:2）');
-    expect(html).toContain('无法读取字体');
-    expect(html).toContain('目视确认');
-    expect(html).toContain('若检查显示对齐不符，请手动设置并保存复核。');
-    expect(html).toContain('未检查');
-  });
-
-  it('renders the bounded total duration text when present', () => {
+  it('shows the apply result message as given, without technical warnings appended', () => {
     const html = renderToStaticMarkup(
       createElement(Sidebar, {
         snapshot: READY_SNAPSHOT,
         onRetry: noop,
         initialPaneState: 'expanded',
-        layoutApplyMessage:
-          '已尝试套用 2 个段落；对齐:2/2（both:2），行距:2/2（obj:2），缩进:2/2，字体:2/2；总用时 12.3 秒；当前环境无法读取字体，请目视确认。',
-        layoutReport: {
-          templateVersion: 'GBT-9704-2012',
-          unit: 'mm' as const,
-          items: [
-            {
-              id: 'body-font',
-              label: '正文 字体与字号',
-              expected: '仿宋_GB2312，3号（16磅）',
-              observed: null,
-              status: 'unchecked' as const,
-              reason: 'not-probed' as const,
-            },
-          ],
-        },
+        layoutApplyMessage: '已套用标准格式（2 段）。复查结果：已检查的项目均符合要求。',
+        layoutReport: { templateVersion: 'GBT-9704-2012', unit: 'mm' as const, items: [] },
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );
-    expect(html).toContain('总用时 12.3 秒');
-    expect(html).toContain('目视确认');
+    expect(html).toContain('已套用标准格式（2 段）。复查结果：已检查的项目均符合要求。');
+    expect(html).not.toContain('若检查显示对齐不符');
   });
 });

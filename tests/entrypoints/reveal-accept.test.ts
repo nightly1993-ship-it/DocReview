@@ -167,7 +167,7 @@ describe('content coordinator reveal/accept serialization', () => {
     expect(count('docreview-review')).toBe(sent);
     expect(props().review?.status).toBe('failed');
     expect(props().diagnosticErrors?.review).toBe('source-read-failed');
-    expect(props().review?.message).toContain('未使用缓存');
+    expect(props().review?.message).toContain('读取公文失败');
   });
 
   it('cancels the old model request on reread and ignores its late result', async () => {
@@ -305,7 +305,7 @@ describe('content coordinator reveal/accept serialization', () => {
       return original(message);
     });
     await props().onApplyLayout!(true);
-    await vi.waitFor(() => expect(props().layoutApplyMessage).toContain('实时复核：0项不符'));
+    await vi.waitFor(() => expect(props().layoutApplyMessage).toContain('已自动重新检查，结果见上方。'));
     expect(props().layoutApplyMessage).not.toContain('无法读取字体');
     expect(props().layoutReport?.items[0]?.source).toBe('live-editor');
     expect(count('docreview-layout-live-read')).toBe(1);
@@ -343,7 +343,7 @@ describe('content coordinator reveal/accept serialization', () => {
     text = anchor + '\r' + anchor;
     await props().onLocateLayout!(anchor,true);
     expect(count('docreview-reveal')).toBe(0);
-    expect(props().layoutLocateMessage).toContain('无法唯一定位');
+    expect(props().layoutLocateMessage).toContain('无法定位');
     text = ORIGINAL;
     const work = props().onLocateLayout!(anchor,true);
     await vi.waitFor(() => expect(count('docreview-reveal')).toBe(1));
@@ -611,13 +611,13 @@ describe('content coordinator reveal/accept serialization', () => {
     props().onRetry();
     await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
     await props().onStartReview!();
-    expect(props().listLabelsMessage).toContain('已识别 1 段自动编号');
+    expect(props().listLabelsMessage).toContain('已识别 1 处自动编号');
     const sent = mocks.sendMessage.mock.calls.filter(([message]) => message.type === 'docreview-review').at(-1)![0];
     expect(parseReviewRequest(sent.request)).toMatchObject({ ok: true, value: {
       text: text.replace(/\r/gu, '\n'), numbering: { paragraphs: [{ line: 2, level: 0, pattern: '（%1）', label: '（一）' }] },
     } });
     expect(JSON.stringify(sent)).not.toContain('SYNTHETIC123');
-    expect(props().listLabelsMessage).toContain('1 段已还原实际序号并加入 AI 阅读视图');
+    expect(props().diagnosticExtras?.numbering).toEqual({ state: 'recognized', paragraphs: 1, labels: 1 });
     expect(props().review?.issues).toHaveLength(2);
     expect(props().review?.issues[0]?.manualReason).toContain('已有自动编号');
     await props().onToggleAccept!(0, true);
@@ -636,7 +636,8 @@ describe('content coordinator reveal/accept serialization', () => {
     props().onRetry();
     await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
     await props().onStartReview!();
-    expect(props().listLabelsMessage).toContain('文档含修订、域或其他暂不支持的正文结构');
+    expect(props().listLabelsMessage).toContain('暂时无法识别自动编号');
+    expect(props().diagnosticExtras?.numbering).toEqual({ state: 'failed', failure: 'complex-content' });
     expect(props().listLabelsMessage).not.toContain('合成正文');
     const sent = mocks.sendMessage.mock.calls.filter(([message]) => message.type === 'docreview-review').at(-1)![0];
     expect(sent.request).not.toHaveProperty('numbering');
@@ -651,7 +652,7 @@ describe('content coordinator reveal/accept serialization', () => {
     await props().onStartReview!();
     const sent = mocks.sendMessage.mock.calls.filter(([message]) => message.type === 'docreview-review').at(-1)![0];
     expect(sent.request).not.toHaveProperty('numbering');
-    expect(props().listLabelsMessage).toContain('未对应');
+    expect(props().listLabelsMessage).toContain('对不上');
     await props().onToggleAccept!(0, true);
     expect(count('docreview-write')).toBe(0);
   });
@@ -662,7 +663,7 @@ describe('content coordinator reveal/accept serialization', () => {
     Object.assign(window, { fetch: () => pending.promise });
     const before = count('docreview-review');
     const work = props().onStartReview!();
-    await vi.waitFor(() => expect(props().listLabelsMessage).toContain('正在核对'));
+    await vi.waitFor(() => expect(props().listLabelsMessage).toContain('正在识别'));
     emit(createDocumentInvalidated());
     pending.resolve(new Response(numberingDocx(numberedP('正文')).slice().buffer));
     await work;
@@ -708,7 +709,7 @@ describe('content coordinator reveal/accept serialization', () => {
     const sent = count('docreview-review');
     await expect(props().onStartReview!()).resolves.toBeUndefined();
     expect(count('docreview-review')).toBe(sent);
-    expect(JSON.stringify(props().review)).toContain('刷新公文页');
+    expect(JSON.stringify(props().review)).toContain('刷新页面');
   });
 
   it('disposes a pending review port and ignores its late answer after invalidation', async () => {
@@ -836,7 +837,7 @@ describe('content coordinator reveal/accept serialization', () => {
     text = ORIGINAL.replace('事顶', '事项');
     await props().onToggleAccept!(0, true);
     expect(count('docreview-write')).toBe(0);
-    expect(props().review?.writeMessage).toContain('找不到对应原文');
+    expect(props().review?.writeMessage).toContain('找不到这段原文');
     expect(props().review?.issues[0]?.manualReason).toContain('已移出可接受列表');
     expect(props().review?.issues[0]?.sourceEvidence).toMatchObject({ initial: { matches: 1 }, current: { matches: 0 }, stage: 'accept' });
     await props().onAcceptAll!(true);
@@ -999,7 +1000,7 @@ describe('content coordinator reveal/accept serialization', () => {
     expect(posted).toHaveLength(reads);
     expect(count('docreview-write')).toBe(0);
     expect(count('docreview-reveal')).toBe(0);
-    expect(props().review?.writeMessage).toContain('缺少可定位的文字上下文');
+    expect(props().review?.writeMessage).toContain('只涉及空格或空行');
     expect(props().review?.writeLocked).toBe(false);
     await props().onToggleAccept!(0, true);
     expect(props().review?.writeStatus).toBe('verified');
@@ -1108,7 +1109,7 @@ describe('content coordinator reveal/accept serialization', () => {
     await props().onStartReview!();
     expect(props().review!.issues[0]!.boundaryReview).toBe(true);
     await props().onToggleAccept!(0, true);
-    expect(props().review!.issues[0]!.manualReason).toContain('无法确认跨段');
+    expect(props().review!.issues[0]!.manualReason).toContain('涉及分段');
     expect(props().review!.accepted).toEqual([]);
     expect(props().review!.writeLocked).toBe(false);
     expect(props().diagnosticErrors!.write).toBe('boundary-unsupported');

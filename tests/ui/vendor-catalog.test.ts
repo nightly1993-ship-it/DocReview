@@ -13,10 +13,10 @@ it('renders one card per vendor, clear IDs/sources and native method controls', 
   expect(html.match(/data-vendor=/g)).toHaveLength(11);
   expect(html).toContain('type="radio"');
   expect(html).toContain('name="access-openai"');
-  expect(html).toContain('刷新未完成');
+  expect(html).toContain('暂时无法获取最新列表');
   expect(html).toContain('deepseek-flash');
   expect(html).toContain('兼容旧名');
   expect(html).toContain('当前使用');
-  expect(html).toContain('请求 ID');
+  expect(html).toContain('模型 ID');
   expect(choose).not.toHaveBeenCalled();
 });

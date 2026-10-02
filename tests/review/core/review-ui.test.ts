@@ -4,10 +4,13 @@ import type { RuleId } from '../../../src/domain/review';
 import type { ResolvedIssue } from '../../../src/domain/review';
 import { RuleCatalog } from '../../../src/review/core/rule-catalog';
 import {
+  describeChatFailure,
   describeReviewFailure,
   displayReviewText,
   manualReviewReason,
   formatReviewFailure,
+  formatWriteFailure,
+  reviewFailureDetailKind,
   groupIssuesByTitle,
   ignoredReviewIssues,
   isDocumentOperationCurrent,
@@ -34,7 +37,7 @@ const issues = [issue(0, 'A'), issue(1, 'B'), issue(2, 'C')];
 
 describe('blank-only review suggestions', () => {
   it.each(['', ' ', '\t', '\r\n\r\n', '\u3000\u00a0'])('requires manual handling for %j', (originalText) => {
-    expect(manualReviewReason({ originalText })).toContain('手动核对');
+    expect(manualReviewReason({ originalText })).toContain('手动修改');
   });
 
   it('keeps contextual whitespace corrections actionable', () => {
@@ -67,24 +70,25 @@ describe('blank-only review suggestions', () => {
 
 describe('describeReviewFailure', () => {
   it('distinguishes key, network and format failures', () => {
-    expect(describeReviewFailure('unauthorized')).toContain('API Key');
+    expect(describeReviewFailure('unauthorized')).toContain('Key');
     expect(describeReviewFailure('timeout')).toContain('超时');
     expect(describeReviewFailure('schema-invalid')).toContain('格式');
     expect(describeReviewFailure('transport-failed')).toContain('网络');
-    expect(formatReviewFailure('upstream-failed', 'HTTP 400')).toContain('[upstream-failed]');
-    expect(formatReviewFailure('upstream-failed', 'HTTP 400')).toContain('HTTP 400');
-    expect(formatReviewFailure('bad-model-output', 'content-not-json length')).toContain(
-      '截断',
-    );
+    // Codes and raw details stay in diagnostics; the sentence is plain language.
+    expect(formatReviewFailure('upstream-failed', 'HTTP 400')).not.toMatch(/\[|HTTP 400|upstream/u);
+    expect(reviewFailureDetailKind('HTTP 400')).toBe('http-400');
+    expect(formatReviewFailure('bad-model-output', 'content-not-json length')).toContain('长度上限');
+    expect(reviewFailureDetailKind('content-not-json length')).toBe('length');
   });
 
   it('distinguishes an interrupted response from receive caps and connection failures', () => {
-    expect(formatReviewFailure('transport-failed', 'response-interrupted; receivedBytes=300')).toContain('接收响应时连接中断');
+    expect(formatReviewFailure('transport-failed', 'response-interrupted; receivedBytes=300')).toContain('连接中断');
     const overflow = formatReviewFailure('bad-model-output', 'response-too-large; scope=stream; received=33; limit=32; unit=bytes');
-    expect(overflow).toContain('接收上限');
+    expect(overflow).toContain('过长');
+    expect(overflow).not.toMatch(/received|limit|bytes/u);
     expect(overflow).not.toContain('检查本机网络');
     expect(overflow).not.toContain('关闭思考');
-    expect(formatReviewFailure('transport-failed', 'response-unavailable; receivedBytes=0')).toContain('无法读取响应');
+    expect(formatReviewFailure('transport-failed', 'response-unavailable; receivedBytes=0')).toContain('无法读取 AI 返回的结果');
   });
 
   it('uses neutral current-model wording, never hardcodes a vendor name', () => {
@@ -94,9 +98,29 @@ describe('describeReviewFailure', () => {
       'upstream-failed',
       'gateway-failed',
     ] as const) {
-      expect(describeReviewFailure(reason)).toContain('当前模型');
-      expect(describeReviewFailure(reason)).not.toContain('DeepSeek');
+      expect(describeReviewFailure(reason)).not.toMatch(/DeepSeek|GLM|OpenAI|Claude|Grok|Kimi/u);
     }
+  });
+});
+
+describe('plain-language failure text', () => {
+  it('turns local failure tokens into the next step without exposing the token', () => {
+    const invalidated = formatReviewFailure('transport-failed', 'extension-invalidated;review');
+    expect(invalidated).toContain('刷新页面');
+    expect(invalidated).not.toContain('extension-invalidated');
+    expect(formatReviewFailure('timeout', 'watchdog;seconds=90')).toContain('长时间没有收到核稿进度');
+    expect(formatReviewFailure('source-read-failed', 'source-read;code=timeout')).toContain('重新读取');
+    expect(reviewFailureDetailKind('watchdog;seconds=90')).toBe('watchdog');
+    expect(reviewFailureDetailKind('free text from a provider')).toBe('other');
+    expect(reviewFailureDetailKind(undefined)).toBeNull();
+  });
+
+  it('keeps chat and write failures free of codes', () => {
+    expect(describeChatFailure('unauthorized')).toContain('Key');
+    expect(describeChatFailure('transport-failed', 'response-interrupted; x=1')).toContain('接收 AI 回复时出错');
+    expect(describeChatFailure('anything-else')).toBe('对话失败，请稍后重试。');
+    expect(formatWriteFailure('range-mismatch')).not.toMatch(/\[|range-mismatch/u);
+    expect(formatWriteFailure(null)).toBe('修改失败，请重试。');
   });
 });
 
@@ -174,7 +198,7 @@ describe('ignored issue partitioning', () => {
     expect(presented).toHaveLength(2);
     expect(presented[0]?.title).toBe('错别字 / 笔误');
     expect(presented[1]?.title).toBe('AI 建议');
-    expect(presented[1]?.basis).toContain('仅供阅读参考');
+    expect(presented[1]?.basis).toBe('仅供参考');
   });
 
   it('groups issues by title and keeps first-seen order', () => {

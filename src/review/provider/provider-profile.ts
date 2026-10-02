@@ -181,19 +181,19 @@ export function validateProviderDraft(
   const model = typeof draft.model === 'string' ? draft.model.trim() : '';
   const maxTokens = draft.maxTokens === undefined ? 16384 : draft.maxTokens;
   if (id.length > 128) {
-    return { ok: false, error: 'Provider ID 过长。' };
+    return { ok: false, error: '配置 ID 过长。' };
   }
   if (name.length === 0 || name.length > 64) {
     return { ok: false, error: '请填写 1–64 字的名称。' };
   }
   if (originPatternFromUrl(baseUrl) === null) {
-    return { ok: false, error: 'Base URL 必须是 http(s) 地址。' };
+    return { ok: false, error: '接口地址必须以 http:// 或 https:// 开头。' };
   }
   if (!chatPath.startsWith('/') && !chatPath.includes('{model}')) {
-    return { ok: false, error: '路径必须以 / 开头，或包含 {model} 占位。' };
+    return { ok: false, error: '接口路径必须以 / 开头，或包含 {model} 占位。' };
   }
   if (model.length === 0 || model.length > 128) {
-    return { ok: false, error: '请填写模型名。' };
+    return { ok: false, error: '请填写模型 ID。' };
   }
   if (
     typeof maxTokens !== 'number' ||
@@ -201,7 +201,7 @@ export function validateProviderDraft(
     maxTokens < 1 ||
     maxTokens > 1_000_000
   ) {
-    return { ok: false, error: 'Max Tokens 必须是 1–1,000,000 的整数。' };
+    return { ok: false, error: '输出上限必须是 1–1,000,000 之间的整数。' };
   }
   const authorizeUrl =
     typeof draft.authorizeUrl === 'string' ? draft.authorizeUrl.trim() : '';
@@ -210,30 +210,30 @@ export function validateProviderDraft(
   const scopes = typeof draft.scopes === 'string' ? draft.scopes.trim() : '';
   if (authDriver === 'oauth-pkce') {
     if (!isHttpsUrl(authorizeUrl) || !isHttpsUrl(tokenUrl)) {
-      return { ok: false, error: 'OAuth 授权地址和 token 地址必须是 HTTPS。' };
+      return { ok: false, error: '授权地址和令牌地址必须是 https:// 地址。' };
     }
-    if (clientId.length === 0) return { ok: false, error: 'OAuth 需要 Client ID。' };
+    if (clientId.length === 0) return { ok: false, error: '请填写 Client ID。' };
     if (apiKeyStyle !== 'bearer') {
-      return { ok: false, error: 'OAuth 令牌必须使用 Bearer。' };
+      return { ok: false, error: '使用登录方式时，Key 传递方式必须选择 bearer。' };
     }
   }
   if (authDriver === 'openai-codex-device' || authDriver === 'xai-device') {
     if (!isHttpsUrl(tokenUrl) || clientId.length === 0) {
-      return { ok: false, error: 'Device Code 档案缺少 HTTPS token 地址或 Client ID。' };
+      return { ok: false, error: '设备码登录配置缺少令牌地址或 Client ID。' };
     }
     if (apiKeyStyle !== 'bearer') {
-      return { ok: false, error: 'Device Code 令牌必须使用 Bearer。' };
+      return { ok: false, error: '设备码登录时，Key 传递方式必须选择 bearer。' };
     }
   }
   if (authDriver === 'agent-plan-key' && apiKeyStyle !== 'bearer') {
-    return { ok: false, error: 'Agent Plan Key 必须使用 Bearer。' };
+    return { ok: false, error: 'Agent Plan Key 的传递方式必须选择 bearer。' };
   }
   if (api === 'google-generative-ai' && !chatPath.includes('{model}')) {
-    return { ok: false, error: 'Google API 路径必须包含 {model} 占位。' };
+    return { ok: false, error: 'Google 接口路径必须包含 {model} 占位。' };
   }
   const compat = draft.compat === undefined ? undefined : parseProtocolCompat(draft.compat);
   if (compat === null || (compat !== undefined && api !== 'openai-completions')) {
-    return { ok: false, error: '兼容参数仅适用于 Chat Completions，且必须使用支持的字段。' };
+    return { ok: false, error: '兼容选项仅适用于 Chat Completions 接口。' };
   }
   return {
     ok: true,

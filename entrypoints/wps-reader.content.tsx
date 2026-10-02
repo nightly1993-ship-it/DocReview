@@ -35,7 +35,7 @@ import { describeReadCapacity } from '../src/wps/read-capacity-message';
 import { DocumentSession } from '../src/document/document-session';
 import { normalizeLineEndings } from '../src/document/normalizer';
 import { observeSource, parseReviewPhaseProgress, parseReviewUsageProgress, type ReviewTiming } from '../src/review/core/review-diagnostics';
-import type { NumericRevealDiagnostic } from '../src/ui/diagnostics';
+import type { DiagnosticExtras, NumericRevealDiagnostic } from '../src/ui/diagnostics';
 import type { WriteMismatchStage } from '../src/wps/one-shot-write';
 import { refreshAfterVerifiedWrite } from '../src/review/core/refresh-context';
 import { describeSourceLocationFailure } from '../src/review/core/source-diagnostic';
@@ -101,6 +101,7 @@ import {
   describeStale,
   describeWriteStatus,
   formatReviewFailure,
+  describeChatFailure,
   isDocumentOperationCurrent,
   manualReviewReason,
   revealReviewReason,
@@ -123,6 +124,7 @@ import {
 } from '../src/review/core/write-transaction';
 import { SIDEBAR_MAX_Z_INDEX } from '../src/ui/sidebar-layout';
 import { Sidebar } from '../src/ui/Sidebar';
+import { buildLayoutView } from '../src/ui/layout-view';
 import sidebarCss from '../src/ui/sidebar.css?inline';
 import { showReloadNotice } from '../src/ui/reload-notice';
 
@@ -139,7 +141,22 @@ const FRESH_READ_TIMEOUT_MS = 10_000;
  * M8 §6: shown when a dispatched layout apply cannot prove a bounded result;
  * the shared sticky writeLocked is set at the same time (no “请重试” copy).
  */
-const LAYOUT_APPLY_UNKNOWN_MESSAGE = '版式套用结果不明，已锁定继续写入。请直接核对公文。';
+const LAYOUT_APPLY_UNKNOWN_MESSAGE = '无法确认套用结果，已暂停本页的修改功能。请检查公文后刷新页面。';
+const LAYOUT_RECHECK_UNAVAILABLE = '暂时无法复查当前格式，请保存公文并刷新页面后重新检查。';
+
+/** Plain-language layout failure; the code itself is kept for diagnostics. */
+function describeLayoutFailure(code: string, action: '格式检查' | '套用'): string {
+  switch (code) {
+    case 'target-ambiguous':
+      return '页面上有多个公文编辑器，无法确定处理哪一个。请只打开一份公文后重试。';
+    case 'no-wps-api':
+      return '没有找到公文编辑器，请确认公文已打开后重试。';
+    case 'inject-failed':
+      return '无法连接公文编辑器，请刷新页面后重试。';
+    default:
+      return `${action}失败，请重试。`;
+  }
+}
 
 const APPROVED_PROFILES = new Set<ProfileId>([APPROVED_PROFILE as ProfileId]);
 const catalog = createOfficialRuleCatalog();
@@ -208,6 +225,7 @@ export default defineContentScript({
     let chatTurns: ChatTurn[] = [];
     let chatBusy = false;
     let chatError: string | null = null;
+    let chatErrorCode: string | null = null;
     // Optional model id echoed by the last successful chat/review (page memory
     // only); never the model's own self-description.
     let servedModel: string | null = null;
@@ -244,6 +262,11 @@ export default defineContentScript({
     let layoutLocateMessage: string | null = null;
     const layoutSchedule = new LayoutRefreshSchedule();
     let layoutPerformance: OneShotLayoutApplyPerformance | null = null;
+    // Technical details kept for 一键复制诊断信息 instead of the visible text.
+    let layoutErrorCode: string | null = null;
+    let layoutApplyBase: string | null = null;
+    let layoutApplyDiagnostic: DiagnosticExtras['layoutApply'] = null;
+    let numberingDiagnostic: DiagnosticExtras['numbering'] = null;
     let listLabelsMessage: string | null = null;
 
     function render(): void {
@@ -258,6 +281,13 @@ export default defineContentScript({
           review={buildSidebarReview()}
           runningVersion={runningVersion}
           diagnosticErrors={{ review: lastFailure, write: writeError, writeStage, reveal: revealDiagnostic }}
+          diagnosticExtras={{
+            reviewDetail: lastFailureDetail ?? null,
+            layoutError: layoutErrorCode,
+            chatError: chatErrorCode,
+            layoutApply: layoutApplyDiagnostic,
+            numbering: numberingDiagnostic,
+          }}
           onStartReview={startReview}
           onToggleAccept={acceptIssue}
           onAcceptAll={acceptAllIssues}
@@ -299,6 +329,9 @@ export default defineContentScript({
       layoutApplyError = null;
       layoutApplyMessage = null;
       layoutPerformance = null;
+      layoutErrorCode = null;
+      layoutApplyBase = null;
+      layoutApplyDiagnostic = null;
     }
 
     function resetReview(): void {
@@ -322,6 +355,7 @@ export default defineContentScript({
       chatTurns = [];
       chatBusy = false;
       chatError = null;
+      chatErrorCode = null;
       servedModel = null;
       // Uncertain lock is sticky for the page lifetime; keep the banner.
       if (!writeLocked) {
@@ -355,7 +389,7 @@ export default defineContentScript({
         if (disposed || ctx.isInvalid || generation !== reviewGeneration) return;
         lastFailure = 'timeout';
         if (timing !== null) timing.ended = performance.now();
-        lastFailureDetail = `连续 ${String(Math.ceil(ms / 1000))} 秒未收到后台进度或回执，请检查扩展连接后重试。`;
+        lastFailureDetail = `watchdog;seconds=${String(Math.ceil(ms / 1000))}`;
         review = applyBackgroundError(review, 'timeout', requestId);
         // Explicitly supersede this request so any subsequently delivered
         // runtime response fails the generation guard below.
@@ -431,6 +465,7 @@ export default defineContentScript({
       resetReview();
       resetLayout();
       listLabelsMessage = null;
+      numberingDiagnostic = null;
       const generation = readGeneration;
       activeRequestId = createSecureRandomId();
       // A fresh DocumentSession (new id) per read; old sessions are discarded.
@@ -460,6 +495,7 @@ export default defineContentScript({
       resetReview();
       resetLayout();
       listLabelsMessage = null;
+      numberingDiagnostic = null;
       activeRequestId = null;
       session.invalidate(errorCode);
       render();
@@ -473,47 +509,49 @@ export default defineContentScript({
     ): Promise<ReviewNumbering | null> {
       const current = (): boolean => generation === reviewGeneration && isCurrentDocument(documentGeneration, documentSession);
       if (!current()) return null;
-      listLabelsMessage = '正在核对已保存文档中的自动编号…';
+      listLabelsMessage = '正在识别公文中的自动编号…';
+      numberingDiagnostic = { state: 'checking' };
       render();
-      let failure = '未找到当前公文的已保存文件入口';
+      let failure = 'unavailable';
       try {
         const fileId = discoverSavedDocxUrl(document) ?? discoverFileId(document);
         if (fileId === undefined) throw new Error('unavailable');
-        failure = '无法读取已保存 DOCX 文件';
         const bytes = await fetchSavedDocx(fileId, window.fetch.bind(window), ownOrigin);
         if (!current()) return null;
         if ('error' in bytes) throw new Error('unavailable');
         const parsed = await parseDocxNumbering(bytes);
         if (!current()) return null;
         if (!parsed.ok) {
-          const reasons = {
-            'complex-content': '文档含修订、域或其他暂不支持的正文结构',
-            styles: '段落样式继承无法确认',
-            definitions: '编号定义缺失或引用无法解析',
-            xml: '文档 XML 结构暂不支持',
-          };
-          failure = parsed.detail === undefined ? '文件不是可解析的 DOCX，或超出读取上限' : reasons[parsed.detail];
+          failure = parsed.detail ?? 'unparseable';
           throw new Error('unsupported');
         }
         const metadata = matchSavedNumbering(parsed, text);
         if (metadata === null) {
-          listLabelsMessage = '已保存版本与当前正文未对应，编号状态未确认；补号建议需手动核对。保存后重新读取并核稿可再次识别。';
+          listLabelsMessage = '自动编号与当前内容对不上（可能有未保存的修改），涉及编号的建议需手动核对。保存公文并刷新页面后可重新识别。';
+          numberingDiagnostic = { state: 'unmatched' };
           return null;
         }
         const fresh = await requestFreshRead();
         if (!current()) return null;
         if (!fresh.ok || normalizeLineEndings(fresh.text).normalizedText !== text) {
-          listLabelsMessage = '正文复核未通过，未使用已保存编号；补号建议需手动核对。';
+          listLabelsMessage = '未能确认自动编号，涉及编号的建议需手动核对。';
+          numberingDiagnostic = { state: 'fresh-failed' };
           return null;
         }
         const labels = metadata.paragraphs.filter((row) => row.label !== undefined).length;
         listLabelsMessage = metadata.paragraphs.length > 0
-          ? `已识别 ${String(metadata.paragraphs.length)} 段自动编号，${String(labels)} 段已还原实际序号并加入 AI 阅读视图（已保存版本，正文已核对）。${labels < metadata.paragraphs.length ? '其余段落标记为已有自动编号。' : ''}`
-          : '已保存版本未发现自动编号（正文已核对）；新增序号仍需在编辑器中确认。';
+          ? `已识别 ${String(metadata.paragraphs.length)} 处自动编号，AI 核稿时会一并参考。`
+          : null;
+        numberingDiagnostic = {
+          state: metadata.paragraphs.length > 0 ? 'recognized' : 'none',
+          paragraphs: metadata.paragraphs.length,
+          labels,
+        };
         return metadata;
       } catch {
         if (current()) {
-          listLabelsMessage = `暂时无法确认自动编号：${failure}。文字核稿可继续；补号建议需手动核对。`;
+          listLabelsMessage = '暂时无法识别自动编号，不影响核稿；涉及编号的建议需手动核对。';
+          numberingDiagnostic = { state: 'failed', failure };
         }
         return null;
       } finally {
@@ -560,21 +598,17 @@ export default defineContentScript({
           const base = layoutReport ?? parsed!;
           layoutReport = { ...base, items: [...live, ...base.items.filter(item => item.source !== 'live-editor')] };
           if (afterApply) {
-            const bad = live.filter(item => item.status === 'mismatch').length;
-            const fields = new Set(['live-font', 'live-size', 'live-spacing', 'live-scaling', 'live-indent', 'live-alignment',
-              'live-line', 'live-before', 'live-after', 'live-widow', 'live-sections']);
-            const checked = live.filter(item => fields.has(item.id));
-            const unknown = checked.filter(item => item.status === 'unchecked').length;
-            const conclusion = checked.length === 0 ? '实时复核暂不可用，请重新检查。'
-              : `实时复核：${bad}项不符，${unknown}项无法确认；详见当前编辑器检查结果。`;
-            layoutApplyMessage = `${(layoutApplyMessage ?? '').replace('正在复核当前格式。', '')} ${conclusion}`;
+            // The summary card above already shows the re-check result.
+            const conclusion = buildLayoutView(layoutReport).source === 'live'
+              ? '已自动重新检查，结果见上方。' : LAYOUT_RECHECK_UNAVAILABLE;
+            layoutApplyMessage = `${layoutApplyBase ?? ''}${conclusion}`;
           }
           render();
         } else if (afterApply) {
-          layoutApplyMessage = `${layoutApplyMessage ?? ''} 实时复核暂不可用，请保存后重新检查。`;
+          layoutApplyMessage = `${layoutApplyBase ?? ''}${LAYOUT_RECHECK_UNAVAILABLE}`;
         }
       } catch {
-        if (afterApply && isCurrentDocument(generation, owner)) layoutApplyMessage = `${layoutApplyMessage ?? ''} 实时复核暂不可用，请重新检查。`;
+        if (afterApply && isCurrentDocument(generation, owner)) layoutApplyMessage = `${layoutApplyBase ?? ''}${LAYOUT_RECHECK_UNAVAILABLE}`;
       } finally {
         liveReadBusy = false;
         if (isCurrentDocument(generation, owner)) {
@@ -595,6 +629,7 @@ export default defineContentScript({
       layoutSchedule.reset();
       layoutLocateMessage = null;
       layoutError = null;
+      layoutErrorCode = null;
       layoutReport = null;
       render();
       try {
@@ -603,16 +638,19 @@ export default defineContentScript({
         })) as unknown;
         if (!isCurrentDocument(documentGeneration, documentSession)) return;
         if (!isBackgroundResponse(raw)) {
-          layoutError = '版式读取失败，请重试。';
+          layoutError = '格式检查失败，请重试。';
+          layoutErrorCode = 'invalid-response';
           return;
         }
         if (!raw.ok) {
-          layoutError = `版式读取失败：${raw.error}`;
+          layoutError = describeLayoutFailure(raw.error, '格式检查');
+          layoutErrorCode = raw.error;
           return;
         }
         const parsed = parseLayoutReportResponse(raw);
         if (parsed === null) {
-          layoutError = '版式读取失败，请重试。';
+          layoutError = '格式检查失败，请重试。';
+          layoutErrorCode = 'invalid-response';
           return;
         }
         const fileId = discoverSavedDocxUrl(document) ?? discoverFileId(document);
@@ -643,13 +681,16 @@ export default defineContentScript({
         );
       } catch {
         if (isCurrentDocument(documentGeneration, documentSession)) {
-          layoutError = '版式读取失败，请检查网络后重试。';
+          layoutError = '格式检查失败，请检查网络后重试。';
+          layoutErrorCode = 'network-error';
         }
       } finally {
         if (isCurrentDocument(documentGeneration, documentSession)) {
           layoutBusy = false;
-          scheduleLiveRefresh();
           render();
+          // Read the current editor right away so the merged result does not
+          // switch from the saved view a few seconds later; backoff follows.
+          void refreshLiveLayout();
         }
       }
     }
@@ -657,7 +698,7 @@ export default defineContentScript({
     async function startLayoutApply(trusted: boolean): Promise<void> {
       if (disposed || ctx.isInvalid) return;
       if (!trusted) {
-        layoutApplyError = '请使用页面按钮操作版式套用。';
+        layoutApplyError = '请直接点击「套用标准格式」按钮。';
         layoutApplyMessage = null;
         layoutPerformance = null;
         render();
@@ -665,7 +706,7 @@ export default defineContentScript({
       }
       const snap = session.snapshot();
       if (writeLocked) {
-        layoutApplyError = '前一次写入结果不明，已锁定继续写入。';
+        layoutApplyError = '上一次修改的结果无法确认，已暂停本页的修改功能。请检查公文后刷新页面。';
         layoutApplyMessage = null;
         layoutPerformance = null;
         render();
@@ -686,6 +727,9 @@ export default defineContentScript({
       layoutApplyBusy = true;
       layoutApplyError = null;
       layoutApplyMessage = null;
+      layoutApplyBase = null;
+      layoutApplyDiagnostic = null;
+      layoutErrorCode = null;
       layoutPerformance = null;
       render();
       try {
@@ -765,13 +809,14 @@ export default defineContentScript({
           const stage = PRE_WRITE_LAYOUT_APPLY_ERRORS.includes(raw.error)
             ? ({ stage: 'pre-write-failure' } as const)
             : ({ stage: 'unknown-failure' } as const);
+          layoutErrorCode = raw.error;
           if (shouldLockAfterLayoutApply(stage)) {
             // api-unsupported / inject-failed / apply-failed 等可能已写页边：锁死。
             writeLocked = true;
             layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
           } else {
             // 已知发出前失败（frame 不唯一 / API 缺失 / 请求被拒）：未写文档，可重试。
-            layoutApplyError = `版式套用失败：${raw.error}`;
+            layoutApplyError = describeLayoutFailure(raw.error, '套用');
           }
           return;
         }
@@ -783,24 +828,23 @@ export default defineContentScript({
           }
           return;
         }
-        // 简洁展示本次套用总用时（严格白名单内的有界整数，毫秒转秒）；
-        // 旧响应无 performance 字段时不显示，手动保存复核文案保持不变。
+        // Counts, the technical summary and timings go to diagnostics; the
+        // message keeps only what the user may need to act on.
         layoutPerformance = applied.performance ?? null;
-        const applySeconds =
-          applied.performance === undefined
-            ? undefined
-            : (applied.performance.totalMs / 1000).toFixed(1);
-        layoutApplyMessage = `${
-          applied.summary === undefined
-            ? `已尝试套用 ${applied.applied} 个段落`
-            : `已尝试套用 ${applied.applied} 个段落；${applied.summary}`
+        layoutApplyDiagnostic = {
+          applied: applied.applied,
+          ...(applied.counts === undefined ? {} : { counts: applied.counts }),
+          ...(applied.summary === undefined ? {} : { summary: applied.summary }),
+        };
+        const tablesLeft = applied.counts === undefined
+          ? 0 : Math.max(0, applied.counts.tables.detected - applied.counts.tables.autofit);
+        const numberingSkipped = Number(/自动编号:识别\d+段\/未能确认(\d+)段/u.exec(applied.summary ?? '')?.[1] ?? 0);
+        layoutApplyBase = `已套用标准格式（${applied.applied} 段）。${
+          tablesLeft > 0 ? `${tablesLeft} 个表格未能自动调整宽度，请在 WPS 中手动调整。` : ''
         }${
-          applySeconds === undefined ? '' : `；总用时 ${applySeconds} 秒`
-        }；正在复核当前格式。请手动保存并刷新后核对保存结果。${
-          applied.counts !== undefined && applied.counts.tables.autofit < applied.counts.tables.detected
-            ? '部分表格未自动适应页面宽度，请在 WPS 中检查并手动调整。'
-            : ''
+          numberingSkipped > 0 ? `${numberingSkipped} 段自动编号无法确认层级，已跳过，请手动核对。` : ''
         }`;
+        layoutApplyMessage = `${layoutApplyBase}正在重新检查…`;
       } catch {
         if (
           applyDispatched &&
@@ -811,7 +855,7 @@ export default defineContentScript({
             layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
           }
         } else if (isCurrentDocument(documentGeneration, documentSession)) {
-          layoutApplyError = '版式套用失败，请检查编辑器状态后重试。';
+          layoutApplyError = '套用失败，请确认公文编辑器正常后重试。';
         }
       } finally {
         if (mutationOwner === 'layout') mutationOwner = null;
@@ -889,7 +933,7 @@ export default defineContentScript({
       const failFreshRead = (code: ReadOutcomeErrorCode | 'unknown') => {
         if (!currentReview()) return;
         lastFailure = 'source-read-failed';
-        lastFailureDetail = `无法复核当前正文，未使用缓存内容继续核稿。[${code}]`;
+        lastFailureDetail = `source-read;code=${code}`;
         review = applyBackgroundError(review, lastFailure, requestId);
         if (timing !== null) timing.ended = performance.now();
         render();
@@ -980,8 +1024,8 @@ export default defineContentScript({
       } catch (error) {
         const invalidated = error instanceof Error && error.message.includes('Extension context invalidated');
         fail('transport-failed', invalidated
-          ? '扩展已重新加载或停用，请刷新公文页后重试。'
-          : '无法连接扩展后台，请检查扩展状态后重试。');
+          ? 'extension-invalidated;review'
+          : 'background-unreachable;review');
         return;
       } finally {
         endModelRequest(requestId);
@@ -1108,10 +1152,10 @@ export default defineContentScript({
       try {
         const fresh = await requestFreshRead();
         if (!isCurrentDocument(generation, owner)) return;
-        if (!fresh.ok) { layoutLocateMessage = '当前正文无法读取，已取消定位。'; return; }
+        if (!fresh.ok) { layoutLocateMessage = '读取公文失败，无法定位。'; return; }
         const located = locateRevealRawRange(fresh.text, anchor);
         if (!located || located.occurrenceCount !== 1) {
-          layoutLocateMessage = '原文已变化或存在重复，无法唯一定位，请重新检查或手动查找。'; return;
+          layoutLocateMessage = '这一段已变化或有重复内容，无法定位，请重新检查或手动查找。'; return;
         }
         const response = await browser.runtime.sendMessage({ type: 'docreview-reveal', request: {
           rawStart: located.start, rawEnd: located.end, originalText: fresh.text.slice(located.start, located.end),
@@ -1133,7 +1177,7 @@ export default defineContentScript({
     ): Promise<void> {
       if (disposed || ctx.isInvalid) return;
       if (!trusted) {
-        revealMessage = '请使用页面按钮查看原文。';
+        revealMessage = '请直接点击建议进行定位。';
         render();
         return;
       }
@@ -1177,7 +1221,7 @@ export default defineContentScript({
           reviewIdentity === null ||
           reviewIdentity.documentSessionId !== documentSession.id
         ) {
-          revealMessage = '文档已变化，请重新核稿后再查看原文。';
+          revealMessage = '公文已变化，请重新核稿后再定位。';
           render();
           return;
         }
@@ -1185,7 +1229,7 @@ export default defineContentScript({
         refreshSourceEvidence(candidateIndex, normalizeLineEndings(raw).normalizedText, 'reveal');
         if (located === null) {
           revealDiagnostic = { errorCode: 'source-not-found' };
-          revealMessage = '正文中找不到这段原文，请对照侧栏自行查找。';
+          revealMessage = '公文中找不到这段原文，请手动查找。';
           render();
           return;
         }
@@ -1201,7 +1245,7 @@ export default defineContentScript({
         const parsed = parseRevealOutcomeResponse(rawResponse);
         if (parsed === null) {
           revealDiagnostic = { errorCode: 'unknown' };
-          revealMessage = '定位结果不明，请直接在公文中查找原文。';
+          revealMessage = '定位未完成，请在公文中手动查找。';
           render();
           return;
         }
@@ -1232,7 +1276,7 @@ export default defineContentScript({
         render();
       } catch {
         if (isCurrentReveal()) {
-          revealMessage = '定位失败，请直接在公文中查找原文。';
+          revealMessage = '定位失败，请在公文中手动查找。';
           render();
         }
       } finally {
@@ -1594,7 +1638,8 @@ export default defineContentScript({
           before: freshSnapshot.normalizedText, after: expectedAfter, start: resolved.normalizedRange.start,
           original: resolved.originalText, suggestion: resolved.suggestedText, accepted, ignored,
         });
-        listLabelsMessage = '正文已修改；编号信息来自本次核稿前的已保存版本，下次核稿将重新核对。';
+        listLabelsMessage = '公文已修改，下次核稿时会重新识别自动编号。';
+        if (numberingDiagnostic !== null) numberingDiagnostic = { ...numberingDiagnostic, state: 'edited' };
         const nextFingerprint = documentSession.snapshot().fingerprint;
         if (
           committed &&
@@ -1694,6 +1739,7 @@ export default defineContentScript({
       chatTurns = [...chatTurns, { role: 'user', text }];
       chatBusy = true;
       chatError = null;
+      chatErrorCode = null;
       render();
       const messages = buildChatWireMessages(
         session.snapshot().normalizedText,
@@ -1711,10 +1757,12 @@ export default defineContentScript({
         if (!isCurrentDocument(documentGeneration, documentSession)) return;
         if (!isBackgroundResponse(raw)) {
           chatError = '对话失败，请重试。';
+          chatErrorCode = 'invalid-response';
           return;
         }
         if (!raw.ok) {
-          chatError = `${raw.error}${raw.detail !== undefined ? ` ${raw.detail}` : ''}`;
+          chatError = describeChatFailure(raw.error, raw.detail);
+          chatErrorCode = raw.error;
           return;
         }
         if (!('text' in raw) || typeof raw.text !== 'string') {
@@ -1729,6 +1777,7 @@ export default defineContentScript({
       } catch {
         if (isCurrentDocument(documentGeneration, documentSession)) {
           chatError = '对话失败，请检查网络后重试。';
+          chatErrorCode = 'network-error';
         }
       } finally {
         endModelRequest(modelRequestId);

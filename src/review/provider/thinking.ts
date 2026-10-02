@@ -19,13 +19,13 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export const THINKING_STORAGE_KEY = 'reviewThinkingLevel' as const;
 
 export const THINKING_LEVEL_LABELS: Readonly<Record<ThinkingLevel, string>> = {
-  none: 'none（关闭）',
-  minimal: 'minimal（极低）',
-  low: 'low（低）',
-  medium: 'medium（中）',
-  high: 'high（高）',
-  xhigh: 'xhigh（极高）',
-  max: 'max（最强）',
+  none: '关闭',
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最强',
 };
 
 export function isThinkingLevel(value: unknown): value is ThinkingLevel {
