@@ -4,7 +4,7 @@
 
 ## 当前试用
 
-当前为 **2.1.13 试用候选**。真实场景验收尚未完成。支持一键逐条接受可写修订，失败即停止；核稿正文仅发送一份并保留自动编号辅助信息，总时限统一 20 分钟。
+当前候选版本以 [`PROJECT.md`](PROJECT.md) 的“扩展候选版本”和 [`CHANGELOG.md`](CHANGELOG.md) 首条为准，真实场景验收尚未完成；待验收项见 [`docs/tasks/current.md`](docs/tasks/current.md)。
 
 - [迭代与验收入口](docs/pilot/README.md)
 - [安装、更新和回退](docs/pilot/installation.md)
@@ -29,7 +29,7 @@ pnpm check
 
 | 路径 | 职责 |
 |---|---|
-| `entrypoints/` | WXT Background、Popup 和 Content Script 入口 |
+| `entrypoints/` | WXT Background、Popup、设置页（Options）和 Content Script 入口 |
 | `src/document/` | 文档快照、规范化、指纹和会话 |
 | `src/review/` | 核稿分域：`core/`、`gateway/`、`provider/`、`auth/`；根目录只留跨域接线与消息协议 |
 | `src/layout/` | GB/T 9704 版式分类、解析、比对和报告 |

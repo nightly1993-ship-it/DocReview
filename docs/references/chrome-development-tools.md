@@ -88,4 +88,4 @@ DISABLE_TELEMETRY=1 pnpm dlx modern-web-guidance@0.0.187 retrieve \
 - [Chrome DevTools：客户端配置](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/client-configurations.md)
 - [Codex：MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
-本文件记录开发环境接入。产品候选仍为2.1.32；真实写入验收继续使用 `docs/tasks/current.md`。
+本文件记录开发环境接入；真实写入验收使用 `docs/tasks/current.md`。

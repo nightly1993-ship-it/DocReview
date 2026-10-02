@@ -13,7 +13,7 @@
 | UI | React + Shadow DOM | 页面内长列表体验与样式隔离 |
 | WPS | 只调用 OA 已有 `WPSOpenApi` | 不引入、初始化或打包第二套 WPS |
 | 测试 | Vitest；真实 OA 人工验收 | 单元/契约测试不能替代宿主验收 |
-| AI | Extension → ModelGatewayClient → Gateway | 扩展不保存供应商 Key 或 Provider adapter |
+| AI | 浏览器原生 Model Registry：Catalog → Provider Profile → API Adapter → Auth Driver（ADR-001） | 用户显式选择模型；Key/token 只存 `storage.local`；不嵌入第三方运行时 |
 
 ## 可参考但不直接采用
 
@@ -25,6 +25,7 @@
 | `zhlint` | 以后确有确定性标点规则时评估 | V1.0 不引入 |
 | `autocorrect` | `zhlint` 的成熟替代候选 | 不与 zhlint 同时维护 |
 | `pycorrector` | 未来内部审校服务候选 | 不在 Chrome 扩展内直接运行 |
+| Pi、CodexBar、Volcengine Ark CLI 等 | M6 认证与协议的参考实现 | 只做浏览器内有界改写，不导入其运行时；来源与许可见 `docs/third-party-notices.md` |
 
 ## 许可证与安全门禁
 

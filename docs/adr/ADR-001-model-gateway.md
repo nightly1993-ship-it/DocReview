@@ -31,7 +31,7 @@ Review / Chat → Model Catalog → Provider Profile → API Adapter → Auth Dr
 ## 订阅连接器
 
 - **ChatGPT Plus/Pro**：使用获批 `auth.openai.com` Codex Device Code 常量和 `chatgpt.com/backend-api/codex/responses`；access JWT 必须安全提取 `chatgpt_account_id`，请求发送对应 account header。标记实验性。
-- **SuperGrok/X Premium**：用户补充批准 `https://auth.x.ai/*` 及 Pi 参考 client/scope/device/token 常量；API 使用 `https://api.x.ai/v1` Responses/Completions，`grok-4.6` 预置走 `/responses`。标记实验性。
+- **SuperGrok/X Premium**：用户补充批准 `https://auth.x.ai/*` 及 Pi 参考 client/scope/device/token 常量；API 使用 `https://api.x.ai/v1` Responses/Completions，`grok-4.7` 预置走 `/responses`。标记实验性。
 - **官方 DeepSeek**：Chat Completions 在已配置官方 Base URL（`https://api.deepseek.com` 或其 `/v1`）且 thinkingFormat 为 deepseek 时使用有界 SSE；thinking.type 与顶层 reasoning_effort 分开发送，复用现有进度/超时/完整响应门禁。不影响其他兼容端点及 GLM 的独立参数映射；每次请求的 Profile/凭据和流状态隔离。
 - **GLM Coding Plan**：使用套餐专属 Key，经现有 API Key/Bearer Driver 与 OpenAI Chat Completions Adapter 固定调用 `https://open.bigmodel.cn/api/coding/paas/v4/chat/completions`（`stream: true`，因非流式 + max 思考无法结束）；默认 `glm-5.3`，可显式选择 `glm-5.3-flash`。请求发送 `thinking: { type: "enabled", clear_thinking: false }`，七档本地思考级别必须显式映射为 `reasoning_effort`：`none/minimal/low → low`、`medium/high → high`、`xhigh/max → max`，不得发送 `thinking.type: disabled`，不得因省略字段而落入服务端默认档位。不回退到智谱普通 API、其他模型或 Provider；待真实账号验收。
 - **火山方舟 Agent Plan**：使用 `api/plan/v3` 套餐专属 Key，普通方舟 Key 不适用；静态模型目录可选择 Responses/Completions并允许用户手工调整模型 ID。

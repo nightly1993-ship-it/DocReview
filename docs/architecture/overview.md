@@ -5,7 +5,7 @@
 ## 运行结构
 
 ```text
-Popup / Shadow DOM Sidebar
+Popup / Options / Shadow DOM Sidebar
 ├── 核稿与对话 UI
 ├── Provider / Model 配置 UI
 ├── 文本 Accept
@@ -86,9 +86,10 @@ WPS 正文 → 本地快照/指纹 → 模型建议
 ### 版式检查与套用
 
 ```text
-OA 同源已保存 docx → 内存解析 → GB/T 9704 报告
-用户点击套用 → 本地结构识别 → 单 frame one-shot MAIN
-→ 用户手动保存 → 再次读取已保存 docx 复核
+检查：当前编辑器有效格式（单 frame one-shot MAIN 只读）
+    + OA 同源已保存 docx（内存解析）→ 两种来源分列的 GB/T 9704 报告
+套用：用户点击 → 本地结构识别 → 单 frame one-shot MAIN → 自动只读复核
+→ 用户手动保存、刷新 → 再次读取已保存 docx 复核
 ```
 
 文本与版式 transaction 相互独立；任何套用结果都不能直接替代保存后复核。
