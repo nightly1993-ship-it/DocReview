@@ -1109,13 +1109,32 @@ describe('content coordinator reveal/accept serialization', () => {
     await props().onStartReview!();
     expect(props().review!.issues[0]!.boundaryReview).toBe(true);
     await props().onToggleAccept!(0, true);
-    expect(props().review!.issues[0]!.manualReason).toContain('涉及分段');
+    expect(props().review!.issues[0]!.manualReason).toContain('无法确认段落结构');
     expect(props().review!.accepted).toEqual([]);
     expect(props().review!.writeLocked).toBe(false);
     expect(props().diagnosticErrors!.write).toBe('boundary-unsupported');
     expect(text).toBe(ORIGINAL);
     await props().onToggleAccept!(0, true);
     expect(count('docreview-write')).toBe(1);
+  });
+
+  it('shows the specific refusal reason and records it for diagnostics', async () => {
+    const send = mocks.sendMessage.getMockImplementation()!;
+    mocks.sendMessage.mockImplementation(async (message: { type: string; request: { requestId: string } }) => {
+      if (message.type === 'docreview-review') return { ok: true, value: { schemaVersion: 1,
+        requestId: message.request.requestId, issues: [{ ...ISSUES[0],
+          originalText: '现将有关事顶通知如下。\n请各单位办理。', suggestedText: '现将有关事项通知如下。请各单位办理。' }] } };
+      if (message.type === 'docreview-write') {
+        return { ok: true, outcome: { ok: false, errorCode: 'boundary-unsupported', reason: 'numbering' } };
+      }
+      return await send(message);
+    });
+    await props().onStartReview!();
+    await props().onToggleAccept!(0, true);
+    expect(props().review!.issues[0]!.manualReason).toContain('自动编号');
+    expect(props().review!.writeLocked).toBe(false);
+    expect(props().diagnosticExtras!.writeReason).toBe('numbering');
+    expect(text).toBe(ORIGINAL);
   });
 
   it('reveals a conflicted paragraph but does not dispatch a write', async () => {

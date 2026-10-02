@@ -80,12 +80,28 @@ Background 内存 ledger 只用于去重/失败关闭，不恢复执行。Worker
 ### 4.1 受控跨段写入（2026-09-12 用户明确授权）
 
 - 原文与建议各不超过2048个UTF-16单元、4段，首尾不能是换段符，均有非空白文字；除LF外的控制字符（含制表符、单元格、域和分页标记）拒绝。保留完整唯一上下文，不循环写卡片内的段落。
-- MAIN额外只读：Document.TrackRevisions必须为false、Shapes.Count为0；Range.Information({Type:12})明确不在表中；Tables/Fields/Revisions/InlineShapes/ContentControls/Hyperlinks/Bookmarks.Count为0；ListFormat.ListType为0；Paragraphs.Count与本范围实际换段数一致。
+- 公开接口门禁（未核对构建，或原生模型不可用时）——MAIN额外只读：Document.TrackRevisions必须为false、Shapes.Count为0；Range.Information({Type:12})明确不在表中；Tables/Fields/Revisions/InlineShapes/ContentControls/Hyperlinks/Bookmarks.Count为0；ListFormat.ListType为0；Paragraphs.Count与本范围实际换段数一致。
 - Range.Style或Style.NameLocal，以及Font的Name/NameFarEast/Size/Bold/Italic/Underline/Color/StrikeThrough/Superscript/Subscript/Spacing/Scaling，ParagraphFormat的Alignment/FirstLineIndent/LeftIndent/RightIndent/SpaceBefore/SpaceAfter/SpaceBeforeAuto/SpaceAfterAuto/LineUnitBefore/LineUnitAfter/LineSpacingRule/LineSpacing/KeepWithNext/KeepTogether/PageBreakBefore/WidowControl/OutlineLevel必须均可读取、无混合值。新增接口仅用于只读能力检查，不允许修改格式、编号或集合。
 - 整个元数据检查有2.5秒上限；缺失、异常或超时均返回写前`boundary-unsupported`，卡片移到手动处理，仍可只读定位。超时后的异步读取不会触发写入。
 - 只使用已观察到的一致CR/LF/CRLF段落编码；恢复最后一个已删除的边界时，可使用本事务原文保存的原始编码。赋值Range最后重新取得并复核；一次Text赋值前即标记结果可能改变，setter抛错也按结果未知处理。
 - 写后完整上下文、段数、结构、样式及上述格式值必须再次一致，再走原有Isolated全文复读；检查失败返回`verify-failed`并锁定，不重放、不补写格式。仅原有坐标绑定恢复协议允许的情况才恢复文字；不能保证格式时不自动恢复。
 - 本地模拟不证明真实OA具备所有接口或保持格式。真实候选验收见A25，缺少接口的编辑器仍需手动处理。
+
+#### 已核对构建的原生门禁（2.1.48，2026-10-02 用户要求在安全前提下实现）
+
+- 依据：2026-10-02 只读探查（`docs/evidence/poc.md`）显示，当前部署的公开 Range 缺少 Style/ListFormat/Tables/Fields/Revisions/Bookmarks/Hyperlinks/InlineShapes，Font.Name/Size 与 ParagraphFormat 各属性不可读，上述公开门禁在此永远拒写；测试公文处于修订模式。
+- 启用条件：仅 `revision-stable-read.ts` 的四个已核对构建，WPSOpenApi 与宿主文档对象一致，原生全文长度 1–500000 且 `final.collectPapxs/collectChpxs` 连续覆盖全文（各段 `good`、位置衔接）。否则返回 null，沿用公开门禁。原生全文在本范围必须与经复核的 Range 读数（修订文档为宿主公开投影对应的原生文本）逐字相等，否则拒写。
+- 门禁（同样 2.5 秒上限，只读）：
+  - TrackRevisions 为 false；为 true 时宿主必须处于隐藏修订的最终状态视图（`isRevisionHiddenMode() === true`），其他值拒写。
+  - 文档 Shapes/InlineShapes/Fields 及范围 ContentControls 的 Count 为 0。
+  - 范围原生文本除段落标记外无控制字符（单元格、域、对象、分页、手动换行等）。
+  - 范围覆盖的原生段落不超过 8 个（含隐藏的已删除段落标记），均 `nest_level=0`、`para_type=0`、无 `table_row`，`list_id=-1` 且 `hasAutoNum()===false`。
+  - 各段基础样式、对齐、缩进（绝对值与字符数）、段前段后（含自动与行单位）、行距、孤行/与下段同页/段中不分页/段前分页、`sup_line_num`、`list_level` 的签名一致；缺少对齐、首行缩进、行距或样式读数视为编辑器无法确认。
+  - 实际修改区间内每个可见段落标记两侧最近的可见文字字符格式（中西文字体、字号、加粗、倾斜、下划线、删除线、缩放、字距、颜色）一致；一侧为空段时不比较。
+- 修订文档的实际修改区间仍不得覆盖隐藏修订（`revision-overlap`）；完整上下文可以含未修改的隐藏历史。写前在可见正文（核稿坐标）确认上下文起点处即为原文。
+- 写后：一次赋值后立即重新映射可见正文，前缀、建议文字及其后全部正文须与写前逐字对应；建议文字所在原生段落仍须满足上述段落条件且签名与写前一致。`restoreRange` 取建议文字的实际原生范围。任一项失败返回 `verify-failed` 并锁定；不调用格式、编号、修订或视图接口，不接受/拒绝修订，不补写格式、不重放。
+- 拒写原因：`boundary-unsupported` 可附带有限 `reason`（size/encoding/view/objects/special-content/table/numbering/paragraph-format/character-format/unverified-editor/timeout），公开与原生门禁共用；消息层只允许它随 `boundary-unsupported` 出现并按枚举严格校验。侧栏按原因说明为何需手动处理，复制诊断只保留该枚举。
+- 仍手动处理：跨表格单元格、自动编号段落、会覆盖已删除修订的修改、段落或拼接处字符格式不一致、含图形/域/内容控件的公文、修订标记视图、超出 4 段/2048 字。
 
 ## 5. 复读与恢复
 
@@ -149,7 +165,7 @@ Background 内存 ledger 只用于去重/失败关闭，不恢复执行。Worker
 
 - 核稿的稳定可见正文与 WPS 原生字符坐标不同。仅在 `revision-stable-read.ts` 已核对的四个构建脚本及全部只读元数据校验通过时，MAIN 以同一可见正文确认完整原文唯一性，再按被隐藏字符的位置映射原生范围；未知构建继续使用原公开 API 校准路径。
 - 只读能力沿用稳定读取的 `APP.data.doc`、`final.collectChpxs`、`specHidden.prime/getText/hiddens` 与宿主修订可见性判断。完整上下文与两侧 Range 读数必须逐字等于同范围宿主公开投影，才能以对应原生文本做最小差异计算；不能去掉未知额外字符或用全文长度差猜坐标。
-- 未修改的上下文可以含隐藏历史，实际一次赋值区间必须连续、无隐藏字符、与 Range.Text 逐字相等。若最小改动跨过隐藏字符，返回 `range-mismatch/revision-overlap` 并转手动。跨段修改不从此路径新增授权，返回 `boundary-unsupported`。
+- 未修改的上下文可以含隐藏历史，实际一次赋值区间必须连续、无隐藏字符、与 Range.Text 逐字相等。若最小改动跨过隐藏字符，返回 `range-mismatch/revision-overlap` 并转手动。跨段修改（2.1.48 起）同样进入 §4.1 已核对构建的原生门禁，不在此路径另行放宽。
 - 每次复核重新确认原生正文、文档对象及完整修订可见性；允许缓存补齐已知删除修订，新增未知隐藏范围拒绝。最终赋值 Range 仍最后创建，直接读数与原文相等并再次确认原生快照后才赋值。没有修订接受/拒绝、视图/缓存修改、额外原生命令或自动保存。
 - 恢复仍绑定本事务返回的原生坐标，不能重定位。写后仍由原有稳定全文复读确认，失败继续沿用 `uncertain` 规则。
 - 写入失败诊断可选 `stage`，仅允许 `revision-read/content/context/coordinates/revision-overlap/flanks/final-range`；仅 `range-mismatch` 可携带，消息层严格校验，复制诊断仅保留白名单阶段，不含正文。

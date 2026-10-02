@@ -36,7 +36,7 @@ import { DocumentSession } from '../src/document/document-session';
 import { normalizeLineEndings } from '../src/document/normalizer';
 import { observeSource, parseReviewPhaseProgress, parseReviewUsageProgress, type ReviewTiming } from '../src/review/core/review-diagnostics';
 import type { DiagnosticExtras, NumericRevealDiagnostic } from '../src/ui/diagnostics';
-import type { WriteMismatchStage } from '../src/wps/one-shot-write';
+import type { BoundaryReason, WriteMismatchStage } from '../src/wps/one-shot-write';
 import { refreshAfterVerifiedWrite } from '../src/review/core/refresh-context';
 import { describeSourceLocationFailure } from '../src/review/core/source-diagnostic';
 import type { ProfileId, RequestId } from '../src/domain/review';
@@ -102,6 +102,7 @@ import {
   describeWriteStatus,
   formatReviewFailure,
   describeChatFailure,
+  describeBoundaryReason,
   isDocumentOperationCurrent,
   manualReviewReason,
   revealReviewReason,
@@ -235,6 +236,7 @@ export default defineContentScript({
     let writeMessage: string | null = null;
     let writeError: WriteErrorCode | null = null;
     let writeStage: WriteMismatchStage | null = null;
+    let writeReason: BoundaryReason | null = null;
     let writeLocked = false;
     let revealMessage: string | null = null;
     let revealDiagnostic: NumericRevealDiagnostic | null = null;
@@ -283,6 +285,7 @@ export default defineContentScript({
           diagnosticErrors={{ review: lastFailure, write: writeError, writeStage, reveal: revealDiagnostic }}
           diagnosticExtras={{
             reviewDetail: lastFailureDetail ?? null,
+            writeReason,
             layoutError: layoutErrorCode,
             chatError: chatErrorCode,
             layoutApply: layoutApplyDiagnostic,
@@ -363,6 +366,7 @@ export default defineContentScript({
         writeMessage = null;
         writeError = null;
         writeStage = null;
+        writeReason = null;
       }
     }
 
@@ -1133,11 +1137,13 @@ export default defineContentScript({
       errorCode: WriteErrorCode | null = null,
       message: string | null = null,
       stage: WriteMismatchStage | null = null,
+      reason: BoundaryReason | null = null,
     ): void {
       writeStatus = status;
       writeError = errorCode;
       writeMessage = message;
       writeStage = stage;
+      writeReason = reason;
       if (status === 'uncertain') writeLocked = true;
       render();
     }
@@ -1340,7 +1346,7 @@ export default defineContentScript({
             if (mutationState.dispatched || current()) setWrite('uncertain', 'uncertain');
           }
           if (mutationState.dispatched && !isCurrentDocument(documentGeneration, documentSession)) {
-            setWrite('uncertain', 'uncertain', '写入期间文档已变化，结果无法归属，已锁定继续写入。');
+            setWrite('uncertain', 'uncertain', '修改期间公文发生了变化，无法确认结果，已暂停本页的修改功能。请检查公文后刷新页面。');
           }
           if (!current()) return;
           if (!accepted.includes(issue.candidateIndex)) {
@@ -1420,12 +1426,12 @@ export default defineContentScript({
           setWrite(
             'uncertain',
             'uncertain',
-            '写入结果不明，已锁定继续写入。请直接核对公文。',
+            '无法确认修改结果，已暂停本页的修改功能。请检查公文后刷新页面。',
           );
         }
       } finally {
         if (mutationState.dispatched && !isCurrentDocument(documentGeneration, documentSession)) {
-          setWrite('uncertain', 'uncertain', '写入期间文档已变化，结果无法归属，已锁定继续写入。');
+          setWrite('uncertain', 'uncertain', '修改期间公文发生了变化，无法确认结果，已暂停本页的修改功能。请检查公文后刷新页面。');
         }
         if (mutationOwner === 'text') mutationOwner = null;
         render();
@@ -1527,6 +1533,7 @@ export default defineContentScript({
               | 'inject-failed'
               | 'target-ambiguous';
             stage?: WriteMismatchStage;
+            reason?: BoundaryReason;
           };
       try {
         mutationState.dispatched = true;
@@ -1550,37 +1557,40 @@ export default defineContentScript({
           setWrite(
             'uncertain',
             'uncertain',
-            '写入期间文档已变化，结果无法归属，已锁定继续写入。',
+            '修改期间公文发生了变化，无法确认结果，已暂停本页的修改功能。请检查公文后刷新页面。',
           );
           return;
         }
         if (!isBackgroundResponse(rawResponse) || !rawResponse.ok) {
-          setWrite('uncertain', 'uncertain', '写入结果不明，已锁定继续写入。请直接核对公文。');
+          setWrite('uncertain', 'uncertain', '无法确认修改结果，已暂停本页的修改功能。请检查公文后刷新页面。');
           return;
         }
         if (!('outcome' in rawResponse)) {
-          setWrite('uncertain', 'uncertain', '写入结果不明，已锁定继续写入。请直接核对公文。');
+          setWrite('uncertain', 'uncertain', '无法确认修改结果，已暂停本页的修改功能。请检查公文后刷新页面。');
           return;
         }
         outcome = rawResponse.outcome;
       } catch {
-        setWrite('uncertain', 'uncertain', '写入结果不明，已锁定继续写入。请直接核对公文。');
+        setWrite('uncertain', 'uncertain', '无法确认修改结果，已暂停本页的修改功能。请检查公文后刷新页面。');
         return;
       }
 
       if (!outcome.ok) {
         if (outcome.errorCode === 'boundary-unsupported') {
+          // Refused before any assignment: the card becomes a manual item with
+          // the specific reason; the document is unchanged.
+          const manualReason = describeBoundaryReason(outcome.reason);
           presented = presented.map((item) => item.candidateIndex === candidateIndex
-            ? { ...item, manualReason: describeWriteStatus('failed', 'boundary-unsupported') ?? '跨段复核未通过，请手动核对。' }
+            ? { ...item, manualReason }
             : item);
-          setWrite('failed', 'boundary-unsupported');
+          setWrite('failed', 'boundary-unsupported', '这条修改需要手动处理，原因见对应建议。', null, outcome.reason ?? null);
           return;
         }
         if (outcome.errorCode === 'verify-failed' || outcome.errorCode === 'inject-failed') {
           setWrite(
             'uncertain',
             'uncertain',
-            '写入后无法确认结果，已锁定继续写入。请直接核对公文。',
+            '修改后无法确认结果，已暂停本页的修改功能。请检查公文后刷新页面。',
           );
           return;
         }
@@ -1592,11 +1602,11 @@ export default defineContentScript({
               : 'target-ambiguous';
         if (outcome.stage === 'revision-overlap') {
           presented = presented.map(item => item.candidateIndex === candidateIndex
-            ? { ...item, manualReason: '本次修改范围包含隐藏修订，请在 WPS 中手动核对，避免误删修订历史。' }
+            ? { ...item, manualReason: '这段文字中夹有已删除的修订记录，自动修改会破坏修订历史，请在 WPS 中手动修改。' }
             : item);
         }
         setWrite('failed', mapped, outcome.stage === 'revision-overlap'
-          ? '本次修改范围包含隐藏修订，为保留修订历史已拒绝写入，请手动核对这一条。'
+          ? '为保留修订记录，这一条需要手动修改。'
           : null, outcome.stage ?? null);
         return;
       }
@@ -1689,7 +1699,7 @@ export default defineContentScript({
           setWrite(
             'uncertain',
             'uncertain',
-            '恢复期间文档已变化，结果无法归属，已锁定继续写入。',
+            '恢复原文期间公文发生了变化，无法确认结果，已暂停本页的修改功能。请检查公文后刷新页面。',
           );
           return;
         }

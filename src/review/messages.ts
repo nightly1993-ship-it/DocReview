@@ -17,7 +17,7 @@ import { buildGatewayReviewRequest, type GatewayReviewRequest } from './gateway/
 import { MAX_TEXT_LENGTH } from '../wps/read-protocol';
 import { APPROVED_LOCALE, APPROVED_PROFILE } from './gateway/gateway-limits';
 import type { ValidatedGatewayResponse } from './gateway/gateway-schema';
-import type { OneShotWriteOutcome, WriteMismatchStage } from '../wps/one-shot-write';
+import type { BoundaryReason, OneShotWriteOutcome, WriteMismatchStage } from '../wps/one-shot-write';
 import type { OneShotRevealOutcome } from '../wps/one-shot-reveal';
 import type { LayoutReadErrorCode } from '../wps/one-shot-layout-read';
 import {
@@ -43,6 +43,12 @@ import {
   MAX_MODEL_LABEL_LENGTH,
   type DiscoveredModel,
 } from './provider/model-discovery';
+
+/** Compile-time complete list of boundary refusal reasons (type-only import keeps MAIN code out). */
+const BOUNDARY_REASON_CODES: Readonly<Record<BoundaryReason, true>> = {
+  size: true, encoding: true, view: true, objects: true, 'special-content': true, table: true,
+  numbering: true, 'paragraph-format': true, 'character-format': true, 'unverified-editor': true, timeout: true,
+};
 
 /** Failure codes the Background is allowed to return. */
 export type ReviewFailureCode =
@@ -1231,7 +1237,7 @@ export function parseOneShotWriteOutcome(
   value: unknown,
 ): OneShotWriteOutcome | null {
   if (!isPlainObject(value)) return null;
-  if (!hasOnlyOwnDataKeys(value, ['ok', 'textAfter', 'errorCode', 'restoreRange', 'stage'])) return null;
+  if (!hasOnlyOwnDataKeys(value, ['ok', 'textAfter', 'errorCode', 'restoreRange', 'stage', 'reason'])) return null;
   if (value.ok === true) {
     const successKeys = Object.hasOwn(value, 'restoreRange')
       ? ['ok', 'textAfter', 'restoreRange'] : ['ok', 'textAfter'];
@@ -1260,9 +1266,13 @@ export function parseOneShotWriteOutcome(
   }
   if (value.ok !== false) return null;
   const hasStage = Object.hasOwn(value, 'stage');
-  if (!hasExactOwnDataKeys(value, hasStage ? ['ok', 'errorCode', 'stage'] : ['ok', 'errorCode'])) return null;
+  const hasReason = Object.hasOwn(value, 'reason');
+  if (!hasExactOwnDataKeys(value, ['ok', 'errorCode', ...(hasStage ? ['stage'] : []), ...(hasReason ? ['reason'] : [])])) return null;
   if (hasStage && (value.errorCode !== 'range-mismatch' || typeof value.stage !== 'string' ||
     !['revision-read', 'content', 'context', 'coordinates', 'revision-overlap', 'flanks', 'final-range'].includes(value.stage))) return null;
+  // A refusal reason only accompanies a pre-write boundary refusal.
+  if (hasReason && (value.errorCode !== 'boundary-unsupported' || typeof value.reason !== 'string' ||
+    !Object.hasOwn(BOUNDARY_REASON_CODES, value.reason))) return null;
   if (
     typeof value.errorCode !== 'string' ||
     !WRITE_OUTCOME_ERROR_CODES.includes(
@@ -1275,6 +1285,7 @@ export function parseOneShotWriteOutcome(
     ok: false,
     errorCode: value.errorCode as (typeof WRITE_OUTCOME_ERROR_CODES)[number],
     ...(hasStage ? { stage: value.stage as WriteMismatchStage } : {}),
+    ...(hasReason ? { reason: value.reason as BoundaryReason } : {}),
   };
 }
 

@@ -13,6 +13,8 @@ import { layoutDiagnostics } from './layout-view';
 export interface DiagnosticExtras {
   /** Raw failure detail; only its category is serialized. */
   reviewDetail?: string | null;
+  /** Why a paragraph-boundary accept was refused before writing. */
+  writeReason?: string | null;
   layoutError?: string | null;
   chatError?: string | null;
   layoutApply?: { applied: number; counts?: OneShotLayoutApplyCounts; summary?: string } | null;
@@ -93,7 +95,9 @@ export function formatDiagnostics(input: {
         !review.ignored.includes(issue.candidateIndex) && manualReviewReason(issue) !== null).length },
     write: { status: state(review.writeStatus, ['idle', 'writing', 'verified', 'restored', 'failed', 'uncertain']),
       error: code(input.writeError), locked: review.writeLocked === true,
-      stage: state(input.writeStage, ['revision-read', 'content', 'context', 'coordinates', 'revision-overlap', 'flanks', 'final-range']) },
+      stage: state(input.writeStage, ['revision-read', 'content', 'context', 'coordinates', 'revision-overlap', 'flanks', 'final-range']),
+      reason: state(extras.writeReason, ['size', 'encoding', 'view', 'objects', 'special-content', 'table', 'numbering',
+        'paragraph-format', 'character-format', 'unverified-editor', 'timeout']) },
     reveal: input.reveal == null ? null : {
       error: code(input.reveal.errorCode), stage: state(input.reveal.stage, ['content', 'range']),
       contentLength: count(input.reveal.contentLength), rangeLength: count(input.reveal.rangeLength),

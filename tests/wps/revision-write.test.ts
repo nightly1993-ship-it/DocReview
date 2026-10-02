@@ -183,10 +183,10 @@ describe('writes against the same revision-visible body as review', () => {
     expect(f.writes).toHaveLength(0);
   });
 
-  it('does not extend revision mapping to paragraph-boundary edits', async () => {
+  it('refuses paragraph-boundary edits when the native paragraph model is unavailable', async () => {
     const f = fixture(true);
     expect(await executeOneShotWrite({ ...args, suggestedText: '应当\n及时办理。' }))
-      .toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+      .toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'unverified-editor' });
     expect(f.writes).toHaveLength(0);
   });
 

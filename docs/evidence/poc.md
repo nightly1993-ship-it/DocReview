@@ -116,6 +116,12 @@ DocReview2.1.35现场42段，41段实际widow_control=true、公开PF.WidowContr
 
 当前扩展2.1.36、公文18段，用户确认已手动修改段距；末段段前后80twips（4磅），不能用当前值回推截图中的8磅。宿主只读源码确认_setSpace经setPapx写同侧三个段落属性；本轮未修改/保存公文。旧代码“成功回执跳过模型复核”在8磅/行单位/自动标记/隐藏修订9项合成测试中复现失败；2.1.37修复后全量1579项通过。真实套用及持久化效果待用户验收，详见docs/research/spacing-effective-values-20260930.md。
 
+### 2026-10-02：跨段写入门禁只读探查（2.1.47）
+
+用户反馈涉及分段的建议一律提示手动处理。代理从扩展页向 test 公文的 WPS frame 注入只读函数，只输出属性名、类型和计数，不输出正文：匹配既有四个构建；TrackRevisions=true，文档 Revisions.Count=13，文档 Shapes/InlineShapes/Fields/Tables/Bookmarks 计数均为0，Range.ContentControls.Count 可读为0。公开 Range 缺少 Style、ListFormat、Tables、Fields、Revisions、Bookmarks、Hyperlinks、InlineShapes，Font.Name/Size 与 ParagraphFormat 各属性读不到，因此 M4 §4.1 公开门禁对任何跨段修改都拒写，修订路径也一律拒绝换段——这是卡片统一转手动的原因。
+
+原生 final 模型可读：段落属性含 basestyle{id,name}、line_spacing{rule,value}、段前后（含自动/行单位）、缩进（绝对值/字符数）、horizontal_align_mode、widow_control、keep_next、keep_lines、sup_line_num、list_id（-1）、list_level、nest_level（0）、para_type（0）及修订标记；字符属性含中西文字体、字号、加粗、倾斜、下划线、删除线、缩放、字距、颜色及修订标记（各字符段均带插入修订）。isRevisionHiddenMode() 为 true（最终状态视图）。2.1.48 据此在已核对构建上用原生只读模型执行跨段门禁与写后复核（M4 §4.1）。本次未写入、未改选区/视图/修订、未保存；真实合并、拆段、删空段写入及保存后的格式待用户在测试副本验收（`docs/tasks/current.md` 第6项），合成回归不代表真实通过。
+
 ## 尚未验证或不能保证
 
 - 多表、嵌套、多栏等特殊表格的适应宽度与表格段落跳过效果（当前部署普通单表测试副本已通过，见上文 2026-09-21 记录）；

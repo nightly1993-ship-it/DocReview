@@ -27,6 +27,11 @@ export interface OneShotWriteArgs {
 
 export type WriteMismatchStage = 'revision-read' | 'content' | 'context' | 'coordinates' | 'revision-overlap' | 'flanks' | 'final-range';
 
+/** Why a paragraph-boundary edit was refused before any assignment. */
+export type BoundaryReason =
+  | 'size' | 'encoding' | 'view' | 'objects' | 'special-content' | 'table'
+  | 'numbering' | 'paragraph-format' | 'character-format' | 'unverified-editor' | 'timeout';
+
 export type OneShotWriteOutcome =
   | {
       ok: true;
@@ -45,6 +50,8 @@ export type OneShotWriteOutcome =
         | 'inject-failed'
         | 'target-ambiguous';
       stage?: WriteMismatchStage;
+      /** Only with `boundary-unsupported`. */
+      reason?: BoundaryReason;
     };
 
 /** Self-contained injected function. Keep free of module-scope references. */
@@ -101,7 +108,7 @@ export async function executeOneShotWrite(
     // positions still exist, including before the first visible paragraph. Keep
     // this adapter local: executeScript serializes this function without imports.
     // The build gate and visibility rules match revision-stable-read.ts.
-    const readRevisionSnapshot = (publicText: string) => {
+    const readRevisionSnapshot = (publicText: string, alwaysMap = false) => {
       const env = globalThis as unknown as {
         WPSOpenApi: unknown; APP?: { data: { doc: {
           getMainTextLength(): number;
@@ -145,7 +152,9 @@ export async function executeOneShotWrite(
         cursor = end;
       }
       if (cursor !== length) throw new Error('revision-coverage');
-      if (ranges.length === 0) return null;
+      // Boundary verification needs a visible mapping even before any hidden
+      // revision exists: a tracked edit may create the first one.
+      if (ranges.length === 0 && !alwaysMap) return null;
       const collectHidden = () => {
         const all = [...ranges];
         hidden.hiddens.forEachHintInRange(0, length, hint => {
@@ -201,6 +210,107 @@ export async function executeOneShotWrite(
       };
     };
     let revision: ReturnType<typeof readRevisionSnapshot> = null;
+
+    // Native paragraph/character model on the verified builds. The public
+    // bridge on these builds lacks Range.Style/ListFormat/Tables/Fields and
+    // most Font/ParagraphFormat reads, so the §4.1 gate is evaluated here
+    // instead. Read-only: getText, collect*, getPropVal and query methods.
+    type NativeProp = { getPropVal?: (key: string) => unknown; hasAutoNum?: () => unknown; table_row?: unknown };
+    type NativeRun = { pos: number; len: number; good?: unknown; prop: NativeProp };
+    const nativeModel = () => {
+      const env = globalThis as unknown as {
+        WPSOpenApi: unknown; performance?: Pick<Performance, 'getEntriesByType'>;
+        APP?: { data?: { doc?: {
+          getMainTextLength?: () => unknown;
+          getDataLogic?: (name: 'final') => {
+            collectPapxs?: (start: number, length: number) => unknown;
+            collectChpxs?: (start: number, length: number) => unknown;
+            specHidden?: { prime?: { getText?: (start: number, length: number) => unknown } };
+          } | undefined;
+          viewSettings?: { utils?: { isRevisionHiddenChp?: (prop: object) => unknown; isRevisionHiddenMode?: () => unknown } };
+        } } };
+      };
+      if (env.WPSOpenApi !== api || env.APP?.data?.doc == null) return null;
+      const scripts = new Set(env.performance?.getEntriesByType('resource').map(entry => new URL(entry.name).pathname.split('/').pop()));
+      if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(name => scripts.has(name))) return null;
+      const doc = env.APP.data.doc;
+      const logic = doc.getDataLogic?.('final');
+      const utils = doc.viewSettings?.utils;
+      if (typeof doc.getMainTextLength !== 'function' || typeof logic?.collectPapxs !== 'function' ||
+        typeof logic.collectChpxs !== 'function' || typeof logic.specHidden?.prime?.getText !== 'function' ||
+        typeof utils?.isRevisionHiddenChp !== 'function') return null;
+      const length = doc.getMainTextLength();
+      if (!Number.isSafeInteger(length) || (length as number) < 1 || (length as number) > 500_000) return null;
+      const raw = logic.specHidden.prime.getText(0, length as number);
+      if (typeof raw !== 'string' || raw.length !== length) return null;
+      const runsOf = (collected: unknown, cap: number): NativeRun[] | null => {
+        if (!Array.isArray(collected) || collected.length < 1 || collected.length > cap) return null;
+        let cursor = 0;
+        for (const run of collected as NativeRun[]) {
+          if (!isObjectLike(run) || run.good !== true || run.pos !== cursor || !Number.isSafeInteger(run.len) ||
+            run.len < 1 || !isObjectLike(run.prop)) return null;
+          cursor += run.len;
+        }
+        return cursor === length ? collected as NativeRun[] : null;
+      };
+      const paragraphs = runsOf(logic.collectPapxs(0, length as number), 10_000);
+      const characters = runsOf(logic.collectChpxs(0, length as number), 100_000);
+      if (paragraphs === null || characters === null) return null;
+      return { raw, paragraphs, characters, utils };
+    };
+    const propVal = (prop: NativeProp, key: string): unknown => {
+      try { return typeof prop.getPropVal === 'function' ? prop.getPropVal(key) : undefined; } catch { return undefined; }
+    };
+    // Bounded, comparable form of a property value: primitives as-is, small
+    // objects (style refs, line spacing) as their primitive fields.
+    const stable = (value: unknown): unknown => {
+      if (value === undefined || value === null) return null;
+      if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return value;
+      if (!isObjectLike(value)) return '?';
+      const fields: Record<string, unknown> = {};
+      for (const key of Object.keys(value).sort().slice(0, 16)) {
+        const item = value[key];
+        if (item === null || typeof item === 'number' || typeof item === 'string' || typeof item === 'boolean') fields[key] = item;
+      }
+      return fields;
+    };
+    const PARAGRAPH_KEYS = ['basestyle', 'horizontal_align_mode', 'line_spacing', 'para_margin_before', 'para_margin_after',
+      'para_margin_before_auto', 'para_margin_after_auto', 'para_lineunit_margin_before', 'para_lineunit_margin_after',
+      'left_indent_abs', 'first_line_indent_abs', 'right_indent_abs', 'left_indent_chars', 'first_line_indent_chars',
+      'right_indent_chars', 'widow_control', 'keep_next', 'keep_lines', 'page_break_before', 'sup_line_num', 'list_level'];
+    const CHARACTER_KEYS = ['font_name_ascii', 'font_name_asia_east', 'font_name_complex', 'font_size_normal', 'font_size_cs',
+      'bold', 'bold_cs', 'italic', 'underline', 'underline_type', 'strike', 'double_strike', 'character_scale', 'spacing', 'font_color'];
+    type BoundaryParagraphs = { reason: BoundaryReason } | { signature: string; count: number };
+    /** Plain, unnumbered, non-table paragraphs with one shared format, or why not. */
+    const nativeParagraphs = (model: NonNullable<ReturnType<typeof nativeModel>>, start: number, end: number): BoundaryParagraphs => {
+      const hit = model.paragraphs.filter(paragraph => paragraph.pos < end && paragraph.pos + paragraph.len > start);
+      if (hit.length === 0 || hit.length > 8) return { reason: 'size' };
+      const signatures = new Set<string>();
+      for (const paragraph of hit) {
+        const nest = propVal(paragraph.prop, 'nest_level');
+        const type = propVal(paragraph.prop, 'para_type');
+        if (typeof nest !== 'number' || typeof type !== 'number') return { reason: 'unverified-editor' };
+        if (nest !== 0 || type !== 0 || (paragraph.prop.table_row !== undefined && paragraph.prop.table_row !== null)) {
+          return { reason: 'table' };
+        }
+        let automatic: unknown;
+        try { automatic = paragraph.prop.hasAutoNum?.(); } catch { automatic = undefined; }
+        if (propVal(paragraph.prop, 'list_id') !== -1 || automatic !== false) return { reason: 'numbering' };
+        if (typeof propVal(paragraph.prop, 'horizontal_align_mode') !== 'number' ||
+          typeof propVal(paragraph.prop, 'first_line_indent_chars') !== 'number' ||
+          !isObjectLike(propVal(paragraph.prop, 'line_spacing')) || !isObjectLike(propVal(paragraph.prop, 'basestyle'))) {
+          return { reason: 'unverified-editor' };
+        }
+        signatures.add(JSON.stringify(PARAGRAPH_KEYS.map(key => stable(propVal(paragraph.prop, key)))));
+      }
+      if (signatures.size !== 1) return { reason: 'paragraph-format' };
+      return { signature: [...signatures][0]!, count: hit.length };
+    };
+    const characterSignature = (model: NonNullable<ReturnType<typeof nativeModel>>, index: number): string | undefined => {
+      const run = model.characters.find(item => item.pos <= index && index < item.pos + item.len);
+      return run === undefined ? undefined : JSON.stringify(CHARACTER_KEYS.map(key => stable(propVal(run.prop, key))));
+    };
 
     const readRangeText = async (
       rangeStart: number,
@@ -316,7 +426,11 @@ export async function executeOneShotWrite(
     // differing character. Even a matching hint cannot authorize one of many
     // spaces/commas. Restore is pinned to the actual post-write coordinates.
     let contentText = await readContentText();
+    const publicBefore = contentText;
     let revisionContext: { start: number; end: number } | undefined;
+    // Visible (review-coordinate) start of the context; boundary verification
+    // compares the visible body before and after the assignment from here.
+    let visibleContextStart: number | undefined;
     if (contentText !== undefined) {
       try { revision = readRevisionSnapshot(contentText); }
       catch { return { ok: false, errorCode: 'range-mismatch', stage: 'revision-read' }; }
@@ -358,8 +472,10 @@ export async function executeOneShotWrite(
         before[before.length - right - 1] === after[after.length - right - 1]) right += 1;
       const removed = before.slice(left, before.length - right);
       const inserted = after.slice(left, after.length - right);
-      // Revision-aware mapping does not open the cross-paragraph write gate.
-      if (/[\r\n]/u.test(removed + inserted)) return { ok: false, errorCode: 'boundary-unsupported' };
+      // A paragraph-boundary edit continues to the same native §4.1 gate as an
+      // ordinary document below; the edit span itself still may not touch
+      // hidden revisions (checked next and again before the assignment).
+      visibleContextStart = sourceAt;
       const boundaries = [0];
       for (let i = 0; i < visible.length;) {
         i += visible[i] === '\r' && visible[i + 1] === '\n' ? 2 : 1;
@@ -550,70 +666,154 @@ export async function executeOneShotWrite(
     // Only this branch reads structural/format properties. Ordinary single-
     // paragraph writes retain the existing API requirements. No format setter
     // is used: mixed or unavailable metadata means no boundary assignment.
-    const inspectBoundary = async (start: number, end: number): Promise<string | undefined> => {
-      const inspect = async (): Promise<string | undefined> => {
-        if (await maybeAwait((activeDocument as { TrackRevisions?: unknown }).TrackRevisions) !== false) return undefined;
-        const shapes = await maybeAwait((activeDocument as { Shapes?: unknown }).Shapes);
-        if (!isObjectLike(shapes) || await maybeAwait(shapes.Count) !== 0) return undefined;
-        const target = await maybeAwait((rangeFn as (s: number, e: number) => unknown).call(activeDocument, start, end));
-        if (!isObjectLike(target)) return undefined;
-        if (typeof target.Information !== 'function') return undefined;
-        const inTable = await maybeAwait((target.Information as (args: { Type: number }) => unknown).call(target, { Type: 12 }));
-        if (inTable !== false && inTable !== 0) return undefined;
-        const observedText = await maybeAwait(target.Text);
-        const paragraphs = await maybeAwait(target.Paragraphs);
-        if (typeof observedText !== 'string' || !isObjectLike(paragraphs) ||
-          await maybeAwait(paragraphs.Count) !== normalizeEol(observedText).split('\n').length) return undefined;
-        for (const key of ['Tables', 'Fields', 'Revisions', 'InlineShapes', 'ContentControls', 'Hyperlinks', 'Bookmarks']) {
-          const collection = await maybeAwait(target[key]);
-          if (!isObjectLike(collection) || await maybeAwait(collection.Count) !== 0) return undefined;
-        }
-        const list = await maybeAwait(target.ListFormat);
-        if (!isObjectLike(list) || await maybeAwait(list.ListType) !== 0) return undefined;
-        const result: (string | number | boolean)[] = [];
-        const style = await maybeAwait(target.Style);
-        const styleName = typeof style === 'string' ? style : isObjectLike(style) ? await maybeAwait(style.NameLocal) : undefined;
-        if (typeof styleName !== 'string' || styleName.length === 0 || styleName.length > 128) return undefined;
-        result.push(styleName);
-        for (const [key, properties] of [
-          ['Font', ['Name', 'NameFarEast', 'Size', 'Bold', 'Italic', 'Underline', 'Color', 'StrikeThrough', 'Superscript', 'Subscript', 'Spacing', 'Scaling']],
-          ['ParagraphFormat', ['Alignment', 'FirstLineIndent', 'LeftIndent', 'RightIndent', 'SpaceBefore', 'SpaceAfter', 'SpaceBeforeAuto', 'SpaceAfterAuto', 'LineUnitBefore', 'LineUnitAfter', 'LineSpacingRule', 'LineSpacing', 'KeepWithNext', 'KeepTogether', 'PageBreakBefore', 'WidowControl', 'OutlineLevel']],
-        ] as const) {
-          const format = await maybeAwait(target[key]);
-          if (!isObjectLike(format)) return undefined;
-          for (const property of properties) {
-            const value = await maybeAwait(format[property]);
-            if (property === 'Name' || property === 'NameFarEast') {
-              if (typeof value !== 'string' || value.length === 0 || value.length > 128) return undefined;
-            } else if (['Bold', 'Italic', 'StrikeThrough', 'Superscript', 'Subscript', 'SpaceBeforeAuto',
-              'SpaceAfterAuto', 'KeepWithNext', 'KeepTogether', 'PageBreakBefore', 'WidowControl'].includes(property)) {
-              if (typeof value !== 'boolean' && value !== 0 && value !== 1 && value !== -1) return undefined;
-            } else if (typeof value !== 'number' || !Number.isFinite(value) ||
-              // Mixed-value sentinels are not uniform. Automatic color is a
-              // valid enum (wdColorAutomatic), unlike an unknown negative value.
-              value === 9999999 ||
-              (property === 'Color' ? value !== -16777216 && (value < 0 || value > 0xffffff)
-                : value < -10000 || value > 10000) ||
-              ((property === 'Size' || property === 'Scaling') && value <= 0)) return undefined;
-            result.push(value as string | number | boolean);
-          }
-        }
-        return JSON.stringify(result);
-      };
+    type BoundaryInspection = { signature: string } | { reason: BoundaryReason };
+    // Read-only work may outlive the timer; it can never perform a write.
+    const withinBoundaryBudget = async (inspect: () => Promise<BoundaryInspection>): Promise<BoundaryInspection> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        // Read-only work may outlive this timer; it can never perform a write.
-        return await Promise.race([inspect().catch(() => undefined), new Promise<undefined>((resolve) => {
-          timer = setTimeout(() => resolve(undefined), 2500);
-        })]);
+        return await Promise.race([
+          inspect().catch((): BoundaryInspection => ({ reason: 'unverified-editor' })),
+          new Promise<BoundaryInspection>((resolve) => { timer = setTimeout(() => resolve({ reason: 'timeout' }), 2500); }),
+        ]);
       } finally { if (timer !== undefined) clearTimeout(timer); }
     };
+    // Public-bridge gate (M4 §4.1) for editors whose native model is not
+    // verified. Mixed or unavailable metadata means no boundary assignment.
+    const inspectBoundary = (start: number, end: number): Promise<BoundaryInspection> => withinBoundaryBudget(async () => {
+      const unverified: BoundaryInspection = { reason: 'unverified-editor' };
+      if (await maybeAwait((activeDocument as { TrackRevisions?: unknown }).TrackRevisions) !== false) return unverified;
+      const shapes = await maybeAwait((activeDocument as { Shapes?: unknown }).Shapes);
+      const shapeCount = isObjectLike(shapes) ? await maybeAwait(shapes.Count) : undefined;
+      if (typeof shapeCount !== 'number') return unverified;
+      if (shapeCount !== 0) return { reason: 'objects' };
+      const target = await maybeAwait((rangeFn as (s: number, e: number) => unknown).call(activeDocument, start, end));
+      if (!isObjectLike(target)) return unverified;
+      if (typeof target.Information !== 'function') return unverified;
+      const inTable = await maybeAwait((target.Information as (args: { Type: number }) => unknown).call(target, { Type: 12 }));
+      if (inTable !== false && inTable !== 0) return { reason: 'table' };
+      const observedText = await maybeAwait(target.Text);
+      const paragraphs = await maybeAwait(target.Paragraphs);
+      if (typeof observedText !== 'string' || !isObjectLike(paragraphs) ||
+        await maybeAwait(paragraphs.Count) !== normalizeEol(observedText).split('\n').length) return unverified;
+      for (const key of ['Tables', 'Fields', 'Revisions', 'InlineShapes', 'ContentControls', 'Hyperlinks', 'Bookmarks']) {
+        const collection = await maybeAwait(target[key]);
+        const count = isObjectLike(collection) ? await maybeAwait(collection.Count) : undefined;
+        if (typeof count !== 'number') return unverified;
+        if (count !== 0) return { reason: key === 'Tables' ? 'table' : key === 'Revisions' ? 'unverified-editor' : 'objects' };
+      }
+      const list = await maybeAwait(target.ListFormat);
+      const listType = isObjectLike(list) ? await maybeAwait(list.ListType) : undefined;
+      if (typeof listType !== 'number') return unverified;
+      if (listType !== 0) return { reason: 'numbering' };
+      const result: (string | number | boolean)[] = [];
+      const style = await maybeAwait(target.Style);
+      const styleName = typeof style === 'string' ? style : isObjectLike(style) ? await maybeAwait(style.NameLocal) : undefined;
+      if (typeof styleName !== 'string' || styleName.length === 0 || styleName.length > 128) return unverified;
+      result.push(styleName);
+      for (const [key, properties] of [
+        ['Font', ['Name', 'NameFarEast', 'Size', 'Bold', 'Italic', 'Underline', 'Color', 'StrikeThrough', 'Superscript', 'Subscript', 'Spacing', 'Scaling']],
+        ['ParagraphFormat', ['Alignment', 'FirstLineIndent', 'LeftIndent', 'RightIndent', 'SpaceBefore', 'SpaceAfter', 'SpaceBeforeAuto', 'SpaceAfterAuto', 'LineUnitBefore', 'LineUnitAfter', 'LineSpacingRule', 'LineSpacing', 'KeepWithNext', 'KeepTogether', 'PageBreakBefore', 'WidowControl', 'OutlineLevel']],
+      ] as const) {
+        const mixed: BoundaryInspection = { reason: key === 'Font' ? 'character-format' : 'paragraph-format' };
+        const format = await maybeAwait(target[key]);
+        if (!isObjectLike(format)) return unverified;
+        for (const property of properties) {
+          const value = await maybeAwait(format[property]);
+          if (value === undefined || value === null) return unverified;
+          if (property === 'Name' || property === 'NameFarEast') {
+            if (typeof value !== 'string' || value.length > 128) return unverified;
+            if (value.length === 0) return mixed;
+          } else if (['Bold', 'Italic', 'StrikeThrough', 'Superscript', 'Subscript', 'SpaceBeforeAuto',
+            'SpaceAfterAuto', 'KeepWithNext', 'KeepTogether', 'PageBreakBefore', 'WidowControl'].includes(property)) {
+            if (typeof value !== 'boolean' && value !== 0 && value !== 1 && value !== -1) return mixed;
+          } else if (typeof value !== 'number' || !Number.isFinite(value)) {
+            return unverified;
+          } else if (
+            // Mixed-value sentinels are not uniform. Automatic color is a
+            // valid enum (wdColorAutomatic), unlike an unknown negative value.
+            value === 9999999 ||
+            (property === 'Color' ? value !== -16777216 && (value < 0 || value > 0xffffff)
+              : value < -10000 || value > 10000) ||
+            ((property === 'Size' || property === 'Scaling') && value <= 0)) return mixed;
+          result.push(value as string | number | boolean);
+        }
+      }
+      return { signature: JSON.stringify(result) };
+    });
+    // Native gate on the verified builds (null: model unavailable, use the
+    // public gate). Same conditions as §4.1, read from the paragraph and
+    // character model; the document-level object counts still come from the
+    // public bridge, where they are available.
+    const inspectNativeBoundary = async (start: number, end: number, editStart: number, editEnd: number): Promise<BoundaryInspection | null> => {
+      let model: ReturnType<typeof nativeModel>;
+      try { model = nativeModel(); } catch { model = null; }
+      if (model === null) return null;
+      const native = model;
+      return withinBoundaryBudget(async () => {
+        if (native.raw.slice(start, end) !== rangeText) return { reason: 'unverified-editor' };
+        const track = await maybeAwait((activeDocument as { TrackRevisions?: unknown }).TrackRevisions);
+        if (track === true) {
+          // Tracked edits are only verifiable in the final view that the
+          // review reads: deleted text and marks hidden.
+          let hiddenMode: unknown;
+          try { hiddenMode = native.utils.isRevisionHiddenMode?.(); } catch { hiddenMode = undefined; }
+          if (hiddenMode !== true) return { reason: 'view' };
+        } else if (track !== false) return { reason: 'unverified-editor' };
+        for (const key of ['Shapes', 'InlineShapes', 'Fields']) {
+          const collection = await maybeAwait((activeDocument as Record<string, unknown>)[key]);
+          const count = isObjectLike(collection) ? await maybeAwait(collection.Count) : undefined;
+          if (typeof count !== 'number') return { reason: 'unverified-editor' };
+          if (count !== 0) return { reason: 'objects' };
+        }
+        const target = await maybeAwait((rangeFn as (s: number, e: number) => unknown).call(activeDocument, start, end));
+        const controls = isObjectLike(target) ? await maybeAwait(target.ContentControls) : undefined;
+        const controlCount = isObjectLike(controls) ? await maybeAwait(controls.Count) : undefined;
+        if (typeof controlCount !== 'number') return { reason: 'unverified-editor' };
+        if (controlCount !== 0) return { reason: 'objects' };
+        // Cell, field, object, page-break and line-break marks all appear as
+        // control characters in the native text; only paragraph marks pass.
+        if (Array.from(native.raw.slice(start, end)).some((char) => {
+          const code = char.charCodeAt(0);
+          return code < 32 && code !== 10 && code !== 13;
+        })) return { reason: 'special-content' };
+        const paragraphs = nativeParagraphs(native, start, end);
+        if ('reason' in paragraphs) return paragraphs;
+        const hiddenAt = (index: number) => {
+          const run = native.characters.find(item => item.pos <= index && index < item.pos + item.len);
+          return run === undefined || !!native.utils.isRevisionHiddenChp?.(run.prop);
+        };
+        // Visible neighbour on one side of a mark, or undefined at another mark.
+        const neighbour = (from: number, step: 1 | -1): number | undefined => {
+          for (let index = from + step; index >= start && index < end; index += step) {
+            if (hiddenAt(index)) continue;
+            return native.raw[index] === '\r' || native.raw[index] === '\n' ? undefined : index;
+          }
+          return undefined;
+        };
+        for (let index = editStart; index < editEnd; index += 1) {
+          if (native.raw[index] !== '\r' || hiddenAt(index)) continue;
+          const left = neighbour(index, -1);
+          const right = neighbour(index, 1);
+          // Removing an empty paragraph joins nothing; text joined across a
+          // removed mark must share one character format.
+          if (left !== undefined && right !== undefined &&
+            characterSignature(native, left) !== characterSignature(native, right)) return { reason: 'character-format' };
+        }
+        return { signature: paragraphs.signature };
+      });
+    };
     let boundaryFormat: string | undefined;
+    let nativeBoundary = false;
+    let preVisible: string | undefined;
+    let visibleStartPre: number | undefined;
     if (changesBoundary) {
       if (![normalizedBefore, normalizedAfter].every((value) => value.length <= 2048 &&
-        value.split('\n').length <= 4 && value.trim().length > 0 && !value.startsWith('\n') && !value.endsWith('\n') &&
-        !Array.from(value).some((char) => char.charCodeAt(0) < 32 && char !== '\n'))) {
-        return { ok: false, errorCode: 'boundary-unsupported' };
+        value.split('\n').length <= 4 && value.trim().length > 0 && !value.startsWith('\n') && !value.endsWith('\n'))) {
+        return { ok: false, errorCode: 'boundary-unsupported', reason: 'size' };
+      }
+      if ([normalizedBefore, normalizedAfter].some((value) =>
+        Array.from(value).some((char) => char.charCodeAt(0) < 32 && char !== '\n'))) {
+        return { ok: false, errorCode: 'boundary-unsupported', reason: 'special-content' };
       }
       // Use the editor's observed paragraph encoding, including during
       // restoration. Never turn a CRLF pair into two paragraph boundaries.
@@ -629,12 +829,63 @@ export async function executeOneShotWrite(
       }
       const separator = separators[0];
       if (separator === undefined || separators.some((item) => item !== separator)) {
-        return { ok: false, errorCode: 'boundary-unsupported' };
+        return { ok: false, errorCode: 'boundary-unsupported', reason: 'encoding' };
       }
-      boundaryFormat = await inspectBoundary(resolved.start, resolved.end);
-      if (boundaryFormat === undefined) return { ok: false, errorCode: 'boundary-unsupported' };
+      const native = await inspectNativeBoundary(resolved.start, resolved.end,
+        resolved.start + localStart, resolved.start + localEnd);
+      if (native === null) {
+        const inspected = await inspectBoundary(resolved.start, resolved.end);
+        if ('reason' in inspected) return { ok: false, errorCode: 'boundary-unsupported', reason: inspected.reason };
+        boundaryFormat = inspected.signature;
+      } else {
+        if ('reason' in native) return { ok: false, errorCode: 'boundary-unsupported', reason: native.reason };
+        // Verification compares the visible body (what review reads) before
+        // and after, so record where this context starts in it.
+        if (revision !== null && visibleContextStart !== undefined) {
+          preVisible = revision.text;
+          visibleStartPre = visibleContextStart;
+        } else {
+          let mapping: ReturnType<typeof readRevisionSnapshot> = null;
+          try { mapping = publicBefore === undefined ? null : readRevisionSnapshot(publicBefore, true); } catch { mapping = null; }
+          const at = mapping === null ? -1 : mapping.positions.indexOf(resolved.start);
+          if (mapping === null || at < 0) return { ok: false, errorCode: 'boundary-unsupported', reason: 'unverified-editor' };
+          preVisible = mapping.text;
+          visibleStartPre = at;
+        }
+        const beforeVisible = normalizeEol(args.phase === 'write' ? args.originalText : args.suggestedText);
+        if (normalizeEol(preVisible.slice(visibleStartPre, visibleStartPre + beforeVisible.length)) !== beforeVisible) {
+          return { ok: false, errorCode: 'boundary-unsupported', reason: 'unverified-editor' };
+        }
+        boundaryFormat = native.signature;
+        nativeBoundary = true;
+      }
       replacement = replacement.replaceAll('\n', separator);
     }
+    // Post-write check for a native-gated boundary edit: a fresh visible
+    // mapping must show exactly the expected context with the rest of the body
+    // unchanged, and every native paragraph now covering it must keep the
+    // pre-write format. Returns the actual native span for restoration.
+    const verifyNativeBoundary = (publicAfter: string): { start: number; end: number } | undefined => {
+      if (preVisible === undefined || visibleStartPre === undefined || boundaryFormat === undefined) return undefined;
+      let mapping: ReturnType<typeof readRevisionSnapshot>;
+      try { mapping = readRevisionSnapshot(publicAfter, true); } catch { return undefined; }
+      if (mapping === null) return undefined;
+      const beforeVisible = normalizeEol(args.phase === 'write' ? args.originalText : args.suggestedText);
+      const afterVisible = normalizeEol(args.phase === 'write' ? args.suggestedText : args.originalText);
+      const at = visibleStartPre;
+      if (afterVisible.length === 0 || mapping.text.slice(0, at) !== preVisible.slice(0, at) ||
+        normalizeEol(mapping.text.slice(at, at + afterVisible.length)) !== afterVisible ||
+        mapping.text.slice(at + afterVisible.length) !== preVisible.slice(at + beforeVisible.length)) return undefined;
+      const nativeStart = mapping.positions[at];
+      const nativeLast = mapping.positions[at + afterVisible.length - 1];
+      if (nativeStart === undefined || nativeLast === undefined) return undefined;
+      let model: ReturnType<typeof nativeModel>;
+      try { model = nativeModel(); } catch { model = null; }
+      if (model === null) return undefined;
+      const paragraphs = nativeParagraphs(model, nativeStart, nativeLast + 1);
+      if ('reason' in paragraphs || paragraphs.signature !== boundaryFormat) return undefined;
+      return { start: nativeStart, end: nativeLast + 1 };
+    };
     const editStart = resolved.start + localStart;
     const editEnd = resolved.start + localEnd;
     if (revision !== null && revision.ranges.some(range => range.start < editEnd && range.end > editStart)) {
@@ -679,10 +930,18 @@ export async function executeOneShotWrite(
     if (typeof text !== 'string') {
       return { ok: false, errorCode: 'verify-failed' };
     }
+    if (changesBoundary && nativeBoundary) {
+      // Text assignment already happened. Do not claim success or replay it
+      // when paragraph structure/format preservation cannot be confirmed.
+      const verified = verifyNativeBoundary(text);
+      if (verified === undefined) return { ok: false, errorCode: 'verify-failed' };
+      return { ok: true, textAfter: text, restoreRange: verified };
+    }
     if (changesBoundary) {
       const afterEnd = resolved.end - beforePart.length + replacement.length;
-      if (normalizeEol(await readRangeText(resolved.start, afterEnd) ?? '') !== normalizedAfter ||
-        await inspectBoundary(resolved.start, afterEnd) !== boundaryFormat) {
+      const inspected = normalizeEol(await readRangeText(resolved.start, afterEnd) ?? '') === normalizedAfter
+        ? await inspectBoundary(resolved.start, afterEnd) : undefined;
+      if (inspected === undefined || 'reason' in inspected || inspected.signature !== boundaryFormat) {
         // Text assignment already happened. Do not claim success or replay it
         // when paragraph structure/format preservation cannot be confirmed.
         return { ok: false, errorCode: 'verify-failed' };

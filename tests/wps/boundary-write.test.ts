@@ -49,25 +49,27 @@ describe('bounded paragraph boundary assignments', () => {
     expect(h.writes).toBe(2);
   });
 
-  it.each(['Tables', 'Fields', 'Revisions', 'InlineShapes', 'ContentControls', 'Hyperlinks', 'Bookmarks'] as const)(
-    'does not cross %s', async (key) => {
+  it.each([
+    ['Tables', 'table'], ['Fields', 'objects'], ['Revisions', 'unverified-editor'], ['InlineShapes', 'objects'],
+    ['ContentControls', 'objects'], ['Hyperlinks', 'objects'], ['Bookmarks', 'objects'],
+  ] as const)('does not cross %s (%s)', async (key, reason) => {
       const h = host('甲段\r乙段', (m) => { m[key].Count = 1; });
-      expect(await write('甲段\r乙段', '甲段乙段')).toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+      expect(await write('甲段\r乙段', '甲段乙段')).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason });
       expect(h.writes).toBe(0);
     });
 
   it.each([
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Information = () => true; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.ListFormat.ListType = 1; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Font.Size = 9999999; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Font.Name = ''; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { Object.defineProperty(m.Font, 'Size', { value: false }); },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.ParagraphFormat.Alignment = 9999999; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Paragraphs.Count = 99; },
-    (m: ReturnType<typeof plainBoundaryMetadata>) => { Reflect.deleteProperty(m, 'Fields'); },
-  ])('refuses numbered/mixed/unknown capabilities', async (change) => {
+    ['table', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Information = () => true; }],
+    ['numbering', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.ListFormat.ListType = 1; }],
+    ['character-format', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Font.Size = 9999999; }],
+    ['character-format', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Font.Name = ''; }],
+    ['unverified-editor', (m: ReturnType<typeof plainBoundaryMetadata>) => { Object.defineProperty(m.Font, 'Size', { value: false }); }],
+    ['paragraph-format', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.ParagraphFormat.Alignment = 9999999; }],
+    ['unverified-editor', (m: ReturnType<typeof plainBoundaryMetadata>) => { m.Paragraphs.Count = 99; }],
+    ['unverified-editor', (m: ReturnType<typeof plainBoundaryMetadata>) => { Reflect.deleteProperty(m, 'Fields'); }],
+  ] as const)('refuses numbered/mixed/unknown capabilities (%s)', async (reason, change) => {
     const h = host('甲段\r乙段', change);
-    expect(await write('甲段\r乙段', '甲段乙段')).toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+    expect(await write('甲段\r乙段', '甲段乙段')).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason });
     expect(h.writes).toBe(0);
   });
 
@@ -90,17 +92,19 @@ describe('bounded paragraph boundary assignments', () => {
     expect(h.text).toBe('甲新段\r乙新段');
   });
 
-  it.each(['甲\r乙\r丙\r丁\r戊', '甲\u0007\r乙', '\r甲\r乙', '甲\r乙\r', '甲'.repeat(2048) + '\r乙'])(
-    'rejects unbounded or structural context %j', async (original) => {
+  it.each([
+    ['甲\r乙\r丙\r丁\r戊', 'size'], ['甲\u0007\r乙', 'special-content'], ['\r甲\r乙', 'size'], ['甲\r乙\r', 'size'],
+    ['甲'.repeat(2048) + '\r乙', 'size'],
+  ] as const)('rejects unbounded or structural context %#', async (original, reason) => {
       const h = host(original);
-      expect(await write(original, original.replaceAll('\r', ''))).toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+      expect(await write(original, original.replaceAll('\r', ''))).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason });
       expect(h.writes).toBe(0);
     });
 
   it('refuses unknown paragraph encoding and mixed EOLs', async () => {
     for (const source of ['甲乙', '甲乙\r末段\n终段']) {
       const h = host(source);
-      expect(await write('甲乙', '甲\n乙')).toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+      expect(await write('甲乙', '甲\n乙')).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'encoding' });
       expect(h.writes).toBe(0);
     }
   });
@@ -132,7 +136,7 @@ describe('bounded paragraph boundary assignments', () => {
     const h = host('甲\r乙', (m) => { Object.defineProperty(m.Fields, 'Count', { value: count }); });
     const pending = write('甲\r乙', '甲乙');
     await vi.advanceTimersByTimeAsync(2501);
-    expect(await pending).toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+    expect(await pending).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'timeout' });
     release(0);
     await vi.advanceTimersByTimeAsync(10000);
     expect(h.writes).toBe(0);

@@ -411,6 +411,34 @@ export function describeWriteError(errorCode: WriteErrorCode | null): string {
   }
 }
 
+/** Why a paragraph-boundary edit has to be made by hand, in plain language. */
+export function describeBoundaryReason(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'table':
+      return '这条修改涉及表格，自动修改可能破坏表格结构，请在 WPS 中手动修改。';
+    case 'numbering':
+      return '这条修改涉及自动编号的段落，自动修改可能打乱编号，请在 WPS 中手动修改。';
+    case 'paragraph-format':
+      return '要合并或拆分的段落格式不一致，自动修改后的格式无法确定，请手动修改。';
+    case 'character-format':
+      return '要连在一起的文字字体格式不同，请手动修改。';
+    case 'objects':
+      return '公文中含有图形、域或内容控件，跨段修改可能影响它们，请手动修改。';
+    case 'special-content':
+      return '这段内容含有分页符、表格标记或域等特殊内容，请手动修改。';
+    case 'size':
+      return '这条修改涉及的段落过多或文字过长（超过 4 段或 2048 字），请手动修改。';
+    case 'view':
+      return '当前的修订显示方式下无法确认修改结果，请手动修改。';
+    case 'timeout':
+      return '检查段落格式超时，请稍后重试，或手动修改。';
+    case 'encoding':
+      return '这段文字的分段方式无法识别，请手动修改。';
+    default:
+      return '当前编辑器无法确认段落结构和格式，请手动修改这一条。';
+  }
+}
+
 /** Plain-language write failure; the code stays in the copied diagnostics. */
 export function formatWriteFailure(errorCode: WriteErrorCode | null): string {
   return describeWriteError(errorCode);

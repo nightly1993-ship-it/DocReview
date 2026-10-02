@@ -485,6 +485,20 @@ describe('isBackgroundResponse', () => {
     expect(parseRevealOutcomeResponse({ ok: true, outcome: { ok: true } })).toBeNull();
   });
 
+  it('accepts a fixed boundary refusal reason only with boundary-unsupported', () => {
+    expect(parseOneShotWriteOutcome({ ok: false, errorCode: 'boundary-unsupported', reason: 'numbering' }))
+      .toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'numbering' });
+    expect(parseOneShotWriteOutcome({ ok: false, errorCode: 'boundary-unsupported' }))
+      .toEqual({ ok: false, errorCode: 'boundary-unsupported' });
+    for (const value of [
+      { ok: false, errorCode: 'boundary-unsupported', reason: '正文秘密' },
+      { ok: false, errorCode: 'boundary-unsupported', reason: 'constructor' },
+      { ok: false, errorCode: 'range-mismatch', reason: 'table' },
+      { ok: false, errorCode: 'boundary-unsupported', reason: 'table', extra: 1 },
+      { ok: true, textAfter: '正文', reason: 'table' },
+    ]) expect(parseOneShotWriteOutcome(value)).toBeNull();
+  });
+
   it('strictly parses bounded write outcomes and exact envelopes', () => {
     expect(parseOneShotWriteOutcome({ ok: false, errorCode: 'range-mismatch', stage: 'context' }))
       .toEqual({ ok: false, errorCode: 'range-mismatch', stage: 'context' });
