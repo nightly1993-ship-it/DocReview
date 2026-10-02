@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
-import type { GatewayReviewRequest } from '../../src/review/gateway-contract';
-import { createFakeReviewGateway } from '../../src/testing/fake-review-gateway';
+import type { GatewayReviewRequest } from '../../src/review/gateway/gateway-contract';
+import { createFakeReviewGateway } from '../../src/testing/review/fake-review-gateway';
 
 function request(overrides: Partial<GatewayReviewRequest> = {}): GatewayReviewRequest {
   return {

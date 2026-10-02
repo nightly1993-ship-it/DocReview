@@ -1,6 +1,6 @@
 {
   "name": "docreview",
-  "version": "0.0.0",
+  "version": "2.1.46",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.23.0",
@@ -10,13 +10,16 @@
   "scripts": {
     "dev": "wxt",
     "build": "wxt build && node scripts/verify-build.mjs",
-    "zip": "wxt zip",
+    "zip": "wxt zip && node scripts/verify-build.mjs",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
-    "postinstall": "wxt prepare"
+    "postinstall": "wxt prepare",
+    "test:scenarios": "vitest run tests/scenarios tests/review/core/refresh-context.test.ts tests/wps/boundary-write.test.ts tests/ui/diagnostics.test.ts tests/entrypoints/reveal-accept.test.ts tests/wps/one-shot-write.test.ts tests/wps/one-shot-reveal.test.ts tests/wps/reveal-diagnostics.test.ts tests/wps/range-calibration.test.ts tests/wps/revision-write.test.ts tests/layout/one-shot-layout-apply.test.ts tests/layout/one-shot-layout-batching.test.ts tests/layout/docx-numbering.test.ts tests/review/core/numbering-context.test.ts tests/review/core/review-diagnostics.test.ts",
+    "eval:review": "node scripts/review-benchmark.mjs",
+    "test:ui": "node scripts/browser-regression.mjs"
   },
   "dependencies": {
     "react": "19.2.8",

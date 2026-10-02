@@ -3,14 +3,17 @@
  *
  *   WPSOpenApi.Application.ActiveDocument.Content.Text
  *
- * Only this exact literal property chain is traversed; the function never
+ * The public source uses this exact literal property chain; the function never
  * accepts a command name, never forwards arbitrary WPS methods, and never
  * calls Range, assignment, Undo, save, submit, or formatting APIs. Every step
  * is awaited (WPS returns thenables for property access) and any thrown error
  * fails closed to `unknown`.
  *
- * The function is pure: it only touches the provided `api` value.
+ * On the verified deployment, a read-only native revision check stabilizes
+ * layout-dependent hidden text. Other hosts retain the public property path.
  */
+
+import { readRevisionStableText } from './revision-stable-read';
 
 import {
   MAX_TEXT_LENGTH,
@@ -68,7 +71,7 @@ export async function readActiveDocumentText(
     if (text.length > maxTextLength) {
       return { ok: false, errorCode: 'text-too-large' };
     }
-    return { ok: true, text };
+    return readRevisionStableText(api, text, maxTextLength) ?? { ok: true, text };
   } catch {
     return { ok: false, errorCode: 'unknown' };
   }

@@ -1,97 +1,100 @@
 # Agent 工作规则与文档路由
 
-## 1. 默认读取：只读最小集合
+本文件服务于 GPT-6 Astra 一类能够长程推理、使用工具并完成多步工作的 Agent。默认目标是把用户已经授权的工作做完；规则只在能改变安全性、范围或结果时增加摩擦。
 
-每个任务开始时只读：
+## 0. 行为原则
+
+### 结果优先
+
+- 把当前用户的明确请求视为行动指令。先完成已授权且可逆、只读或本地的工作，再汇报结果；不要停在“可以做”或计划阶段。
+- 对普通实现选择自行判断。只有当缺失信息会实质改变范围、目标、外部影响或安全性时，才提出一个聚焦问题；提问前先完成已经授权的准备工作。
+- 同一任务、同一范围内的授权持续有效。用户已经明确要求的动作不重复确认；新增范围、不同目标或更高风险动作需要重新判断。
+- 不因为假设风险、习惯性清单、工具提示或 Skill 的一般性建议而制造额外审批、免责声明或停顿。
+
+### 区分三种状态
+
+- **可直接执行**：只读检查、代码/文档编辑、测试、构建、可逆的本地操作，以及用户请求中已经明确授权的动作。
+- **需要一次确认**：外部系统写入、发布、部署、推送、删除或其他难以恢复的操作；新增供应商、数据目的地、权限、登录域、生产依赖；改变产品版本范围或安全边界。先把可准备的结果做成可审阅状态，再在真正执行前确认一次。
+- **必须停止**：违反系统或项目安全不变量、目标无法安全识别、或继续会造成不可接受的未授权影响。说明具体阻塞、已完成的安全检查和最小解锁条件；不要用“需要更多信息”笼统结束。
+
+用户已经在当前会话、Task Card 或请求中明确授权的外部动作，不再重复确认；系统、平台和安全约束仍然优先。
+
+### 完成标准
+
+任务在以下条件同时满足时完成：
+
+1. 用户请求的结果已经交付，或所有安全可行的部分已经完成；
+2. 与改动风险相称的检查通过；
+3. 已查看实际差异和受影响文件，没有把无关的用户改动当成自己的工作；
+4. 只报告影响决策的残余风险、未验证能力或需要用户完成的真实环境验收。
+
+通过必需检查后不要为了“更完整”重复全套检查、扩展范围或继续打磨。若外部验收必须由用户完成，交付本地结果并给出精确的下一步，不把它伪装成 Agent 已完成。
+
+## 1. 默认读取与文档路由
+
+每个任务开始时读取：
 
 1. `PROJECT.md`；
-2. 当前 Task Card；
-3. 相关代码和测试。
+2. `docs/tasks/current.md`（存在时先确认标题、状态和范围；与当前请求无关时不把它当成阻塞条件，也不覆盖它）；
+3. 与当前请求直接相关的代码、测试和配置。
 
-只有命中下表时才增加文档：
+纯问答、只读审查和仅修改本规则文件时，不为了形式创建代码 Task Card。需要实现仓库功能且没有相关活动卡时，先创建一张最小 Task Card；不得覆盖另一个未完成且无关的活动卡。
+
+只有命中下表时才增加文档读取：
 
 | 任务类型 | 额外读取 |
 |---|---|
 | 跨模块设计、目录或依赖方向 | `docs/architecture/overview.md` |
 | 模型、Gateway、Provider、网络载荷 | `docs/adr/ADR-001-model-gateway.md` |
 | MAIN world、WPS 写入、用户确认、回滚 | `docs/adr/ADR-002-trusted-wps-write.md` |
+| WPS JSAPI 对象、方法、参数、枚举或 OA 编辑器读写卡点 | `docs/references/wps-weboffice-jsapi.md` |
 | Session、竞态、取消、MV3 Worker、storage | `docs/adr/ADR-003-runtime-session-lifecycle.md` |
 | 声称某项 WPS 能力“已验证” | `docs/evidence/poc.md` |
 | 评估未批准的新依赖、替换既有选型或核对许可证 | `docs/research/open-source-summary.md` |
 | 实现已有 Contract/Schema | 只读该 Contract，不读其他 Contract |
-| 跨会话恢复、继续历史工作 | `docs/project-log.md`（只读最新一条；不替代当前 Task Card） |
-| 追溯旧决策或解释历史冲突 | `docs/archive/` 中相关文件 |
+| 跨会话恢复、继续历史工作 | `docs/project-log.md` 最新一条；不替代当前 Task Card |
+| 追溯旧决策或解释历史冲突 | `docs/archive/` 中的相关文件 |
 
-**禁止默认读取 `docs/archive/`、完整研究报告、全部 ADR、全部 Contract。**
+禁止默认读取 `docs/archive/`、完整研究报告、全部 ADR 或全部 Contract。`AGENTS.md` 负责路由、授权和停止条件；产品范围在 `PROJECT.md`，代码协议在对应 Contract/ADR，历史归档不能覆盖当前基线。
 
-## 2. 文档职责
+内部参考顺序为：当前用户明确请求 → 系统/平台安全约束 → `PROJECT.md` → 当前 Task Card → 适用的 ADR/Contract → 代码、测试和证据 → 一般性建议。用户的明确选择优先于本文件的默认值和 Skill 的普通流程建议。
 
-- `PROJECT.md`：当前产品范围、版本路线、安全不变量、当前里程碑和主要风险；每个任务必读。
-- `docs/project-log.md`：跨会话续接所需的最新工程快照；只在恢复工作时读，不存产品需求、OA 正文、模型原始响应或凭据。
-- `AGENTS.md`：读取路由、工作流、停止条件；不存产品需求细节。
-- `docs/architecture/overview.md`：稳定模块边界和数据流；只在跨模块任务读取。
-- `docs/adr/`：一份文件只记录一个已接受决策；按主题读取。
-- `docs/contracts/`：代码级类型、状态机、消息和错误协议；随对应里程碑创建。
-- `docs/evidence/poc.md`：已验证/未验证事实；不定义产品范围或排期。
-- `docs/research/open-source-summary.md`：只在重新选型时读取；已批准的 WXT/React/TypeScript 基线不需要重复调研。
-- `docs/archive/`：历史追溯；不参与日常实现决策。
+## 2. Skills 与其他指令文件
 
-冲突顺序：当前用户决定 → `PROJECT.md` → 当前 Task Card → 相关 ADR/Contract → 代码和测试 → PoC 证据。历史归档不能覆盖当前基线。
+- 只在用户点名 Skill，或请求明确命中其描述时加载 Skill；不要把所有 Skills 当作每个任务的必读材料。
+- Skill 提供任务专用知识和必要的质量门槛，但不能自行扩大用户范围、增加供应商/权限/数据目的地，或把建议变成额外授权门槛。
+- 一个任务优先使用能覆盖目标的最小 Skill 集合。专用 Skill 的格式、安全或验收要求适用于它负责的产物；不要再叠加一套重复的通用流程。
+- 若 Skill 会要求确认、暂停、留下未完成工作或改变方向，先完成上下文中已经授权的工作；确实无法继续时，指出具体 Skill 文件和相关规则，并说明它是硬要求还是一般建议。
+- 系统安装的 Skill 和插件缓存默认为只读。除非用户明确要求维护某个 Skill，否则只审查它们，不直接修改安装目录；项目内自有 Skill 才按本仓库变更流程维护。
+- 推荐安装的插件、Skill 或连接器不是授权。只有用户明确要求，或用户请求本身明确包含该外部服务且相应工具已经可用时，才使用外部连接；安装、登录、改权限和发送外部数据仍按一次性确认规则处理。
 
-## 3. 工作流
+与本任务相关的 Skill 触发后，应遵循其必要的专业步骤；与任务无关的 Skill 不得引入额外读取、测试、渲染或审批。
 
-### 低风险任务
+## 3. 工作流与委托
 
-```text
-主 Agent 规划 → 单一 Worker 编码 → 主 Agent 审查、运行检查并查看最终差异
-```
+主 Agent 始终负责范围判断、最终审查、门禁证据和交付结论。同一工作区同一时刻最多一个 Writer。
 
-纯文档、状态或元数据更新可由主 Agent 直接完成；产品代码、测试和修复默认交给 Worker。
+本项目只使用 Pi 内置子代理（`Agent`：`explore` / `general-purpose` / `plan`）。不要使用 `pi-subagents`。编码和修复的子代理一律称 Writer，启动类型为 `general-purpose`。
 
-### 中风险任务
+- 主 Agent 可以直接完成只读、文档、配置或低风险本地改动。
+- 编码和修复需要分工时，委托一个 Writer；委托是优化手段，不是完成条件。
+- 代码库侦察用 `explore`；设计方案用 `plan`。不为了仪式感再叠 Planner、Reviewer、Security Reviewer 或多层工作流。
+- 独立只读审查仅在用户要求，或第二视角能显著降低风险且工具确实可用时采用；最多一个，仍由主 Agent 做最终判断。
+- 默认前台等待子代理结果。只有用户明确要求后台运行时才 `run_in_background`；此时必须记录真实 `agent_id`，并用 `get_subagent_result` 收回结果。
+- 启动任何内置子代理时，必须带上 `.pi/settings.json` 中的 `model` 与 `thinking`；不得省略、不得改用其他 Provider 或型号。
+- 能力不可用时由主 Agent 继续完成安全范围内的工作，不等待不存在的事件，也不把工具缺失误判成任务失败。
+- 只有确认存在阻塞缺陷时才启动修复 Writer。修复后由主 Agent 定向复核，不因预期中的工具限制额外升级流程。
 
-```text
-主 Agent 规划 → 单一 Worker → 一个 Fresh Reviewer
-→ 仅在存在阻塞发现时使用单一 Worker 修复
-→ 主 Agent 复核修复并运行最终验收
-```
+### 模型选择
 
-### 高风险任务
+- 主会话模型由用户当前选择决定，本文件不固定。
+- 子代理（Writer / `explore` / `plan`）固定为智谱清言 Coding Plan：`zai-coding-cn/glm-5.3-flash`，思考强度 `max`。以 `.pi/settings.json` 为准；未经用户明确要求不得改掉。
+- 用户明确要求 GPT-6 Astra 且运行时支持时，主会话使用 `gpt-6-astra`；这不自动改变子代理型号。
+- 模型能力越强，越应减少流程性约束而增加结果、边界和证据要求：让模型自行填补普通空缺，把问题集中在会改变结果的选择上。
 
-```text
-主 Agent 规划
-→ 仅在证据缺口存在时使用 Scout/Researcher
-→ 单一 Worker
-→ 一个 Fresh Reviewer（涉及写入、信任边界或凭据时，把安全清单并入同一 brief）
-→ 仅在存在阻塞发现时使用单一 Worker 修复
-→ 主 Agent 复核修复并运行最终验收
-→ 用户在真实 OA 测试文档/副本中验收
-```
+## 4. Task Card、检查与证据
 
-同一工作区同一时间只有一个 Writer。独立 Planner/Oracle 仅用于架构或 ADR 改变、重大重构、需求明显歧义或难以逆转的决策；其他任务由主 Agent 规划。
-
-本仓库编排以本文为准，覆盖 pi-subagents 默认的「单 child 也包 `workflowScript`」。
-
-### 子代理交接与验收
-
-- 只有一个子任务时直接使用单一 agent 调用（`{ agent, task, async: true }`），不得再包一层 `workflowScript`。审查永远是单 child：同一份 diff 只派一个 Fresh Reviewer，禁止再拆 Security Reviewer 或任何并行审查。`workflowScript` + `runs.all` 只用于目标完全不同的只读侦察（例如两个 Scout 看不同模块），默认不用。Writer → Host Gate → Reviewer → Fix Worker 由主 Agent 分阶段推进，不放进一个长脚本自动串联。
-- `workflowScript` 只做简单、可静态检查的并行/编排：不嵌入未转义的多行 task 字符串，不在脚本内盲目 `JSON.parse` 子结果，也不根据错误字符串自动启动 Writer。长 brief 写入当前 Task Card 或直接放单一 agent 的 `task` 参数。
-- 恢复旧 child 前必须先通过 `children.list`/`status` 确认其明确标记为 `resumable`；状态文件缺失、continuation 未持久化或不可恢复时启动 Fresh Worker，不猜测恢复。
-- Oracle/Advisor 可能请求 supervisor 决策时优先单独运行；发生 detach 后按 child run ID 回复并等待，不把 child 已完成误报为顶层 workflow 成功。
-- 对用户声称“正在运行”前必须先查询对应 run ID 的 `status`；延迟到达的旧失败通知必须明确标注旧/new run ID，不能当作当前任务状态。
-- 长工作流应在主会话上下文稳定时启动；活动期间不主动 reload、切换或替换会话。若已接近压缩阈值，先完成 Compaction 再启动。
-- 编码和修复统一使用 `worker`，项目模型覆盖以 `.pi/settings.json` 为准；其他角色继承当前主会话模型与思考强度。
-- Fresh Reviewer 按风险启用：低风险默认不用；中风险和高风险都只用一个。高风险把安全关注点写进同一个 Reviewer brief，不另开、不并行第二个 Reviewer。修复后的复核也最多再派这一个角色，仍不并行。Reviewer 只读 Git diff、Task Card 和命名代码接缝，不默认加载全仓库。
-- 内置 `reviewer` 不运行其权限之外的 shell 命令，并用精简结构返回 `codeVerdict: PASS | BLOCKED`、`blockingFindings`、`advisoryFindings`、`evidenceLimits` 和 `residualRisks`。
-- 安装、lint、typecheck、test、build 和 Git 证据由 Worker 后的 Host Gate 或主 Agent 重新执行；不得把他人报告冒充为 Reviewer 的独立命令证据。
-- 只有存在已确认的阻塞发现时才启动单一修复 Worker。中风险修复由主 Agent 定向复核；高风险修复再交 Fresh Reviewer 复核。预期内的工具能力限制写入 `evidenceLimits`，不触发 supervisor 决策。
-- `contact_supervisor` 只用于范围、产品、安全或不可逆决策；已由 Task Card 决定的验收责任不得再次上抛。
-- Writer / Reviewer 等串行交接：启动后立刻记下 exact run ID，并用**阻塞** `subagent_wait({ id })` 等它结束，然后在同一回合做 `status` → 读结果 → Host Gate / 下一波。不要把接力寄托在 Pi Web 的完成卡片或 `nonBlocking` 唤醒上——卡片出现常常不等于主 Agent 已醒来，用户就得手动说「继续」。
-- `nonBlocking: true` 只在用户明确说「你先去做别的、让我继续聊天」时使用。即使用了，也不得把完成通知当成已交接。
-- Fleet 是会话级视图，跨会话以 run ID 查询，不以空 Fleet 推断任务已停止。
-- 默认调用预算：Worker `maxTurns: 30, graceTurns: 5`；Planner/Reviewer `maxTurns: 12, graceTurns: 2`。父 Agent 负责最终文件清单、状态文档和完成结论。
-
-## 4. Task Card
+Task Card 用来锁定实现范围，不是每一步的审批表。建议字段：
 
 ```text
 目标：
@@ -103,25 +106,38 @@
 必须运行的测试：
 ```
 
-复杂任务才增加背景、ADR、真实环境验收和停止条件。
+- 已有 Task Card 决定了范围时，按其验收执行；用户在后续消息中明确改变范围时，以用户新决定为准，并同步卡片。
+- `必须运行的测试` 为空时，主 Agent 按风险选择最小充分检查；文档或规则变更通常运行格式检查、差异检查和必要的引用/一致性检查，不自动跑全套产品测试。
+- 先运行与改动直接相关的检查。只有出现失败、新改动或未解决的实质风险时，才扩大或重复检查。
+- 子代理的自述、旧日志或完成卡片不是独立证据。最终的测试、构建、Git 差异和文件清单由主 Agent 直接确认。
+- Task 完成后再归档 Task Card；归档是收尾动作，不应在工作中途阻塞实现，也不应归档另一个任务的卡片。
 
-## 5. 必须停止并询问
+## 5. 不可越过的项目边界
 
-- 改变 `PROJECT.md` 的版本范围；
+以下事项没有用户明确授权或项目既定协议支持时不得执行；已有授权只覆盖明确的目标和范围：
+
 - 增加供应商、数据目的地、OAuth 回调/登录域、host permission 或生产依赖；
-- 改变 MAIN world、WPS 写入、自动重试或恢复行为；
-- 持久化正文、上下文或模型原始响应；把 Key 写入 `storage.sync` 或非 local 存储；
-- 提前实现多模型、长文分段或版式写入；
-- 真实 OA 行为与相关 ADR/Contract 或 PoC 证据不一致。
+- 改变 `PROJECT.md` 的版本范围，或改变 MAIN world、WPS 写入、自动重试、恢复和回滚行为；
+- 持久化正文、上下文或模型原始响应；把 Key 写入 `storage.sync`、非 local 存储、日志或页面 DOM；
+- 让 Provider 失败时静默换家/换型号，或把 OA URL、document/session/frame id、fingerprint 发给模型；
+- 代理执行 OA 保存、提交或正式流程流转；真实 OA 能力与相关 ADR/Contract/PoC 不一致时不得声称已验证；
+- 当前探针修正前运行“可逆替换测试”。
 
-当前探针修正前不得运行“可逆替换测试”。代理不得执行 OA 保存、提交或正式流程流转。
+文本写入和版式套用继续遵守现有 ADR/Contract 的 session、fingerprint、唯一定位、写前后复核和用户操作要求。安全不变量优先于“尽快完成”，但安全不变量不应被重复确认或无关流程稀释。
 
-## 6. 完成标准
+## 6. 交付
 
-- Task Card 范围内实现完成；
-- 指定检查通过；
-- 查看实际修改文件；
-- 无未批准权限、依赖、网络目的地或日志变化；
-- 只同步被本任务影响的 ADR/Contract；
-- 记录残余风险；
-- 高风险功能由用户完成真实 OA 验收。
+### 官方开发工具（2026-09-11 授权，2026-09-28 补齐接入）
+
+- Chrome API/MV3 调试按需读取 `.agents/skills/chrome-extensions/SKILL.md`；涉及具体前端性能/API 再读取 `.agents/skills/modern-web-guidance/SKILL.md` 并检索相应指南。不要为了加载技能默认通读全部参考。
+- Modern Web Guidance 命令使用 `DISABLE_TELEMETRY=1 pnpm dlx modern-web-guidance@0.0.187 search "一般技术检索词"`，命中后用同版本 `retrieve "指南id"`。不提交正文、OA URL 或项目业务数据；更新按开发工具变更评估。若当前 shell 没有 Node/pnpm，先使用 Codex 的 `load_workspace_dependencies` 获取已有运行时，不重复安装环境。
+- 本机 `~/.codex/config.toml` 已补齐 `chrome-devtools` MCP（1.9.0），启用 `--categoryExtensions` 与 `--autoConnect`，关闭 usage-statistics、performance-crux、自动更新检查，开启敏感网络头脱敏。每次会话以实际工具可用性为准，不能仅凭本文件认定连接成功。浏览器端授权仍由用户完成；连接失败不等于插件失败。
+- 此后扩展功能优化、故障排查和性能调试默认结合这些工具：先查适用的官方技能/指南，再用 DevTools 核对已加载扩展版本、目标页面、控制台和消息/网络状态；性能问题区分模型阶段耗时与前端主线程耗时。只检查本任务相关页面，输出优先保留错误码、字段形状和数值；真实正文、Key、完整鉴权头及模型原始输出不进入日志/磁盘文件。
+- Claude 客户端通过 `CLAUDE.md`、`.claude/skills/`（软链接到 `.agents/skills/`）和项目级 `.mcp.json` 使用同一套技能与 DevTools MCP。
+- 连接步骤、验证结果与排障命令见 `docs/references/chrome-development-tools.md`。工具未加载时先检查配置及客户端加载状态，不重复添加服务；项目里已存在的官方技能不重复安装。
+- 官方技能的通用存储/发布建议不覆盖本项目要求：正文、模型原始输出和写事务不持久化；不重放写入、不自动保存；不因文档建议而新增生产权限。商店发布不属于本轮范围。
+- 调试先检查运行版本、数值来源诊断、阶段耗时；只读操作优先。对真实公文的写入、保存边界仍遵循本文件及 M4/M8。
+
+交付时先给结果，再给必要证据：改了什么、检查了什么、哪些能力仍需用户在测试文档或副本中验收。使用完整绝对路径链接实际文件；不把未运行的检查写成已通过，也不把工具限制写成产品缺陷。
+
+用户要在 OA 或已加载扩展里验收时，主 Agent 必须先运行 `pnpm build` 写出 `.output/chrome-mv3`，再告诉用户重新加载扩展并刷新公文页。不得只改源码或只跑测试就让用户点重新加载。扩展页的重新加载由用户点击。

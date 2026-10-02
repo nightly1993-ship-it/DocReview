@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 
-import { MAX_BODY_BYTES, MAX_TEXT_UTF16 } from '../../gateway/constants.mjs';
-import { createGatewayApp } from '../../gateway/app.mjs';
-import type { UpstreamTransport } from '../../gateway/upstream.mjs';
-import { validateGatewayResponse } from '../../src/review/gateway-schema';
+import {
+  MAX_BODY_BYTES,
+  MAX_TEXT_UTF16,
+} from '../../experiments/local-gateway/constants.mjs';
+import { createGatewayApp } from '../../experiments/local-gateway/app.mjs';
+import type { UpstreamTransport } from '../../experiments/local-gateway/upstream.mjs';
+import { validateGatewayResponse } from '../../src/review/gateway/gateway-schema';
 
 const TOKEN = 'a-secret-token-'.padEnd(32, 'x');
 

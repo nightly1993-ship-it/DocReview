@@ -1,0 +1,81 @@
+import type { PresentedIssue } from './review-ui';
+import { minimalReplaceSpan } from './write-transaction';
+import { findPreferredOccurrences } from './source-locate';
+import { observeSource } from './review-diagnostics';
+import { describeSourceLocationFailure } from './source-diagnostic';
+
+function characterSpan(original: string, suggestion: string) {
+  const span = minimalReplaceSpan(original, suggestion);
+  if (span.originalStart > 0 && /[\uD800-\uDBFF]/u.test(original[span.originalStart - 1]!)) {
+    span.originalStart--;
+    span.insertText = original[span.originalStart]! + span.insertText;
+  }
+  if (span.originalEnd < original.length && /[\uDC00-\uDFFF]/u.test(original[span.originalEnd]!)) {
+    span.insertText += original[span.originalEnd]!;
+    span.originalEnd++;
+  }
+  return span;
+}
+
+/** Follow only an exact, already verified local transaction. Never rebase a
+ * proposed edit itself, an arbitrary fresh-read difference, or an ambiguous hit. */
+export function refreshAfterVerifiedWrite(
+  issues: readonly PresentedIssue[],
+  input: { before: string; after: string; start: number; original: string; suggestion: string; accepted: readonly number[]; ignored: readonly number[] },
+): readonly PresentedIssue[] {
+  const { before, after, start, original, suggestion } = input;
+  if (before.slice(start, start + original.length) !== original ||
+    before.slice(0, start) + suggestion + before.slice(start + original.length) !== after) return issues;
+  const edit = characterSpan(original, suggestion);
+  const editStart = start + edit.originalStart;
+  const editEnd = start + edit.originalEnd;
+  return issues.map((issue) => {
+    let next = issue;
+    if (!input.accepted.includes(issue.candidateIndex) && !input.ignored.includes(issue.candidateIndex)) {
+      const matches = findPreferredOccurrences(before, issue.originalText);
+      if (matches.length === 1) {
+        const at = matches[0]!;
+        const end = at + issue.originalText.length;
+        // Edits merely touching the outside of this context need no refresh.
+        const inside = editStart < end && editEnd > at ||
+          editStart === editEnd && editStart > at && editStart < end;
+        if (inside) {
+          const intent = characterSpan(issue.originalText, issue.suggestedText);
+          const intentStart = at + intent.originalStart;
+          const intentEnd = at + intent.originalEnd;
+          const insertion = editStart === editEnd;
+          const beforeIntent = insertion ? editEnd < intentStart : editEnd <= intentStart;
+          const afterIntent = insertion ? editStart > intentEnd : editStart >= intentEnd;
+          if (editStart >= at && editEnd <= end && (beforeIntent || afterIntent)) {
+            const localStart = editStart - at;
+            const localEnd = editEnd - at;
+            const shift = beforeIntent ? 0 : issue.suggestedText.length - issue.originalText.length;
+            const newOriginal = issue.originalText.slice(0, localStart) + edit.insertText + issue.originalText.slice(localEnd);
+            const newSuggestion = issue.suggestedText.slice(0, localStart + shift) + edit.insertText + issue.suggestedText.slice(localEnd + shift);
+            const updatedIntent = characterSpan(newOriginal, newSuggestion);
+            const newMatches = findPreferredOccurrences(after, newOriginal);
+            if (newOriginal.length <= 2048 && newSuggestion.length <= 2048 && newMatches.length === 1 && newMatches[0] === at &&
+              updatedIntent.insertText === intent.insertText &&
+              newOriginal.slice(updatedIntent.originalStart, updatedIntent.originalEnd) === issue.originalText.slice(intent.originalStart, intent.originalEnd)) {
+              next = { ...issue, originalText: newOriginal, suggestedText: newSuggestion,
+                contextRefreshCount: (issue.contextRefreshCount ?? 0) + 1 };
+            } else {
+              next = { ...issue, manualReason: '前一条已确认修订改变了本条引用范围，无法保持原修改意图，请重新核稿或手动核对。[source-not-found]' };
+            }
+          } else {
+            next = { ...issue, manualReason: '本条与已确认修订涉及同一修改范围，已停止自动接受，避免覆盖前一条结果。请重新核稿或手动核对。' };
+          }
+        }
+      }
+    }
+    const current = observeSource(after, next.originalText);
+    if (!input.accepted.includes(issue.candidateIndex) && !input.ignored.includes(issue.candidateIndex) &&
+      current.matches !== 1 && next.manualReason === undefined) {
+      next = { ...next, manualReason: describeSourceLocationFailure(after, next.originalText,
+        (issue.sourceEvidence?.initial ?? observeSource(before, issue.originalText)).matches === 1) };
+    }
+    return { ...next, sourceEvidence: {
+      initial: issue.sourceEvidence?.initial ?? observeSource(before, issue.originalText), current, stage: 'verified-write',
+    } };
+  });
+}

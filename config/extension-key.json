@@ -1,0 +1,5 @@
+{
+  "comment": "Public half of the DocReview extension key (manifest `key`), included in every build so the extension ID is fixed regardless of folder path. The private key stays in the git-ignored .keys/ folder. The ID below is derived from this key.",
+  "publicKey": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAxeBxtw7qDtfJf+A+updlkCM6ZuWy3Of2ePRBxfC9Um7MSAw+XqaL4oT5fplQMT0h99zZmwqvuUT7qRZWsc6Wv9Hlo76ZTdITDCeh2z3erk/gQYfsZt6Sujl4qz4leqsFY7thXotcLZOhrVUHld/1EdaxCQ9hmTDiaTMudEnre+BBK+8i6qZQZyD2IddRY/GzpXV1/fZqCDCSwCxupN6/ZKtq/YMOeWLMhGnzYiwS3yy6B5bON25nOPQ4MhFpsbA6a9lko+aDWhzAeknl38NAg/eRe3/XxSZxkYzO3iBFQN/r9GgIhMwKanw/ELzHZfxPRyVyX3xh1VgAh/wbgrFHBwIDAQAB",
+  "extensionId": "eggpallcomdofimbkpkcfghieabkeold"
+}

@@ -11,9 +11,11 @@ import {
   SIDEBAR_SAFE_BOTTOM_GAP_PX,
   SIDEBAR_SAFE_TOP_PX,
   SIDEBAR_TOP_CUSTOM_PROPERTY,
+  clampSidebarHeight,
   clampSidebarWidth,
   expandedSidebarStyle,
   resolveExpandedSidebarLayout,
+  resolveSidebarResizeGeometry,
 } from '../../src/ui/sidebar-layout';
 
 /**
@@ -21,9 +23,9 @@ import {
  * the pure resolver and the emitted CSS can be proven equivalent without a
  * browser:
  * - bottom = min(8, 100vh)
- * - top = max(0, min(172, 100vh - bottom - 40))
+ * - top = max(0, min(172, 100vh - bottom - 320))
  * - available = max(0, 100vh - top - bottom)
- * - minHeight = min(120, available)
+ * - minHeight = min(320, available)
  */
 function cssReference(viewportHeight: number): {
   top: number;
@@ -60,7 +62,7 @@ describe('sidebar layout contract (expanded panel)', () => {
     const style = expandedSidebarStyle() as Record<string, unknown>;
     expect(style[SIDEBAR_BOTTOM_CUSTOM_PROPERTY]).toBe('min(8px, 100vh)');
     expect(style[SIDEBAR_TOP_CUSTOM_PROPERTY]).toBe(
-      'max(0px, min(172px, calc(100vh - var(--docreview-sidebar-bottom) - 40px)))',
+      'max(0px, min(172px, calc(100vh - var(--docreview-sidebar-bottom) - 320px)))',
     );
     expect(style[SIDEBAR_AVAILABLE_CUSTOM_PROPERTY]).toBe(
       'max(0px, calc(100vh - var(--docreview-sidebar-top) - var(--docreview-sidebar-bottom)))',
@@ -70,7 +72,7 @@ describe('sidebar layout contract (expanded panel)', () => {
     expect(style.bottom).toBe('var(--docreview-sidebar-bottom)');
     expect(style.maxHeight).toBe('var(--docreview-sidebar-available)');
     expect(style.minHeight).toBe(
-      `min(120px, var(--docreview-sidebar-available))`,
+      `min(320px, var(--docreview-sidebar-available))`,
     );
     expect(style.width).toBe(`${SIDEBAR_DEFAULT_WIDTH_PX}px`);
   });
@@ -83,12 +85,63 @@ describe('sidebar layout contract (expanded panel)', () => {
       expect(clampSidebarWidth(280, 400)).toBe(SIDEBAR_MIN_WIDTH_PX);
     },
   );
+
+  it('bottom-anchors a manual height while the default style fills the safe range', () => {
+    const manual = expandedSidebarStyle(560, 480) as Record<string, unknown>;
+    expect(manual.top).toBe('auto');
+    expect(manual.bottom).toBe('var(--docreview-sidebar-bottom)');
+    expect(manual.height).toBe(
+      'min(480px, var(--docreview-sidebar-available))',
+    );
+
+    const full = expandedSidebarStyle(560, null) as Record<string, unknown>;
+    expect(full.top).toBe('var(--docreview-sidebar-top)');
+    expect(full.height).toBeUndefined();
+  });
+
+  it('clamps manual height to the safe available range', () => {
+    expect(clampSidebarHeight(1000, 100)).toBe(SIDEBAR_MIN_HEIGHT_PX);
+    expect(clampSidebarHeight(1000, 500)).toBe(500);
+    expect(clampSidebarHeight(1000, 4000)).toBe(820);
+    expect(clampSidebarHeight(280, 400)).toBe(272);
+  });
+
+  it('resolves a left-top diagonal drag and clamps both dimensions', () => {
+    expect(
+      resolveSidebarResizeGeometry({
+        viewportWidthPx: 1280,
+        viewportHeightPx: 1000,
+        startWidthPx: 420,
+        startHeightPx: 500,
+        startClientX: 100,
+        startClientY: 100,
+        clientX: 40,
+        clientY: 20,
+      }),
+    ).toEqual({ widthPx: 480, heightPx: 580 });
+
+    expect(
+      resolveSidebarResizeGeometry({
+        viewportWidthPx: 1280,
+        viewportHeightPx: 1000,
+        startWidthPx: 420,
+        startHeightPx: 500,
+        startClientX: 100,
+        startClientY: 100,
+        clientX: 1000,
+        clientY: 1000,
+      }),
+    ).toEqual({
+      widthPx: SIDEBAR_MIN_WIDTH_PX,
+      heightPx: SIDEBAR_MIN_HEIGHT_PX,
+    });
+  });
 });
 
 describe('resolveExpandedSidebarLayout (pure numeric invariants)', () => {
-  // Normal desktop, small viewports, the >=48 boundary, and sub-48 viewports
-  // (including zero) where the 40px minimum is no longer promised.
-  const viewports = [1290, 300, 250, 180, 100, 48, 47, 8, 0];
+  // Normal desktop, small viewports, the >=328 boundary, and shorter viewports
+  // (including zero) where the 320px minimum is no longer promised.
+  const viewports = [1290, 500, 328, 327, 300, 180, 100, 8, 0];
 
   for (const viewport of viewports) {
     it(`viewport ${viewport}: non-negative, minHeight <= available, fits viewport`, () => {
@@ -117,12 +170,11 @@ describe('resolveExpandedSidebarLayout (pure numeric invariants)', () => {
 
   it('keeps the desktop safe-top 172px for normal viewports', () => {
     expect(resolveExpandedSidebarLayout(1290).topPx).toBe(SIDEBAR_SAFE_TOP_PX);
-    expect(resolveExpandedSidebarLayout(300).topPx).toBe(SIDEBAR_SAFE_TOP_PX);
-    expect(resolveExpandedSidebarLayout(250).topPx).toBe(SIDEBAR_SAFE_TOP_PX);
+    expect(resolveExpandedSidebarLayout(500).topPx).toBe(SIDEBAR_SAFE_TOP_PX);
   });
 
-  it('keeps at least 40px usable height for every viewport >= 48px', () => {
-    for (const viewport of [1290, 300, 250, 180, 100, 48]) {
+  it('keeps at least 320px usable height for every viewport >= 328px', () => {
+    for (const viewport of [1290, 800, 500, 328]) {
       const layout = resolveExpandedSidebarLayout(viewport);
       expect(layout.availableHeightPx).toBeGreaterThanOrEqual(
         SIDEBAR_MIN_USABLE_HEIGHT_PX,
@@ -133,13 +185,13 @@ describe('resolveExpandedSidebarLayout (pure numeric invariants)', () => {
     }
   });
 
-  it('uses the full remaining height below 48px and may shrink bottom', () => {
-    // viewport 47: bottom stays 8, top drops to 0, available = 39 (< 40).
-    const v47 = resolveExpandedSidebarLayout(47);
-    expect(v47.bottomPx).toBe(8);
-    expect(v47.topPx).toBe(0);
-    expect(v47.availableHeightPx).toBe(39);
-    expect(v47.minHeightPx).toBe(v47.availableHeightPx);
+  it('uses the full remaining height below 328px and may shrink bottom', () => {
+    // viewport 327: bottom stays 8, top drops to 0, available = 319 (< 320).
+    const v327 = resolveExpandedSidebarLayout(327);
+    expect(v327.bottomPx).toBe(8);
+    expect(v327.topPx).toBe(0);
+    expect(v327.availableHeightPx).toBe(319);
+    expect(v327.minHeightPx).toBe(v327.availableHeightPx);
 
     // viewport 8: bottom 8, no available height left.
     const v8 = resolveExpandedSidebarLayout(8);
@@ -158,10 +210,9 @@ describe('resolveExpandedSidebarLayout (pure numeric invariants)', () => {
 
   it('caps min-height at the available height when the viewport is short', () => {
     const short = resolveExpandedSidebarLayout(180);
-    // 180 - 8 - 40 = 132 usable; top = min(172, 132) = 132; available = 40.
-    expect(short.topPx).toBe(132);
-    expect(short.availableHeightPx).toBe(SIDEBAR_MIN_USABLE_HEIGHT_PX);
-    expect(short.minHeightPx).toBe(SIDEBAR_MIN_USABLE_HEIGHT_PX);
+    expect(short.topPx).toBe(0);
+    expect(short.availableHeightPx).toBe(172);
+    expect(short.minHeightPx).toBe(short.availableHeightPx);
     expect(short.minHeightPx).toBeLessThan(SIDEBAR_MIN_HEIGHT_PX);
   });
 

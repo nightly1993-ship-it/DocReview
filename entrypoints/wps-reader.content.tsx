@@ -1,3 +1,5 @@
+import { LayoutRefreshSchedule } from '../src/layout/refresh-schedule';
+import type { OneShotLayoutApplyPerformance } from '../src/wps/one-shot-layout-apply';
 /**
  * M2 top-frame coordinator (isolated world, top frame only), extended for M3b
  * with the BYOK review flow. It:
@@ -11,25 +13,32 @@
  *    Background to talk to DeepSeek, and drives the M1 ReviewSession reducer
  *    with the ADR-003 identity guards.
  *
- * This script performs no writes, no storage, no logging, and never reads the
- * API key. It only sends the four-field DTO to the Background via runtime
- * messaging; OA URL, session/frame ids and fingerprints never leave the page.
- * All window messages are validated by the protocol module, origin-checked,
- * and accepted only when self-posted by the top-frame MAIN world.
+ * This script never persists page data, logs, or reads the API key. It reads
+ * only the bounded local thinking-level setting to align its review-response
+ * watchdog with the Background network timeout. It sends the four-field DTO
+ * to the Background and, only after an explicit trusted M8 click, a type-only
+ * style-apply request; OA URL, session/frame ids and fingerprints never leave
+ * the page. All window messages are validated by the protocol module,
+ * origin-checked, and accepted only when self-posted by the top-frame MAIN
+ * world.
  */
 
 import { defineContentScript } from 'wxt/utils/define-content-script';
 import { createShadowRootUi } from 'wxt/utils/content-script-ui/shadow-root';
 import ReactDOM from 'react-dom/client';
 import { browser } from 'wxt/browser';
-import { DEEPSEEK_KEY_STORAGE_KEY } from '../src/review/key-store';
 import {
   buildChatWireMessages,
   type ChatTurn,
-} from '../src/review/chat';
+} from '../src/review/core/chat';
+import { describeReadCapacity } from '../src/wps/read-capacity-message';
 import { DocumentSession } from '../src/document/document-session';
-import { fingerprintRawText } from '../src/document/fingerprint';
 import { normalizeLineEndings } from '../src/document/normalizer';
+import { observeSource, parseReviewPhaseProgress, parseReviewUsageProgress, type ReviewTiming } from '../src/review/core/review-diagnostics';
+import type { NumericRevealDiagnostic } from '../src/ui/diagnostics';
+import type { WriteMismatchStage } from '../src/wps/one-shot-write';
+import { refreshAfterVerifiedWrite } from '../src/review/core/refresh-context';
+import { describeSourceLocationFailure } from '../src/review/core/source-diagnostic';
 import type { ProfileId, RequestId } from '../src/domain/review';
 import {
   MAX_TEXT_LENGTH,
@@ -40,47 +49,97 @@ import {
   type ReadOutcomeErrorCode,
 } from '../src/wps/read-protocol';
 import { createSecureRandomId } from '../src/wps/secure-id';
-import { buildGatewayReviewRequest } from '../src/review/gateway-contract';
-import { APPROVED_PROFILE, MAX_TEXT_UTF16 } from '../src/review/gateway-limits';
-import { resolveIssues } from '../src/review/local-resolver';
+import {
+  PRE_WRITE_LAYOUT_APPLY_ERRORS,
+  shouldLockAfterLayoutApply,
+} from '../src/layout/apply-lock';
+import { buildGatewayReviewRequest } from '../src/review/gateway/gateway-contract';
+import { APPROVED_PROFILE, MAX_TEXT_UTF16 } from '../src/review/gateway/gateway-limits';
+import { resolveIssues } from '../src/review/core/local-resolver';
+import { organizeParagraphReview } from '../src/review/core/paragraph-review';
 import {
   isBackgroundResponse,
+  isCredentialsChangedMessage,
+  parseHasKeyResponse,
+  parseReviewThinkingProgress,
+  parseLayoutApplyResponse,
+  parseLayoutReportResponse,
+  parseRevealOutcomeResponse,
   type BackgroundResponse,
   type ReviewFailureCode,
 } from '../src/review/messages';
-import { createOfficialRuleCatalog } from '../src/review/official-rule-catalog';
+import {
+  markDocxUnavailable,
+  mergeDocxParagraphMetrics,
+  type LayoutReport,
+} from '../src/layout/report';
+import {
+  discoverFileId,
+  discoverSavedDocxUrl,
+  fetchSavedDocx,
+} from '../src/layout/docx-format-source';
+import {
+  parseDocxParagraphMetrics,
+} from '../src/layout/docx-paragraph-metrics';
+import { parseDocxNumbering } from '../src/layout/docx-numbering';
+import { matchSavedNumbering, numberingWriteReason, protectNumberingSuggestions, type ReviewNumbering } from '../src/review/core/numbering-context';
+import { LAYOUT_PARAGRAPH_SAFETY_CAP } from '../src/layout/values';
+import { isUsableTablePrefix } from '../src/layout/table-prefixes';
+import { createOfficialRuleCatalog } from '../src/review/core/official-rule-catalog';
+import {
+  reviewResponseWatchdogMs,
+  reviewStreamWatchdogMs,
+} from '../src/review/provider/thinking';
 import {
   applyBackgroundError,
   initialReview,
   onResponseArrived,
   onValidationSucceeded,
   startReviewFlow,
-} from '../src/review/review-flow';
+} from '../src/review/core/review-flow';
 import {
   describeStale,
   describeWriteStatus,
   formatReviewFailure,
+  isDocumentOperationCurrent,
+  manualReviewReason,
+  revealReviewReason,
   presentGatewayIssues,
+  staleWriteDisposition,
   type PresentedIssue,
   type SidebarReviewState,
-} from '../src/review/review-ui';
-import type { ReviewSessionState } from '../src/review/review-session';
+  batchAcceptCandidates,
+} from '../src/review/core/review-ui';
+import type { ReviewSessionState } from '../src/review/core/review-session';
 import {
   expectedAfterNormalized,
   isRestoreVerified,
+  isReviewedSessionCurrent,
   isWriteVerified,
-  locateUniqueRawRange,
-  minimalReplaceSpan,
-  shrinkRangeExcludingBreaks,
+  locateRevealRawRange,
   mapRejectionReason,
   type WriteErrorCode,
   type WriteStatus,
-} from '../src/review/write-transaction';
+} from '../src/review/core/write-transaction';
 import { SIDEBAR_MAX_Z_INDEX } from '../src/ui/sidebar-layout';
 import { Sidebar } from '../src/ui/Sidebar';
 import sidebarCss from '../src/ui/sidebar.css?inline';
+import { showReloadNotice } from '../src/ui/reload-notice';
 
 const MAIN_READY_TIMEOUT_MS = 1500;
+/**
+ * WXT only notices an extension reload/disable when `ctx.isInvalid` is read,
+ * so an orphaned sidebar would look alive until the next click. Reading the
+ * getter is a cheap `runtime.id` check (hidden tabs are throttled further).
+ */
+const INVALIDATION_CHECK_MS = 3_000;
+// MAIN normally finishes within 3 seconds; also bound a lost final message.
+const FRESH_READ_TIMEOUT_MS = 10_000;
+/**
+ * M8 §6: shown when a dispatched layout apply cannot prove a bounded result;
+ * the shared sticky writeLocked is set at the same time (no “请重试” copy).
+ */
+const LAYOUT_APPLY_UNKNOWN_MESSAGE = '版式套用结果不明，已锁定继续写入。请直接核对公文。';
 
 const APPROVED_PROFILES = new Set<ProfileId>([APPROVED_PROFILE as ProfileId]);
 const catalog = createOfficialRuleCatalog();
@@ -90,7 +149,39 @@ export default defineContentScript({
   runAt: 'document_idle',
   allFrames: false,
   async main(ctx) {
-    if (window !== window.top) return;
+    if (window !== window.top || ctx.isInvalid) return;
+    let disposed = false;
+    const reviewPorts = new Set<ReturnType<typeof browser.runtime.connect>>();
+    const modelRequests = new Map<string, { kind: 'review' | 'chat'; timer: ReturnType<typeof setInterval> }>();
+    function modelControl(type: 'docreview-cancel-model' | 'docreview-model-heartbeat', requestId: string): void {
+      try { void browser.runtime.sendMessage({ type, requestId }).catch(() => undefined); }
+      catch { /* The context may already be invalid. */ }
+    }
+    function endModelRequest(requestId: string): void {
+      const request = modelRequests.get(requestId);
+      if (request) clearInterval(request.timer);
+      modelRequests.delete(requestId);
+    }
+    function cancelModelRequests(kind?: 'review' | 'chat'): void {
+      for (const [id, request] of modelRequests) {
+        if (kind !== undefined && request.kind !== kind) continue;
+        endModelRequest(id);
+        modelControl('docreview-cancel-model', id);
+      }
+    }
+    function beginModelRequest(kind: 'review' | 'chat', requestId: string): void {
+      cancelModelRequests(kind);
+      const timer = setInterval(() => {
+        if (disposed || ctx.isInvalid) { endModelRequest(requestId); return; }
+        modelControl('docreview-model-heartbeat', requestId);
+      }, 20_000);
+      modelRequests.set(requestId, { kind, timer });
+    }
+
+    function closeReviewPort(port: ReturnType<typeof browser.runtime.connect>): void {
+      if (!reviewPorts.delete(port)) return;
+      try { port.disconnect(); } catch { /* The extension may already be unloaded. */ }
+    }
 
     const ownOrigin = window.location.origin;
     let session = new DocumentSession();
@@ -106,44 +197,117 @@ export default defineContentScript({
     let accepted: number[] = [];
     let ignored: number[] = [];
     let keyPresent = false;
+    let credentialRefreshGeneration = 0;
+    // Locally-requested model from the Background's has-key response. This is
+    // the model id this page actually POSTs to, never the model's own
+    // self-description from a chat reply.
+    let currentModel: { id: string; label: string } | null = null;
     let reviewGeneration = 0;
     let lastFailure: ReviewFailureCode | null = null;
     let lastFailureDetail: string | undefined;
     let chatTurns: ChatTurn[] = [];
     let chatBusy = false;
     let chatError: string | null = null;
+    // Optional model id echoed by the last successful chat/review (page memory
+    // only); never the model's own self-description.
+    let servedModel: string | null = null;
 
     // M4 write transaction state (page memory only).
     let writeStatus: WriteStatus = 'idle';
     let writeMessage: string | null = null;
     let writeError: WriteErrorCode | null = null;
+    let writeStage: WriteMismatchStage | null = null;
     let writeLocked = false;
-    let batchConsumed = false;
+    let revealMessage: string | null = null;
+    let revealDiagnostic: NumericRevealDiagnostic | null = null;
+    let reviewThinking = '';
+    let reviewAnswerStarted = false;
+    let timing: { started: number; sent: number | null; received: number | null; ended: number | null;
+      preparationMs: number | null; localMs: number | null; usage?: ReviewTiming['usage']; provider: ReviewTiming['provider'] } | null = null;
+    const runningVersion = browser.runtime.getManifest?.().version ?? '未知版本';
+    // Reveal also owns this slot: it shares the single fresh-read channel
+    // and changes WPS Selection. Hold it until the entire operation settles.
+    let mutationOwner: 'text' | 'layout' | 'reveal' | null = null;
+    let activeBatch: { cancelled: boolean } | null = null;
+    let batchProgress: SidebarReviewState['batch'] = null;
     let pendingFreshRead:
       | { requestId: string; resolve: (r: FreshReadResult) => void }
       | null = null;
 
+    // M7 read-only layout state (page memory only).
+    let layoutReport: LayoutReport | null = null;
+    let layoutBusy = false;
+    let layoutError: string | null = null;
+    let layoutApplyBusy = false;
+    let layoutApplyError: string | null = null;
+    let layoutApplyMessage: string | null = null;
+    let layoutLocateMessage: string | null = null;
+    const layoutSchedule = new LayoutRefreshSchedule();
+    let layoutPerformance: OneShotLayoutApplyPerformance | null = null;
+    let listLabelsMessage: string | null = null;
+
     function render(): void {
-      if (reactRoot === null) return;
+      if (disposed || ctx.isInvalid || reactRoot === null) return;
       reactRoot.render(
         <Sidebar
           snapshot={session.snapshot()}
+          listLabelsMessage={listLabelsMessage}
           onRetry={startRead}
-          onClose={closeSidebar}
           keyPresent={keyPresent}
+          currentModel={currentModel}
           review={buildSidebarReview()}
+          runningVersion={runningVersion}
+          diagnosticErrors={{ review: lastFailure, write: writeError, writeStage, reveal: revealDiagnostic }}
           onStartReview={startReview}
           onToggleAccept={acceptIssue}
+          onAcceptAll={acceptAllIssues}
+          onStopAcceptAll={stopAcceptAll}
+          onRevealIssue={revealIssue}
           onToggleIgnore={toggleIgnore}
           chat={chatTurns}
           chatBusy={chatBusy}
           chatError={chatError}
+          servedModel={servedModel}
           onSendChat={sendChat}
+          layoutReport={layoutReport}
+          layoutLocateMessage={layoutLocateMessage}
+          onLocateLayout={revealLayoutParagraph}
+          layoutBusy={layoutBusy}
+          layoutError={layoutError}
+          onStartLayout={startLayoutRead}
+          onLayoutVisibilityChange={setLayoutVisible}
+          layoutApplyBusy={layoutApplyBusy}
+          layoutApplyError={layoutApplyError}
+          layoutApplyMessage={layoutApplyMessage}
+          layoutPerformance={layoutPerformance}
+          mutationOwner={mutationOwner}
+          onApplyLayout={startLayoutApply}
         />,
       );
     }
 
+    function resetLayout(): void {
+      if (liveRefreshTimer !== undefined) clearTimeout(liveRefreshTimer);
+      liveRefreshTimer = undefined;
+      verifyAfterLiveRead = false;
+      layoutSchedule.reset();
+      layoutLocateMessage = null;
+      layoutReport = null;
+      layoutBusy = false;
+      layoutError = null;
+      layoutApplyBusy = false;
+      layoutApplyError = null;
+      layoutApplyMessage = null;
+      layoutPerformance = null;
+    }
+
     function resetReview(): void {
+      cancelModelRequests();
+      timing = null;
+      if (activeBatch !== null) activeBatch.cancelled = true;
+      batchProgress = null;
+      clearReviewWatchdog();
+      reviewPorts.forEach(closeReviewPort);
       reviewGeneration += 1;
       review = initialReview();
       presented = [];
@@ -151,16 +315,55 @@ export default defineContentScript({
       ignored = [];
       lastFailure = null;
       lastFailureDetail = undefined;
+      reviewThinking = '';
+      reviewAnswerStarted = false;
+      revealMessage = null;
+      revealDiagnostic = null;
       chatTurns = [];
       chatBusy = false;
       chatError = null;
+      servedModel = null;
       // Uncertain lock is sticky for the page lifetime; keep the banner.
       if (!writeLocked) {
         writeStatus = 'idle';
         writeMessage = null;
         writeError = null;
+        writeStage = null;
       }
-      batchConsumed = false;
+    }
+
+    // Re-armable review watchdog. Non-streaming reviews use the review total
+    // budget + margin once; streaming reviews re-arm on every progress update
+    // so a long-but-alive stream is never cut off by the sidebar backstop.
+    let reviewWatchdogId: number | null = null;
+
+    function clearReviewWatchdog(): void {
+      if (reviewWatchdogId !== null) {
+        window.clearTimeout(reviewWatchdogId);
+        reviewWatchdogId = null;
+      }
+    }
+
+    function armReviewWatchdog(
+      generation: number,
+      requestId: RequestId,
+      ms: number,
+    ): void {
+      clearReviewWatchdog();
+      reviewWatchdogId = window.setTimeout(() => {
+        reviewWatchdogId = null;
+        if (disposed || ctx.isInvalid || generation !== reviewGeneration) return;
+        lastFailure = 'timeout';
+        if (timing !== null) timing.ended = performance.now();
+        lastFailureDetail = `连续 ${String(Math.ceil(ms / 1000))} 秒未收到后台进度或回执，请检查扩展连接后重试。`;
+        review = applyBackgroundError(review, 'timeout', requestId);
+        // Explicitly supersede this request so any subsequently delivered
+        // runtime response fails the generation guard below.
+        reviewGeneration += 1;
+        cancelModelRequests('review');
+        reviewPorts.forEach(closeReviewPort);
+        render();
+      }, ms);
     }
 
     function buildSidebarReview(): SidebarReviewState {
@@ -171,6 +374,12 @@ export default defineContentScript({
             ? describeStale()
             : describeWriteStatus(writeStatus, writeError);
       return {
+        timing: timing === null ? null : {
+          totalMs: Math.max(0, (timing.ended ?? performance.now()) - timing.started),
+          preparationMs: timing.preparationMs,
+          roundTripMs: timing.received === null || timing.sent === null ? null : Math.max(0, timing.received - timing.sent),
+          localMs: timing.localMs, usage: timing.usage, provider: { ...timing.provider }, finished: timing.ended !== null,
+        },
         status: review.status,
         issues: presented,
         rejectedCount: 0,
@@ -180,18 +389,48 @@ export default defineContentScript({
         writeStatus,
         writeMessage: writeMessage ?? describeWriteStatus(writeStatus, writeError),
         writeLocked,
-        batchConsumed,
+        revealMessage,
+        thinkingPreview: review.status === 'requesting' ? reviewThinking : null,
+        thinkingAnswerStarted:
+          review.status === 'requesting' && reviewAnswerStarted,
+        batch: batchProgress,
       };
     }
 
+    function isCurrentDocument(
+      generation: number,
+      documentSession: DocumentSession,
+    ): boolean {
+      return (
+        !disposed && !ctx.isInvalid && isDocumentOperationCurrent(
+          generation,
+          documentSession,
+          readGeneration,
+          session,
+        ) && documentSession.snapshot().status === 'ready'
+      );
+    }
+
+    function cancelPendingFreshRead(): void {
+      if (pendingFreshRead === null) return;
+      const pending = pendingFreshRead;
+      pendingFreshRead = null;
+      pending.resolve({ ok: false, errorCode: 'document-changed' });
+    }
+
     function postReadRequest(requestId: string, generation: number): void {
-      if (generation !== readGeneration) return;
+      if (disposed || ctx.isInvalid || generation !== readGeneration) return;
       window.postMessage(createReadRequest(requestId, MAX_TEXT_LENGTH), ownOrigin);
     }
 
     function startRead(): void {
+      if (disposed || ctx.isInvalid) return;
+      if (mutationOwner !== null) return;
       readGeneration += 1;
+      cancelPendingFreshRead();
       resetReview();
+      resetLayout();
+      listLabelsMessage = null;
       const generation = readGeneration;
       activeRequestId = createSecureRandomId();
       // A fresh DocumentSession (new id) per read; old sessions are discarded.
@@ -217,38 +456,403 @@ export default defineContentScript({
 
     function invalidateSession(errorCode: 'document-changed' | 'unknown'): void {
       readGeneration += 1;
+      cancelPendingFreshRead();
       resetReview();
+      resetLayout();
+      listLabelsMessage = null;
       activeRequestId = null;
       session.invalidate(errorCode);
       render();
     }
 
-    function closeSidebar(): void {
-      readGeneration += 1;
-      resetReview();
-      activeRequestId = null;
-      session.invalidate('unknown');
-      ui.remove();
+    async function loadReviewNumbering(
+      documentGeneration: number,
+      documentSession: DocumentSession,
+      generation: number,
+      text: string,
+    ): Promise<ReviewNumbering | null> {
+      const current = (): boolean => generation === reviewGeneration && isCurrentDocument(documentGeneration, documentSession);
+      if (!current()) return null;
+      listLabelsMessage = '正在核对已保存文档中的自动编号…';
+      render();
+      let failure = '未找到当前公文的已保存文件入口';
+      try {
+        const fileId = discoverSavedDocxUrl(document) ?? discoverFileId(document);
+        if (fileId === undefined) throw new Error('unavailable');
+        failure = '无法读取已保存 DOCX 文件';
+        const bytes = await fetchSavedDocx(fileId, window.fetch.bind(window), ownOrigin);
+        if (!current()) return null;
+        if ('error' in bytes) throw new Error('unavailable');
+        const parsed = await parseDocxNumbering(bytes);
+        if (!current()) return null;
+        if (!parsed.ok) {
+          const reasons = {
+            'complex-content': '文档含修订、域或其他暂不支持的正文结构',
+            styles: '段落样式继承无法确认',
+            definitions: '编号定义缺失或引用无法解析',
+            xml: '文档 XML 结构暂不支持',
+          };
+          failure = parsed.detail === undefined ? '文件不是可解析的 DOCX，或超出读取上限' : reasons[parsed.detail];
+          throw new Error('unsupported');
+        }
+        const metadata = matchSavedNumbering(parsed, text);
+        if (metadata === null) {
+          listLabelsMessage = '已保存版本与当前正文未对应，编号状态未确认；补号建议需手动核对。保存后重新读取并核稿可再次识别。';
+          return null;
+        }
+        const fresh = await requestFreshRead();
+        if (!current()) return null;
+        if (!fresh.ok || normalizeLineEndings(fresh.text).normalizedText !== text) {
+          listLabelsMessage = '正文复核未通过，未使用已保存编号；补号建议需手动核对。';
+          return null;
+        }
+        const labels = metadata.paragraphs.filter((row) => row.label !== undefined).length;
+        listLabelsMessage = metadata.paragraphs.length > 0
+          ? `已识别 ${String(metadata.paragraphs.length)} 段自动编号，${String(labels)} 段已还原实际序号并加入 AI 阅读视图（已保存版本，正文已核对）。${labels < metadata.paragraphs.length ? '其余段落标记为已有自动编号。' : ''}`
+          : '已保存版本未发现自动编号（正文已核对）；新增序号仍需在编辑器中确认。';
+        return metadata;
+      } catch {
+        if (current()) {
+          listLabelsMessage = `暂时无法确认自动编号：${failure}。文字核稿可继续；补号建议需手动核对。`;
+        }
+        return null;
+      } finally {
+        if (current()) render();
+      }
+    }
+
+    /**
+     * M7R: ask the Background for the read-only PageSetup values, then read
+     * only the OA saved docx in this page's isolated world and merge bounded
+     * paragraph metrics into the report. Never writes, saves, or calls a model.
+     */
+    let layoutVisible = false;
+    function setLayoutVisible(visible: boolean): void {
+      layoutVisible = visible;
+      if (visible) { layoutSchedule.reset(); scheduleLiveRefresh(); }
+      else if (liveRefreshTimer !== undefined) { clearTimeout(liveRefreshTimer); liveRefreshTimer = undefined; }
+    }
+    let liveReadBusy = false;
+    let verifyAfterLiveRead = false;
+    let liveRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+    function scheduleLiveRefresh(): void {
+      if (liveRefreshTimer !== undefined) clearTimeout(liveRefreshTimer);
+      if (disposed || ctx.isInvalid || layoutReport === null || !layoutVisible || document.hidden) return;
+      liveRefreshTimer = setTimeout(() => { void refreshLiveLayout(); }, layoutSchedule.delayMs);
+    }
+    async function refreshLiveLayout(afterApply = false): Promise<void> {
+      if (afterApply && liveReadBusy) { verifyAfterLiveRead = true; return; }
+      if (disposed || ctx.isInvalid || liveReadBusy || (!afterApply && (!layoutVisible || layoutReport === null || layoutBusy || layoutApplyBusy || mutationOwner !== null || document.hidden))) {
+        if (!afterApply) scheduleLiveRefresh();
+        return;
+      }
+      const generation = readGeneration, owner = session;
+      if (afterApply) layoutSchedule.reset();
+      liveReadBusy = true;
+      try {
+        const raw = await browser.runtime.sendMessage({ type: 'docreview-layout-live-read' });
+        if (!isCurrentDocument(generation, owner)) return;
+        if (!afterApply && (layoutApplyBusy || mutationOwner !== null)) return;
+        const parsed = parseLayoutReportResponse(raw);
+        const live = parsed?.items.filter(item => item.source === 'live-editor') ?? [];
+        layoutSchedule.observe(live);
+        if (live.length > 0) {
+          const base = layoutReport ?? parsed!;
+          layoutReport = { ...base, items: [...live, ...base.items.filter(item => item.source !== 'live-editor')] };
+          if (afterApply) {
+            const bad = live.filter(item => item.status === 'mismatch').length;
+            const fields = new Set(['live-font', 'live-size', 'live-spacing', 'live-scaling', 'live-indent', 'live-alignment',
+              'live-line', 'live-before', 'live-after', 'live-widow', 'live-sections']);
+            const checked = live.filter(item => fields.has(item.id));
+            const unknown = checked.filter(item => item.status === 'unchecked').length;
+            const conclusion = checked.length === 0 ? '实时复核暂不可用，请重新检查。'
+              : `实时复核：${bad}项不符，${unknown}项无法确认；详见当前编辑器检查结果。`;
+            layoutApplyMessage = `${(layoutApplyMessage ?? '').replace('正在复核当前格式。', '')} ${conclusion}`;
+          }
+          render();
+        } else if (afterApply) {
+          layoutApplyMessage = `${layoutApplyMessage ?? ''} 实时复核暂不可用，请保存后重新检查。`;
+        }
+      } catch {
+        if (afterApply && isCurrentDocument(generation, owner)) layoutApplyMessage = `${layoutApplyMessage ?? ''} 实时复核暂不可用，请重新检查。`;
+      } finally {
+        liveReadBusy = false;
+        if (isCurrentDocument(generation, owner)) {
+          render();
+          if (verifyAfterLiveRead) { verifyAfterLiveRead = false; void refreshLiveLayout(true); }
+          else scheduleLiveRefresh();
+        }
+      }
+    }
+
+    async function startLayoutRead(): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
+      const snap = session.snapshot();
+      if (snap.status !== 'ready' || layoutBusy || layoutApplyBusy) return;
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      layoutBusy = true;
+      layoutSchedule.reset();
+      layoutLocateMessage = null;
+      layoutError = null;
+      layoutReport = null;
+      render();
+      try {
+        const raw = (await browser.runtime.sendMessage({
+          type: 'docreview-layout-read',
+        })) as unknown;
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        if (!isBackgroundResponse(raw)) {
+          layoutError = '版式读取失败，请重试。';
+          return;
+        }
+        if (!raw.ok) {
+          layoutError = `版式读取失败：${raw.error}`;
+          return;
+        }
+        const parsed = parseLayoutReportResponse(raw);
+        if (parsed === null) {
+          layoutError = '版式读取失败，请重试。';
+          return;
+        }
+        const fileId = discoverSavedDocxUrl(document) ?? discoverFileId(document);
+        if (fileId === undefined) {
+          layoutReport = markDocxUnavailable(parsed, 'fileid-not-found');
+          return;
+        }
+        const saved = await fetchSavedDocx(
+          fileId,
+          window.fetch.bind(window),
+          ownOrigin,
+        );
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        if ('error' in saved) {
+          layoutReport = markDocxUnavailable(parsed, saved.error);
+          return;
+        }
+        const docx = await parseDocxParagraphMetrics(saved);
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        if ('error' in docx) {
+          layoutReport = markDocxUnavailable(parsed, docx.error);
+          return;
+        }
+        layoutReport = mergeDocxParagraphMetrics(
+          parsed,
+          docx.paragraphs,
+          docx.truncated,
+        );
+      } catch {
+        if (isCurrentDocument(documentGeneration, documentSession)) {
+          layoutError = '版式读取失败，请检查网络后重试。';
+        }
+      } finally {
+        if (isCurrentDocument(documentGeneration, documentSession)) {
+          layoutBusy = false;
+          scheduleLiveRefresh();
+          render();
+        }
+      }
+    }
+
+    async function startLayoutApply(trusted: boolean): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
+      if (!trusted) {
+        layoutApplyError = '请使用页面按钮操作版式套用。';
+        layoutApplyMessage = null;
+        layoutPerformance = null;
+        render();
+        return;
+      }
+      const snap = session.snapshot();
+      if (writeLocked) {
+        layoutApplyError = '前一次写入结果不明，已锁定继续写入。';
+        layoutApplyMessage = null;
+        layoutPerformance = null;
+        render();
+        return;
+      }
+      if (
+        snap.status !== 'ready' ||
+        layoutApplyBusy ||
+        layoutBusy ||
+        mutationOwner !== null
+      ) {
+        return;
+      }
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      let applyDispatched = false;
+      mutationOwner = 'layout';
+      layoutApplyBusy = true;
+      layoutApplyError = null;
+      layoutApplyMessage = null;
+      layoutPerformance = null;
+      render();
+      try {
+        // 表格段落前缀来自已保存 docx（ADR-004 数据源）：套用时用来跳过表格，
+        // 避免改到表格内字体/缩进。失败则不带前缀，套用回退到桥内探测。
+        let tablePrefixes: string[] = [];
+        // 仅当已保存 docx 成功完整解析、前缀未截断时才置 true（0 表格亦可）：
+        // 该证据允许 MAIN 对「桥内表格信号未知」的正文段做连续正文合并。
+        // 若截断、解析失败或超界则不得宣称 complete。
+        let tableScanComplete = false;
+        try {
+          const tableFileId = discoverSavedDocxUrl(document) ?? discoverFileId(document);
+          if (tableFileId !== undefined) {
+            const savedTable = await fetchSavedDocx(
+              tableFileId,
+              window.fetch.bind(window),
+              ownOrigin,
+            );
+            if (!('error' in savedTable)) {
+              const tableDocx = await parseDocxParagraphMetrics(savedTable);
+              if (!('error' in tableDocx)) {
+                tablePrefixes = tableDocx.paragraphs
+                  .filter((item) => item.inTable === true)
+                  .map((item) => item.prefix)
+                  .filter(isUsableTablePrefix)
+                  .slice(0, LAYOUT_PARAGRAPH_SAFETY_CAP);
+                // 解析完整且段落总数未超安全上限（前缀未因截断丢失）才
+                // 允许宣称 scanComplete。docx 看不到未保存的新表格，该
+                // 限制在 Contract 中明示。
+                tableScanComplete =
+                  tableDocx.truncated !== true &&
+                  tableDocx.paragraphs.length <= LAYOUT_PARAGRAPH_SAFETY_CAP;
+              }
+            }
+          }
+        } catch {
+          // Best-effort: fall back to bridge-only table detection.
+        }
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        // 从这里开始请求可能已经写入文档（页边先于段落遍历）。请求一旦发出，
+        // 任何无法证明“有界结果”的返回都必须置共享 writeLocked（M8 §6 失败关闭）。
+        applyDispatched = true;
+        let raw: unknown;
+        let dispatchThrew = false;
+        try {
+          raw = (await browser.runtime.sendMessage({
+            type: 'docreview-layout-apply',
+            ...(tablePrefixes.length > 0 ? { tablePrefixes } : {}),
+            ...(tableScanComplete ? { tableScanComplete: true } : {}),
+          })) as unknown;
+        } catch {
+          dispatchThrew = true;
+        }
+        if (
+          dispatchThrew &&
+          shouldLockAfterLayoutApply({ stage: 'dispatch-threw' })
+        ) {
+          writeLocked = true;
+          layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
+          return;
+        }
+        if (!isCurrentDocument(documentGeneration, documentSession)) {
+          // 迟到结果被丢弃，文档可能已被本轮套用改动：锁死当前页面。
+          if (shouldLockAfterLayoutApply({ stage: 'document-stale' })) {
+            writeLocked = true;
+          }
+          return;
+        }
+        if (!isBackgroundResponse(raw)) {
+          if (shouldLockAfterLayoutApply({ stage: 'bad-envelope' })) {
+            writeLocked = true;
+            layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
+          }
+          return;
+        }
+        if (!raw.ok) {
+          const stage = PRE_WRITE_LAYOUT_APPLY_ERRORS.includes(raw.error)
+            ? ({ stage: 'pre-write-failure' } as const)
+            : ({ stage: 'unknown-failure' } as const);
+          if (shouldLockAfterLayoutApply(stage)) {
+            // api-unsupported / inject-failed / apply-failed 等可能已写页边：锁死。
+            writeLocked = true;
+            layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
+          } else {
+            // 已知发出前失败（frame 不唯一 / API 缺失 / 请求被拒）：未写文档，可重试。
+            layoutApplyError = `版式套用失败：${raw.error}`;
+          }
+          return;
+        }
+        const applied = parseLayoutApplyResponse(raw);
+        if (applied === null) {
+          if (shouldLockAfterLayoutApply({ stage: 'bad-envelope' })) {
+            writeLocked = true;
+            layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
+          }
+          return;
+        }
+        // 简洁展示本次套用总用时（严格白名单内的有界整数，毫秒转秒）；
+        // 旧响应无 performance 字段时不显示，手动保存复核文案保持不变。
+        layoutPerformance = applied.performance ?? null;
+        const applySeconds =
+          applied.performance === undefined
+            ? undefined
+            : (applied.performance.totalMs / 1000).toFixed(1);
+        layoutApplyMessage = `${
+          applied.summary === undefined
+            ? `已尝试套用 ${applied.applied} 个段落`
+            : `已尝试套用 ${applied.applied} 个段落；${applied.summary}`
+        }${
+          applySeconds === undefined ? '' : `；总用时 ${applySeconds} 秒`
+        }；正在复核当前格式。请手动保存并刷新后核对保存结果。${
+          applied.counts !== undefined && applied.counts.tables.autofit < applied.counts.tables.detected
+            ? '部分表格未自动适应页面宽度，请在 WPS 中检查并手动调整。'
+            : ''
+        }`;
+      } catch {
+        if (
+          applyDispatched &&
+          shouldLockAfterLayoutApply({ stage: 'dispatch-threw' })
+        ) {
+          writeLocked = true;
+          if (isCurrentDocument(documentGeneration, documentSession)) {
+            layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
+          }
+        } else if (isCurrentDocument(documentGeneration, documentSession)) {
+          layoutApplyError = '版式套用失败，请检查编辑器状态后重试。';
+        }
+      } finally {
+        if (mutationOwner === 'layout') mutationOwner = null;
+        if (isCurrentDocument(documentGeneration, documentSession)) {
+          layoutApplyBusy = false;
+          if (layoutApplyError === null && layoutApplyMessage !== null) void refreshLiveLayout(true);
+        }
+        render();
+      }
     }
 
     async function refreshKeyPresence(): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
+      const generation = ++credentialRefreshGeneration;
       let exists = false;
+      let model: { id: string; label: string } | null = null;
       try {
         const response = (await browser.runtime.sendMessage({
           type: 'docreview-has-key',
         })) as unknown;
-        if (isBackgroundResponse(response) && response.ok && 'hasKey' in response) {
-          exists = response.hasKey === true;
+        const parsed = parseHasKeyResponse(response);
+        if (parsed !== null) {
+          exists = parsed.hasKey;
+          model = parsed.hasKey
+            ? { id: parsed.modelId, label: parsed.modelLabel }
+            : null;
         }
       } catch {
         exists = false;
+        model = null;
       }
+      if (disposed || ctx.isInvalid || generation !== credentialRefreshGeneration) return;
       keyPresent = exists;
+      currentModel = model;
       render();
     }
 
     async function startReview(): Promise<void> {
-      const snap = session.snapshot();
+      if (disposed || ctx.isInvalid) return;
+      if (mutationOwner !== null) return;
+      let snap = session.snapshot();
       if (
         snap.status !== 'ready' ||
         snap.normalizedText === null ||
@@ -260,26 +864,65 @@ export default defineContentScript({
         return;
       }
 
+      cancelModelRequests('review');
+      reviewPorts.forEach(closeReviewPort);
       reviewGeneration += 1;
       const generation = reviewGeneration;
+      batchProgress = null;
+      timing = { started: performance.now(), sent: null, received: null, ended: null, preparationMs: null, localMs: null, provider: {} };
       const requestId = createSecureRandomId() as RequestId;
       review = startReviewFlow(review, snap, requestId);
+      lastFailure = null;
+      lastFailureDetail = undefined;
+      revealDiagnostic = null;
       presented = [];
       accepted = [];
       ignored = [];
+      revealMessage = null;
+      reviewThinking = '';
+      reviewAnswerStarted = false;
       render();
 
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      const currentReview = () => generation === reviewGeneration && isCurrentDocument(documentGeneration, documentSession);
+      const failFreshRead = (code: ReadOutcomeErrorCode | 'unknown') => {
+        if (!currentReview()) return;
+        lastFailure = 'source-read-failed';
+        lastFailureDetail = `无法复核当前正文，未使用缓存内容继续核稿。[${code}]`;
+        review = applyBackgroundError(review, lastFailure, requestId);
+        if (timing !== null) timing.ended = performance.now();
+        render();
+      };
+      // A cached sidebar snapshot is for display, not authority for a new
+      // model request. Always read the live document before preparing it.
+      const freshBefore = await requestFreshRead();
+      if (!currentReview()) return;
+      if (!freshBefore.ok) { failFreshRead(freshBefore.errorCode); return; }
+      const committedBefore = await documentSession.commitSnapshot(freshBefore.text);
+      if (!currentReview()) return;
+      if (!committedBefore) { failFreshRead('unknown'); return; }
+      snap = documentSession.snapshot();
+      if (snap.normalizedText === null || snap.fingerprint === null || snap.normalizedText.length === 0 || snap.normalizedText.length > MAX_TEXT_UTF16) {
+        failFreshRead('unknown'); return;
+      }
+      review = startReviewFlow(review, snap, requestId);
+      render();
+      const numbering = await loadReviewNumbering(documentGeneration, documentSession, generation, snap.normalizedText);
+      if (disposed || ctx.isInvalid || generation !== reviewGeneration || !isCurrentDocument(documentGeneration, documentSession)) return;
       const built = buildGatewayReviewRequest(
         {
           requestId,
           text: snap.normalizedText,
           profile: APPROVED_PROFILE as ProfileId,
           locale: 'zh-CN',
+          ...(numbering === null ? {} : { numbering }),
         },
         { approvedProfiles: APPROVED_PROFILES },
       );
       if (!built.ok) {
         if (generation === reviewGeneration) {
+          if (timing !== null) timing.ended = performance.now();
           lastFailure = 'payload-invalid';
           review = applyBackgroundError(review, 'payload-invalid', requestId);
           render();
@@ -288,30 +931,65 @@ export default defineContentScript({
       }
 
       const fail = (error: ReviewFailureCode, detail?: string): void => {
-        if (generation !== reviewGeneration) return;
+        if (disposed || ctx.isInvalid || generation !== reviewGeneration) return;
+        if (timing !== null) timing.ended = performance.now();
         lastFailure = error;
         lastFailureDetail = detail;
         review = applyBackgroundError(review, error, requestId);
         render();
       };
 
+      const watchdogMs = reviewResponseWatchdogMs();
+      // Saved-DOCX discovery and settings reads may take time. A mismatch
+      // must not silently fall back to the earlier cached body.
+      const freshBeforeSend = await requestFreshRead();
+      if (!currentReview()) return;
+      if (!freshBeforeSend.ok) { failFreshRead(freshBeforeSend.errorCode); return; }
+      if (normalizeLineEndings(freshBeforeSend.text).normalizedText !== snap.normalizedText) {
+        await documentSession.commitSnapshot(freshBeforeSend.text);
+        if (!currentReview()) return;
+        review = { ...review, status: 'stale', staleReason: 'source-changed' };
+        if (timing !== null) timing.ended = performance.now();
+        render(); return;
+      }
+      armReviewWatchdog(generation, requestId, watchdogMs);
+
+      // Progress and request lifetime are separate: only an active model
+      // request sends finite heartbeat messages; disconnecting is not enough.
+      let progressPort: ReturnType<typeof browser.runtime.connect> | undefined;
       let response: BackgroundResponse;
       try {
+        progressPort = browser.runtime.connect({ name: 'docreview-review-progress' });
+        reviewPorts.add(progressPort);
+        progressPort.onMessage.addListener(handleReviewProgress);
+        beginModelRequest('review', requestId);
+        if (timing !== null) {
+          timing.sent = performance.now();
+          timing.preparationMs = timing.sent - timing.started;
+        }
         const raw = (await browser.runtime.sendMessage({
           type: 'docreview-review',
           request: built.value,
         })) as unknown;
+        if (generation === reviewGeneration && timing !== null) timing.received = performance.now();
         if (!isBackgroundResponse(raw)) {
           fail('transport-failed');
           return;
         }
         response = raw;
-      } catch {
-        fail('transport-failed');
+      } catch (error) {
+        const invalidated = error instanceof Error && error.message.includes('Extension context invalidated');
+        fail('transport-failed', invalidated
+          ? '扩展已重新加载或停用，请刷新公文页后重试。'
+          : '无法连接扩展后台，请检查扩展状态后重试。');
         return;
+      } finally {
+        endModelRequest(requestId);
+        if (generation === reviewGeneration) clearReviewWatchdog();
+        if (progressPort !== undefined) closeReviewPort(progressPort);
       }
 
-      if (generation !== reviewGeneration) return;
+      if (disposed || ctx.isInvalid || generation !== reviewGeneration) return;
 
       if (!response.ok) {
         // This is the review (docreview-review) response path, so its error is
@@ -326,13 +1004,38 @@ export default defineContentScript({
         return;
       }
       const validated = response.value;
+      // Do not present a long-running answer as current if the live source
+      // changed while the model was working. No keyword-specific filtering.
+      const freshAfter = await requestFreshRead();
+      if (!currentReview()) return;
+      if (!freshAfter.ok) { failFreshRead(freshAfter.errorCode); return; }
+      if (normalizeLineEndings(freshAfter.text).normalizedText !== built.value.text) {
+        await documentSession.commitSnapshot(freshAfter.text);
+        if (!currentReview()) return;
+        review = { ...review, status: 'stale', staleReason: 'source-changed' };
+        if (timing !== null) timing.ended = performance.now();
+        render(); return;
+      }
+      const localStarted = performance.now();
+      // Surface the model id the upstream echoed for this review, in memory.
+      if ('servedModel' in response && typeof response.servedModel === 'string') {
+        servedModel = response.servedModel;
+      }
 
       review = onResponseArrived(review, requestId);
       review = onValidationSucceeded(review, validated, session.snapshot());
 
       if (review.status === 'ready') {
-        presented = presentGatewayIssues(validated.issues, catalog);
+        presented = organizeParagraphReview(
+          protectNumberingSuggestions(presentGatewayIssues(validated.issues, catalog), snap.normalizedText, numbering),
+          session.snapshot().normalizedText ?? '',
+          catalog,
+        ).map((issue) => {
+          const initial = observeSource(built.value.text, issue.originalText);
+          return { ...issue, sourceEvidence: { initial, current: initial, stage: 'review' as const } };
+        });
       }
+      if (timing !== null) { timing.localMs = performance.now() - localStarted; timing.ended = performance.now(); }
       render();
     }
 
@@ -340,12 +1043,44 @@ export default defineContentScript({
       | { ok: true; text: string }
       | { ok: false; errorCode: ReadOutcomeErrorCode };
 
+    function refreshSourceEvidence(candidateIndex: number, text: string, stage: 'accept' | 'reveal'): void {
+      presented = presented.map((issue) => {
+        if (issue.candidateIndex !== candidateIndex) return issue;
+        const current = observeSource(text, issue.originalText);
+        return { ...issue,
+          sourceEvidence: { initial: issue.sourceEvidence?.initial ?? current, current, stage },
+          ...(current.matches === 1 ? {} : { manualReason: `本次原文核对未通过，已移出可接受列表。${describeSourceLocationFailure(text, issue.originalText, issue.sourceEvidence?.initial.matches === 1)}` }),
+        };
+      });
+    }
+
     /** Posts a fresh read-request and resolves on its final read-result. */
     function requestFreshRead(): Promise<FreshReadResult> {
+      if (disposed || ctx.isInvalid) return Promise.resolve({ ok: false, errorCode: 'unknown' });
+      // Never orphan the earlier waiter, even if a future caller forgets
+      // to acquire the page operation slot.
+      if (pendingFreshRead !== null) {
+        return Promise.resolve({ ok: false, errorCode: 'unknown' });
+      }
       return new Promise((resolve) => {
         const requestId = createSecureRandomId();
-        pendingFreshRead = { requestId, resolve };
-        window.postMessage(createReadRequest(requestId, MAX_TEXT_LENGTH), ownOrigin);
+        const timer = window.setTimeout(() => {
+          if (pendingFreshRead?.requestId !== requestId) return;
+          const pending = pendingFreshRead;
+          pendingFreshRead = null;
+          pending.resolve({ ok: false, errorCode: 'timeout' });
+        }, FRESH_READ_TIMEOUT_MS);
+        pendingFreshRead = { requestId, resolve: (result) => {
+          window.clearTimeout(timer);
+          resolve(result);
+        } };
+        try {
+          window.postMessage(createReadRequest(requestId, MAX_TEXT_LENGTH), ownOrigin);
+        } catch {
+          const pending = pendingFreshRead;
+          pendingFreshRead = null;
+          pending.resolve({ ok: false, errorCode: 'unknown' });
+        }
       });
     }
 
@@ -353,12 +1088,157 @@ export default defineContentScript({
       status: WriteStatus,
       errorCode: WriteErrorCode | null = null,
       message: string | null = null,
+      stage: WriteMismatchStage | null = null,
     ): void {
       writeStatus = status;
       writeError = errorCode;
       writeMessage = message;
+      writeStage = stage;
       if (status === 'uncertain') writeLocked = true;
       render();
+    }
+
+    async function revealLayoutParagraph(anchor: string, trusted: boolean): Promise<void> {
+      if (disposed || ctx.isInvalid || !trusted || mutationOwner !== null || layoutBusy || layoutApplyBusy) return;
+      // Only a locator from the current, local report may be used; no numeric range is trusted.
+      if (!layoutReport?.items.some(item => item.source === 'live-editor' && item.details?.some(d => d.anchor === anchor))) return;
+      const generation = readGeneration, owner = session;
+      mutationOwner = 'reveal';
+      layoutLocateMessage = '正在定位段落…'; render();
+      try {
+        const fresh = await requestFreshRead();
+        if (!isCurrentDocument(generation, owner)) return;
+        if (!fresh.ok) { layoutLocateMessage = '当前正文无法读取，已取消定位。'; return; }
+        const located = locateRevealRawRange(fresh.text, anchor);
+        if (!located || located.occurrenceCount !== 1) {
+          layoutLocateMessage = '原文已变化或存在重复，无法唯一定位，请重新检查或手动查找。'; return;
+        }
+        const response = await browser.runtime.sendMessage({ type: 'docreview-reveal', request: {
+          rawStart: located.start, rawEnd: located.end, originalText: fresh.text.slice(located.start, located.end),
+        } });
+        if (!isCurrentDocument(generation, owner)) return;
+        const parsed = parseRevealOutcomeResponse(response);
+        layoutLocateMessage = parsed?.reveal.ok ? '已选中对应段落或空段落的相邻文字。' : '当前编辑器无法确认定位范围，请手动查找。';
+      } catch {
+        if (isCurrentDocument(generation, owner)) layoutLocateMessage = '定位失败，请重新检查或手动查找。';
+      } finally {
+        if (mutationOwner === 'reveal') mutationOwner = null;
+        render();
+      }
+    }
+
+    async function revealIssue(
+      candidateIndex: number,
+      trusted: boolean,
+    ): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
+      if (!trusted) {
+        revealMessage = '请使用页面按钮查看原文。';
+        render();
+        return;
+      }
+      if (
+        review.status !== 'ready' ||
+        writeStatus === 'writing' ||
+        mutationOwner !== null
+      ) {
+        return;
+      }
+      const issue = presented.find((item) => item.candidateIndex === candidateIndex);
+      if (issue === undefined) return;
+      const revealReason = revealReviewReason(issue);
+      if (revealReason !== null) {
+        revealMessage = revealReason;
+        render();
+        return;
+      }
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      const generation = reviewGeneration;
+      const isCurrentReveal = (): boolean =>
+        generation === reviewGeneration &&
+        isCurrentDocument(documentGeneration, documentSession);
+      mutationOwner = 'reveal';
+      revealDiagnostic = null;
+      revealMessage = '正在定位原文…';
+      render();
+      try {
+        const fresh = await requestFreshRead();
+        if (!isCurrentReveal()) return;
+        if (!fresh.ok) {
+          revealDiagnostic = { errorCode: fresh.errorCode };
+          revealMessage = describeReadCapacity(fresh.errorCode) ?? `无法读取当前公文，定位已取消。[${fresh.errorCode}]`;
+          render();
+          return;
+        }
+        const raw = fresh.text;
+        const reviewIdentity = review.identity;
+        if (
+          reviewIdentity === null ||
+          reviewIdentity.documentSessionId !== documentSession.id
+        ) {
+          revealMessage = '文档已变化，请重新核稿后再查看原文。';
+          render();
+          return;
+        }
+        const located = locateRevealRawRange(raw, issue.originalText);
+        refreshSourceEvidence(candidateIndex, normalizeLineEndings(raw).normalizedText, 'reveal');
+        if (located === null) {
+          revealDiagnostic = { errorCode: 'source-not-found' };
+          revealMessage = '正文中找不到这段原文，请对照侧栏自行查找。';
+          render();
+          return;
+        }
+        const rawResponse = (await browser.runtime.sendMessage({
+          type: 'docreview-reveal',
+          request: {
+            rawStart: located.start,
+            rawEnd: located.end,
+            originalText: raw.slice(located.start, located.end),
+          },
+        })) as unknown;
+        if (!isCurrentReveal()) return;
+        const parsed = parseRevealOutcomeResponse(rawResponse);
+        if (parsed === null) {
+          revealDiagnostic = { errorCode: 'unknown' };
+          revealMessage = '定位结果不明，请直接在公文中查找原文。';
+          render();
+          return;
+        }
+        if (!parsed.reveal.ok) {
+          revealDiagnostic = parsed.reveal;
+          revealMessage =
+            parsed.reveal.errorCode === 'api-unsupported'
+              ? '当前编辑器无法跳转到原文位置，请对照侧栏原文自行查找。'
+              : parsed.reveal.errorCode === 'range-mismatch'
+                ? `原文范围复核不匹配，已取消定位（阶段：${parsed.reveal.stage ?? '未知'}${
+                    parsed.reveal.contentLength !== undefined &&
+                    parsed.reveal.rangeLength !== undefined
+                      ? `，正文 ${String(parsed.reveal.contentLength)} 字 / Range ${String(parsed.reveal.rangeLength)} 字`
+                      : ''
+                  }${
+                    parsed.reveal.divergenceIndex !== undefined
+                      ? `，两种读取结果首个差异位置 ${String(parsed.reveal.divergenceIndex)}`
+                      : ''
+                  }），请手动核对原文。[range-mismatch]`
+                : '无法定位原文，请直接在公文中查找。';
+          render();
+          return;
+        }
+        revealMessage =
+          located.occurrenceCount > 1
+            ? `原文出现 ${String(located.occurrenceCount)} 处，已跳到第 1 处，请核对是否为这条。`
+            : '已在公文中选中对应原文。';
+        render();
+      } catch {
+        if (isCurrentReveal()) {
+          revealMessage = '定位失败，请直接在公文中查找原文。';
+          render();
+        }
+      } finally {
+        if (mutationOwner === 'reveal') mutationOwner = null;
+        render();
+      }
     }
 
     /**
@@ -366,7 +1246,89 @@ export default defineContentScript({
      * guarded write → verify → restore/uncertain. `trusted` comes from the
      * native event's isTrusted; synthetic clicks are rejected.
      */
+    function stopAcceptAll(trusted: boolean): void {
+      if (!trusted || activeBatch === null || disposed || ctx.isInvalid) return;
+      activeBatch.cancelled = true;
+      if (batchProgress !== null && batchProgress !== undefined) batchProgress = { ...batchProgress, status: 'stopping' };
+      render();
+    }
+
+    async function acceptAllIssues(trusted: boolean): Promise<void> {
+      if (disposed || ctx.isInvalid || mutationOwner !== null || activeBatch !== null) return;
+      if (!trusted) { setWrite('failed', 'not-trusted'); return; }
+      if (writeLocked || review.status !== 'ready' || writeStatus === 'writing') return;
+      const items = batchAcceptCandidates({ issues: presented, accepted, ignored });
+      // As for single Accept, the first transaction re-resolves in a fresh read.
+      // The old review snapshot is not evidence of an in-batch external edit.
+      let expectedText: string | null = null;
+      if (items.length === 0 || session.snapshot().normalizedText === null) return;
+      const batch = { cancelled: false };
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      const generation = reviewGeneration;
+      const current = (): boolean => activeBatch === batch && generation === reviewGeneration &&
+        isCurrentDocument(documentGeneration, documentSession);
+      activeBatch = batch;
+      mutationOwner = 'text';
+      revealMessage = null;
+      const countManual = () => presented.filter((issue) => !accepted.includes(issue.candidateIndex) &&
+        !ignored.includes(issue.candidateIndex) && manualReviewReason(issue) !== null).length;
+      let completed = 0;
+      let status: NonNullable<SidebarReviewState['batch']>['status'] = 'running';
+      batchProgress = { total: items.length, completed, manual: countManual(), status };
+      render();
+      try {
+        for (const frozen of items) {
+          if (!current()) return;
+          if (batch.cancelled) { status = 'stopped'; break; }
+          const issue = presented.find((item) => item.candidateIndex === frozen.candidateIndex);
+          if (issue === undefined || manualReviewReason(issue) !== null) {
+            setWrite('failed', null, issue === undefined ? '建议状态已变化，请重新核稿。' : manualReviewReason(issue));
+            status = 'failed'; break;
+          }
+          const mutationState = { dispatched: false };
+          try {
+            await runAcceptIssue(issue.candidateIndex, issue, documentGeneration, documentSession, mutationState, {
+              expectedText,
+              cancelled: () => batch.cancelled || !current(),
+            });
+          } catch {
+            if (mutationState.dispatched || current()) setWrite('uncertain', 'uncertain');
+          }
+          if (mutationState.dispatched && !isCurrentDocument(documentGeneration, documentSession)) {
+            setWrite('uncertain', 'uncertain', '写入期间文档已变化，结果无法归属，已锁定继续写入。');
+          }
+          if (!current()) return;
+          if (!accepted.includes(issue.candidateIndex)) {
+            status = batch.cancelled && !mutationState.dispatched ? 'stopped' : 'failed';
+            break;
+          }
+          completed += 1;
+          const updated = documentSession.snapshot().normalizedText;
+          if (updated === null || writeLocked) { status = 'failed'; break; }
+          expectedText = updated;
+          batchProgress = { total: items.length, completed, manual: countManual(), status: batch.cancelled ? 'stopping' : 'running' };
+          render();
+          // Yield between verified transactions so the stop control can run.
+          await new Promise<void>((done) => window.setTimeout(done, 0));
+        }
+        if (current()) {
+          if (status === 'running') status = completed === items.length ? 'complete' : 'stopped';
+          batchProgress = { total: items.length, completed, manual: countManual(), status };
+        }
+      } finally {
+        // No other operation can acquire the slot until this batch settles.
+        if (activeBatch === batch) {
+          activeBatch = null;
+          if (mutationOwner === 'text') mutationOwner = null;
+        }
+        render();
+      }
+    }
+
     async function acceptIssue(candidateIndex: number, trusted: boolean): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
+      if (mutationOwner !== null || activeBatch !== null) return;
       if (!trusted) {
         setWrite('failed', 'not-trusted');
         return;
@@ -375,35 +1337,105 @@ export default defineContentScript({
         setWrite('failed', 'write-locked');
         return;
       }
-      if (batchConsumed) return;
-      if (review.status !== 'ready' || writeStatus === 'writing') return;
+      if (
+        review.status !== 'ready' ||
+        writeStatus === 'writing' ||
+        mutationOwner !== null
+      ) {
+        return;
+      }
       const issue = presented.find((item) => item.candidateIndex === candidateIndex);
       if (issue === undefined) return;
+      if (accepted.includes(candidateIndex) || ignored.includes(candidateIndex)) return;
+      batchProgress = null;
+      const manualReason = manualReviewReason(issue);
+      if (manualReason !== null) {
+        setWrite('failed', null, manualReason);
+        return;
+      }
+      const documentGeneration = readGeneration;
+      const documentSession = session;
+      const mutationState = { dispatched: false };
 
+      mutationOwner = 'text';
+      revealMessage = null;
+      render();
+      try {
+        await runAcceptIssue(
+          candidateIndex,
+          issue,
+          documentGeneration,
+          documentSession,
+          mutationState,
+        );
+      } catch {
+        if (
+          mutationState.dispatched ||
+          isCurrentDocument(documentGeneration, documentSession)
+        ) {
+          setWrite(
+            'uncertain',
+            'uncertain',
+            '写入结果不明，已锁定继续写入。请直接核对公文。',
+          );
+        }
+      } finally {
+        if (mutationState.dispatched && !isCurrentDocument(documentGeneration, documentSession)) {
+          setWrite('uncertain', 'uncertain', '写入期间文档已变化，结果无法归属，已锁定继续写入。');
+        }
+        if (mutationOwner === 'text') mutationOwner = null;
+        render();
+      }
+    }
+
+    async function runAcceptIssue(
+      candidateIndex: number,
+      issue: PresentedIssue,
+      documentGeneration: number,
+      documentSession: DocumentSession,
+      mutationState: { dispatched: boolean },
+      batchGuard?: { expectedText: string | null; cancelled: () => boolean },
+    ): Promise<void> {
       setWrite('writing');
 
       // 1. Fresh re-read of the active document (no model offsets).
       const fresh = await requestFreshRead();
+      if (!isCurrentDocument(documentGeneration, documentSession)) return;
       if (!fresh.ok) {
-        setWrite('failed', 'document-changed');
+        setWrite(
+          'failed',
+          'document-changed',
+          fresh.errorCode === 'document-changed'
+            ? '文档状态已变化，请重新读取并核稿后再接受。'
+            : describeReadCapacity(fresh.errorCode) !== null
+              ? `本次未写入。${describeReadCapacity(fresh.errorCode) ?? ''}`
+              : '未能完成写前全文读取，本次未写入。请等编辑器就绪后重试。',
+        );
         return;
       }
       const raw = fresh.text;
       const freshSnapshot = normalizeLineEndings(raw);
-      let freshFingerprint: string;
-      try {
-        freshFingerprint = await fingerprintRawText(raw);
-      } catch {
-        setWrite('failed', 'document-changed');
+      if (!isCurrentDocument(documentGeneration, documentSession)) return;
+      refreshSourceEvidence(candidateIndex, freshSnapshot.normalizedText, 'accept');
+      if (batchGuard !== undefined) {
+        if (batchGuard.cancelled()) { setWrite('idle'); return; }
+        if (batchGuard.expectedText !== null && freshSnapshot.normalizedText !== batchGuard.expectedText) {
+          const previous = batchGuard.expectedText;
+          const next = freshSnapshot.normalizedText;
+          let difference = 0;
+          while (difference < previous.length && difference < next.length && previous[difference] === next[difference]) difference += 1;
+          setWrite('failed', 'document-changed', `本次读取与上一条写入后确认的正文不一致，已停止后续写入（上次 ${previous.length} 字 / 本次 ${next.length} 字，首个差异位置 ${difference}）。请核对编辑器状态。`);
+          return;
+        }
+      }
+      const numberingReason = numberingWriteReason(issue, freshSnapshot.normalizedText);
+      if (numberingReason !== null) {
+        setWrite('failed', null, numberingReason);
         return;
       }
-      // 2. Fingerprint must match the reviewed snapshot; otherwise the doc changed.
-      const reviewIdentity = review.identity;
-      if (
-        reviewIdentity === null ||
-        reviewIdentity.sourceFingerprint !== freshFingerprint ||
-        reviewIdentity.documentSessionId !== session.id
-      ) {
+      // 2. Same page session only. Relocate this issue in the fresh text;
+      // whole-document fingerprint drift does not block Accept.
+      if (!isReviewedSessionCurrent(review.identity, documentSession.id)) {
         setWrite('failed', 'document-changed');
         return;
       }
@@ -427,43 +1459,33 @@ export default defineContentScript({
         return;
       }
       const resolved = report.resolved[0]!;
-      const located = locateUniqueRawRange(raw, issue.originalText) ?? resolved.rawRange;
-      const span = minimalReplaceSpan(issue.originalText, issue.suggestedText);
-      const boundary = freshSnapshot.normalizedBoundaryToRawBoundary;
-      const normStart = resolved.normalizedRange.start + span.originalStart;
-      const normEnd = resolved.normalizedRange.start + span.originalEnd;
-      const mappedStart = boundary[normStart];
-      const mappedEnd = boundary[normEnd];
-      const rawRange = shrinkRangeExcludingBreaks(
-        raw,
-        mappedStart ?? located.start + span.originalStart,
-        mappedEnd ?? located.end - (issue.originalText.length - span.originalEnd),
-      );
-      const writeSuggested = span.insertText;
-      if (rawRange.start === rawRange.end && writeSuggested.length === 0) {
-        setWrite('failed', 'no-change');
-        return;
-      }
+      // Keep the unique source context through MAIN coordinate calibration.
+      // A minimal diff (often just a space) is not a unique document anchor.
+      const rawRange = resolved.rawRange;
+      const writeSuggested = resolved.suggestedText;
       const expectedAfter = expectedAfterNormalized(
         freshSnapshot.normalizedText,
         resolved.normalizedRange,
-        issue.suggestedText,
+        resolved.suggestedText,
       );
 
       // 4. Send the one-shot write to the Background.
       let outcome:
-        | { ok: true; textAfter: string }
+        | { ok: true; textAfter: string; restoreRange?: { start: number; end: number } }
         | {
             ok: false;
             errorCode:
+              | 'boundary-unsupported'
               | 'range-mismatch'
               | 'no-wps-api'
               | 'write-failed'
               | 'verify-failed'
               | 'inject-failed'
               | 'target-ambiguous';
+            stage?: WriteMismatchStage;
           };
       try {
+        mutationState.dispatched = true;
         const rawResponse = (await browser.runtime.sendMessage({
           type: 'docreview-write',
           request: {
@@ -475,6 +1497,19 @@ export default defineContentScript({
             suggestedText: writeSuggested,
           },
         })) as unknown;
+        if (
+          staleWriteDisposition(
+            'write-result',
+            isCurrentDocument(documentGeneration, documentSession),
+          ) === 'uncertain'
+        ) {
+          setWrite(
+            'uncertain',
+            'uncertain',
+            '写入期间文档已变化，结果无法归属，已锁定继续写入。',
+          );
+          return;
+        }
         if (!isBackgroundResponse(rawResponse) || !rawResponse.ok) {
           setWrite('uncertain', 'uncertain', '写入结果不明，已锁定继续写入。请直接核对公文。');
           return;
@@ -490,7 +1525,14 @@ export default defineContentScript({
       }
 
       if (!outcome.ok) {
-        if (outcome.errorCode === 'verify-failed') {
+        if (outcome.errorCode === 'boundary-unsupported') {
+          presented = presented.map((item) => item.candidateIndex === candidateIndex
+            ? { ...item, manualReason: describeWriteStatus('failed', 'boundary-unsupported') ?? '跨段复核未通过，请手动核对。' }
+            : item);
+          setWrite('failed', 'boundary-unsupported');
+          return;
+        }
+        if (outcome.errorCode === 'verify-failed' || outcome.errorCode === 'inject-failed') {
           setWrite(
             'uncertain',
             'uncertain',
@@ -503,19 +1545,57 @@ export default defineContentScript({
             ? 'range-mismatch'
             : outcome.errorCode === 'write-failed'
               ? 'write-failed'
-              : outcome.errorCode === 'inject-failed'
-                ? 'inject-failed'
-                : 'target-ambiguous';
-        setWrite('failed', mapped);
+              : 'target-ambiguous';
+        if (outcome.stage === 'revision-overlap') {
+          presented = presented.map(item => item.candidateIndex === candidateIndex
+            ? { ...item, manualReason: '本次修改范围包含隐藏修订，请在 WPS 中手动核对，避免误删修订历史。' }
+            : item);
+        }
+        setWrite('failed', mapped, outcome.stage === 'revision-overlap'
+          ? '本次修改范围包含隐藏修订，为保留修订历史已拒绝写入，请手动核对这一条。'
+          : null, outcome.stage ?? null);
         return;
       }
 
-      // 5. Verify the re-read against the expected post-write text.
-      const afterNormalized = normalizeLineEndings(outcome.textAfter).normalizedText;
-      if (isWriteVerified(afterNormalized, expectedAfter)) {
+      // 5. Verify in the BRIDGE world. The MAIN one-shot's Content.Text view
+      //    and this page's bridge reads disagree on this OA (coordinate
+      //    drift), so a MAIN-side comparison against the bridge-computed
+      //    expectation misfires and would restore good writes. The bridge
+      //    settle-read is the only channel both sides of the comparison share.
+      let settledText: string | null = null;
+      for (let attempt = 0; attempt < 2 && settledText === null; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise<void>((resolveTimer) => {
+            window.setTimeout(resolveTimer, 300);
+          });
+        }
+        const settled = await requestFreshRead();
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        if (!settled.ok) continue;
+        const settledNormalized = normalizeLineEndings(
+          settled.text,
+        ).normalizedText;
+        if (isWriteVerified(settledNormalized, expectedAfter)) {
+          settledText = settled.text;
+        }
+      }
+      if (settledText !== null) {
+        const committed = await documentSession.commitSnapshot(settledText);
+        if (
+          staleWriteDisposition(
+            'verified-commit',
+            isCurrentDocument(documentGeneration, documentSession),
+          ) !== 'continue'
+        ) {
+          return;
+        }
         accepted = [...accepted, candidateIndex];
-        const committed = await session.commitSnapshot(outcome.textAfter);
-        const nextFingerprint = session.snapshot().fingerprint;
+        presented = refreshAfterVerifiedWrite(presented, {
+          before: freshSnapshot.normalizedText, after: expectedAfter, start: resolved.normalizedRange.start,
+          original: resolved.originalText, suggestion: resolved.suggestedText, accepted, ignored,
+        });
+        listLabelsMessage = '正文已修改；编号信息来自本次核稿前的已保存版本，下次核稿将重新核对。';
+        const nextFingerprint = documentSession.snapshot().fingerprint;
         if (
           committed &&
           review.identity !== null &&
@@ -537,29 +1617,56 @@ export default defineContentScript({
         return;
       }
 
-      // 6. Not verified: attempt a guarded restore (same range must still be
-      //    the suggested text), else uncertain and lock further writes.
+      // Restore only the calibrated context returned by this exact write.
+      // Never search the document for a replacement character or suggestion.
+      if (outcome.restoreRange === undefined) {
+        setWrite('uncertain', 'uncertain');
+        return;
+      }
       try {
         const rawResponse = (await browser.runtime.sendMessage({
           type: 'docreview-write',
           request: {
             transactionId: createSecureRandomId(),
             phase: 'restore',
-            rawStart: rawRange.start,
-            rawEnd: rawRange.end,
+            rawStart: outcome.restoreRange.start,
+            rawEnd: outcome.restoreRange.end,
             originalText: raw.slice(rawRange.start, rawRange.end),
             suggestedText: writeSuggested,
           },
         })) as unknown;
+        if (
+          staleWriteDisposition(
+            'restore-result',
+            isCurrentDocument(documentGeneration, documentSession),
+          ) === 'uncertain'
+        ) {
+          setWrite(
+            'uncertain',
+            'uncertain',
+            '恢复期间文档已变化，结果无法归属，已锁定继续写入。',
+          );
+          return;
+        }
         if (isBackgroundResponse(rawResponse) && rawResponse.ok && 'outcome' in rawResponse) {
           const restored = rawResponse.outcome;
           if (restored.ok) {
-            const restoredNormalized = normalizeLineEndings(
-              restored.textAfter,
-            ).normalizedText;
-            if (isRestoreVerified(restoredNormalized, freshSnapshot.normalizedText)) {
-              setWrite('restored', null, '写入未确认，已恢复原文。');
-              return;
+            for (let attempt = 0; attempt < 2; attempt += 1) {
+              if (attempt > 0) {
+                await new Promise<void>((resolveTimer) => {
+                  window.setTimeout(resolveTimer, 300);
+                });
+              }
+              const settled = await requestFreshRead();
+              if (!isCurrentDocument(documentGeneration, documentSession)) return;
+              if (!settled.ok) continue;
+              const settledNormalized = normalizeLineEndings(
+                settled.text,
+              ).normalizedText;
+              if (isRestoreVerified(settledNormalized, freshSnapshot.normalizedText)) {
+                setWrite('restored', null, '写入未确认，已恢复原文。');
+                return;
+              }
             }
           }
         }
@@ -570,8 +1677,19 @@ export default defineContentScript({
     }
 
     async function sendChat(userText: string): Promise<void> {
+      if (disposed || ctx.isInvalid) return;
       const text = userText.trim();
-      if (text.length === 0 || chatBusy || !keyPresent) return;
+      const snap = session.snapshot();
+      if (
+        text.length === 0 ||
+        chatBusy ||
+        !keyPresent ||
+        snap.status !== 'ready'
+      ) {
+        return;
+      }
+      const documentGeneration = readGeneration;
+      const documentSession = session;
       const prior = chatTurns;
       chatTurns = [...chatTurns, { role: 'user', text }];
       chatBusy = true;
@@ -582,11 +1700,15 @@ export default defineContentScript({
         prior,
         text,
       );
+      const modelRequestId = createSecureRandomId();
       try {
+        beginModelRequest('chat', modelRequestId);
         const raw = (await browser.runtime.sendMessage({
           type: 'docreview-chat',
+          requestId: modelRequestId,
           messages,
         })) as unknown;
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
         if (!isBackgroundResponse(raw)) {
           chatError = '对话失败，请重试。';
           return;
@@ -600,15 +1722,25 @@ export default defineContentScript({
           return;
         }
         chatTurns = [...chatTurns, { role: 'assistant', text: raw.text }];
+        // Surface the model id the upstream echoed for this chat, in memory.
+        if ('servedModel' in raw && typeof raw.servedModel === 'string') {
+          servedModel = raw.servedModel;
+        }
       } catch {
-        chatError = '对话失败，请检查网络后重试。';
+        if (isCurrentDocument(documentGeneration, documentSession)) {
+          chatError = '对话失败，请检查网络后重试。';
+        }
       } finally {
-        chatBusy = false;
-        render();
+        endModelRequest(modelRequestId);
+        if (isCurrentDocument(documentGeneration, documentSession)) {
+          chatBusy = false;
+          render();
+        }
       }
     }
 
     function toggleIgnore(candidateIndex: number): void {
+      if (disposed || ctx.isInvalid || activeBatch !== null) return;
       ignored = ignored.includes(candidateIndex)
         ? ignored.filter((i) => i !== candidateIndex)
         : [...ignored, candidateIndex];
@@ -645,9 +1777,22 @@ export default defineContentScript({
       },
     });
 
+    if (ctx.isInvalid) {
+      ui.remove();
+      return;
+    }
+
     // Keep `mainWorldReady` current for subsequent re-reads.
     ctx.addEventListener(window, WPS_READ_READY_EVENT, () => {
       mainWorldReady = true;
+    });
+
+    ctx.addEventListener(document, 'visibilitychange', () => {
+      if (ctx.isInvalid) return;
+      if (document.hidden) {
+        if (liveRefreshTimer !== undefined) clearTimeout(liveRefreshTimer);
+        liveRefreshTimer = undefined;
+      } else { layoutSchedule.reset(); scheduleLiveRefresh(); }
     });
 
     ctx.addEventListener(window, 'message', (event: MessageEvent) => {
@@ -686,7 +1831,9 @@ export default defineContentScript({
         // that happened while the fingerprint was pending makes this commit a
         // no-op, so an older read can never overwrite a newer one.
         void session.acceptRawText(finalResult.text).then(
-          () => render(),
+          () => {
+            render();
+          },
           () => {
             session.markFailed('unknown');
             render();
@@ -698,22 +1845,80 @@ export default defineContentScript({
       }
     });
 
-    ctx.onInvalidated(() => {
+    function disposePage(): void {
+      if (disposed) return;
+      disposed = true;
+      try { browser.runtime.onMessage.removeListener(handleRuntimeMessage); } catch { /* Already invalid. */ }
       readGeneration += 1;
+      cancelPendingFreshRead();
       resetReview();
+      resetLayout();
       activeRequestId = null;
       session.invalidate('unknown');
       ui.remove();
-    });
+      // Extension reloaded/updated/disabled (not a newer copy of this script):
+      // leave only a static, closable "save and refresh" notice — never a
+      // clickable stale sidebar.
+      if (browser.runtime?.id == null) showReloadNotice(document);
+    }
+    ctx.onInvalidated(disposePage);
+    ctx.setInterval(() => { void ctx.isInvalid; }, INVALIDATION_CHECK_MS);
 
     ui.mount();
     render();
     void refreshKeyPresence();
-    browser.storage.onChanged.addListener((changes, area) => {
-      if (area !== 'local') return;
-      if (!Object.hasOwn(changes, DEEPSEEK_KEY_STORAGE_KEY)) return;
-      void refreshKeyPresence();
-    });
+    function handleReviewProgress(message: unknown): void {
+      if (disposed || ctx.isInvalid) return;
+      const usage = parseReviewUsageProgress(message);
+      if (usage) {
+        if (timing && usage.requestId === review.identity?.requestId && ['requesting','validating','ready','failed'].includes(review.status)) {
+          if (timing.usage?.finish !== 'pending' && timing.usage && usage.usage.finish === 'pending') return;
+          timing.usage = usage.usage; render();
+        }
+        return;
+      }
+      const phase = parseReviewPhaseProgress(message);
+      if (phase !== null) {
+        if (timing !== null && ((timing.ended === null && review.status === 'requesting') || review.status === 'ready') &&
+          phase.requestId === review.identity?.requestId && timing.provider[phase.phase] === undefined) {
+          timing.provider[phase.phase] = phase.elapsedMs;
+          render();
+        }
+        return;
+      }
+      const thinking = parseReviewThinkingProgress(message);
+      if (thinking === null) return;
+      if (
+        review.status !== 'requesting' ||
+        review.identity === null ||
+        thinking.requestId !== review.identity.requestId
+      ) {
+        return;
+      }
+      reviewThinking = thinking.text;
+      reviewAnswerStarted = thinking.answer;
+      armReviewWatchdog(
+        reviewGeneration,
+        review.identity.requestId,
+        reviewStreamWatchdogMs(),
+      );
+      render();
+    }
+
+    function handleRuntimeMessage(message: unknown): void {
+      if (disposed || ctx.isInvalid) return;
+      if (isCredentialsChangedMessage(message)) {
+        void refreshKeyPresence();
+        return;
+      }
+      handleReviewProgress(message);
+    }
+    try {
+      browser.runtime.onMessage.addListener(handleRuntimeMessage);
+    } catch {
+      disposePage();
+      return;
+    }
     startRead();
   },
 });

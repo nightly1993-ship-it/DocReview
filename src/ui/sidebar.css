@@ -38,18 +38,20 @@
 /* Vertical placement, width and z-index of the expanded panel are owned by
    expandedSidebarStyle() in src/ui/sidebar-layout.ts. Box-model stays here. */
 .docreview-sidebar {
+  --docreview-reading-width: 1000px;
+  container: docreview / inline-size;
   position: fixed;
   right: 0;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  background: #ffffff;
+  background: #f5f7fb;
   color: #172033;
   font-family:
     -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Microsoft YaHei', sans-serif;
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 15px;
+  line-height: 1.7;
   border-left: 1px solid #e3e8f0;
   box-shadow: -6px 0 18px rgba(23, 32, 51, 0.08);
 }
@@ -64,6 +66,8 @@
   border: none;
   background: transparent;
   cursor: ew-resize;
+  touch-action: none;
+  z-index: 1;
 }
 
 .docreview-resize-handle:hover,
@@ -71,18 +75,48 @@
   background: rgba(23, 105, 224, 0.18);
 }
 
+.docreview-resize-corner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 0 0 8px 0;
+  background:
+    linear-gradient(
+      135deg,
+      rgba(23, 105, 224, 0.42) 0 2px,
+      transparent 2px 6px,
+      rgba(23, 105, 224, 0.42) 6px 8px,
+      transparent 8px
+    );
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 2;
+}
+
+.docreview-resize-corner:hover,
+.docreview-resize-corner:focus-visible {
+  background-color: rgba(23, 105, 224, 0.12);
+  outline: 2px solid rgba(23, 105, 224, 0.45);
+  outline-offset: -2px;
+}
+
 .docreview-header {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 14px;
+  padding: 16px 24px;
   border-bottom: 1px solid #eef1f6;
   background: #f7f9fc;
 }
 
 .docreview-title {
   font-weight: 700;
-  font-size: 14px;
+  font-size: 17px;
 }
 
 .docreview-header-actions {
@@ -95,27 +129,87 @@
   border: 1px solid #d7deeb;
   background: #ffffff;
   color: #1769e0;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1;
   border-radius: 4px;
   padding: 5px 8px;
   cursor: pointer;
 }
 
-.docreview-close {
-  border: none;
-  background: transparent;
-  font-size: 18px;
-  line-height: 1;
-  cursor: pointer;
-  color: #5d6679;
-  padding: 4px 6px;
+/* A single reading column stays centered even when the panel is full width. */
+.docreview-body,
+.docreview-header,
+.docreview-common-status,
+.docreview-tabs,
+.docreview-footer {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--docreview-reading-width);
+  margin-inline: auto;
 }
 
 .docreview-body {
+  padding: 20px 24px 28px;
+}
+
+.docreview-common-status {
+  flex: none;
+  padding: 8px 24px 0;
+  font-size: 13px;
+}
+
+.docreview-tabs {
+  flex: none;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 0 24px 12px;
+  border-bottom: 1px solid #e3e8f0;
+  background: transparent;
+}
+
+.docreview-tab {
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: #f1f4f9;
+  color: #5d6679;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.docreview-tab:hover {
+  background: #e8eef8;
+  color: #1769e0;
+}
+
+.docreview-tab:focus-visible {
+  outline: 2px solid rgba(23, 105, 224, 0.5);
+  outline-offset: 1px;
+}
+
+.docreview-tab-active {
+  border-color: #1769e0;
+  background: #eaf2ff;
+  color: #1769e0;
+}
+
+.docreview-panels {
   flex: 1;
+  min-height: 0;
+}
+
+.docreview-tabpanel {
+  box-sizing: border-box;
+  height: 100%;
+  min-height: 0;
   overflow: auto;
-  padding: 14px;
+  scrollbar-gutter: stable;
+}
+
+.docreview-tabpanel[hidden] {
+  display: none;
 }
 
 .docreview-status {
@@ -135,23 +229,38 @@
 }
 
 .docreview-preview {
-  background: #f7f9fc;
-  border: 1px solid #eef1f6;
-  border-radius: 6px;
-  padding: 10px 12px;
+  background: #ffffff;
+  border: 1px solid #e3e8f0;
+  border-radius: 10px;
+  padding: 12px 16px;
+  margin-bottom: 20px;
 }
 
 .docreview-preview-label {
-  margin: 0 0 6px;
-  font-size: 12px;
-  color: #5d6679;
+  font-size: 14px;
+  font-weight: 600;
+  color: #475569;
+  cursor: pointer;
+}
+
+.docreview-preview-label span {
+  margin-left: 12px;
+  font-size: 13px;
+  font-weight: 400;
+  color: #64748b;
+}
+
+.docreview-preview[open] .docreview-preview-label span {
+  display: none;
 }
 
 .docreview-preview-text {
-  margin: 0;
+  margin: 12px 0 0;
+  max-height: 240px;
+  overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 12px;
+  font-size: 13px;
   color: #2b3550;
 }
 
@@ -167,6 +276,13 @@
   font-weight: 700;
 }
 
+.docreview-chat-model {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: #5d6679;
+  word-break: break-word;
+}
+
 .docreview-chat-log {
   max-height: 180px;
   overflow: auto;
@@ -176,7 +292,7 @@
 .docreview-chat-empty,
 .docreview-chat-error {
   margin: 0 0 6px;
-  font-size: 12px;
+  font-size: 13px;
   color: #5d6679;
 }
 
@@ -188,7 +304,7 @@
   margin: 0 0 6px;
   padding: 6px 8px;
   border-radius: 6px;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   white-space: pre-wrap;
 }
@@ -220,25 +336,29 @@
 }
 
 .docreview-footer {
-  padding: 12px 14px;
+  flex: none;
+  padding: 12px 24px;
   border-top: 1px solid #eef1f6;
   background: #f7f9fc;
 }
 
 .docreview-footer button {
-  width: 100%;
+  width: auto;
   padding: 8px 10px;
-  border: 1px solid #1769e0;
-  background: #1769e0;
-  color: #ffffff;
+  border: 1px solid #ccd6e5;
+  background: #ffffff;
+  color: #475569;
   border-radius: 6px;
   font-size: 13px;
   cursor: pointer;
 }
 
+.docreview-footer button + button { margin-inline-start: 8px; }
+.docreview-copy-status { display: block; font-size: 12px; color: #475569; margin-top: 6px; }
+
 .docreview-note {
   margin: 10px 0 0;
-  font-size: 12px;
+  font-size: 13px;
   color: #5d6679;
 }
 
@@ -250,6 +370,20 @@
 
 .docreview-review-pending {
   color: #1769e0;
+}
+
+.docreview-review-thinking {
+  margin: 8px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: #f4f6fb;
+  color: #3d4658;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .docreview-review-failed {
@@ -290,53 +424,57 @@
 }
 
 .docreview-review-summary {
-  margin: 0 0 8px;
+  margin: 0 0 16px;
+  font-size: 16px;
   font-weight: 600;
-  color: #1a7f37;
+  color: #172033;
 }
 
 .docreview-review-note {
   margin: 4px 0 0;
-  font-size: 12px;
+  font-size: 13px;
   color: #5d6679;
 }
 
 .docreview-issue-group {
-  margin: 0 0 16px;
+  margin: 0 0 20px;
 }
 
 .docreview-issue-group-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin: 0 0 4px;
-  font-size: 14px;
-  font-weight: 700;
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
 }
 
 .docreview-issue-group-count {
   display: inline-flex;
   min-width: 1.25em;
-  padding: 0 6px;
+  padding: 0 8px;
   border-radius: 999px;
-  background: #e8eef8;
-  color: #1769e0;
-  font-size: 12px;
-  font-weight: 600;
+  background: #e7eefc;
+  color: #245dc1;
+  font-size: 13px;
   justify-content: center;
 }
 
-.docreview-issue-group-basis {
-  margin: 0 0 8px;
-  font-size: 12px;
-  color: #5d6679;
+.docreview-review-progress {
+  margin-left: auto;
+  color: #64748b;
+  font-size: 13px;
+  font-weight: 400;
 }
 
-.docreview-issue-index {
-  margin: 0 0 6px;
+.docreview-diff-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 0 0 16px;
+  color: #64748b;
   font-size: 13px;
-  font-weight: 700;
-  color: #1769e0;
 }
 
 .docreview-issue-list {
@@ -346,7 +484,33 @@
 }
 
 .docreview-issue-list-ignored {
-  margin-top: 8px;
+  margin-top: 16px;
+}
+
+.docreview-issue {
+  margin: 0 0 20px;
+  padding: 20px;
+  border: 1px solid #dfe5ef;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(23, 32, 51, 0.025);
+  overflow-wrap: anywhere;
+}
+
+/* Long result lists (up to 100 cards): skip style/layout/paint for cards far
+   off-screen (Modern Web Guidance: defer-rendering-heavy-content). The first
+   two cards stay eager (above the fold); `auto` remembers each card's real
+   height once rendered, so scrolling back does not jump. Content stays
+   focusable, accessible and find-in-page searchable. Measured on 100
+   synthetic cards at 4x CPU slowdown: first expand 1098 -> 128 ms,
+   layout 954 -> 42 ms; no scroll jumps; scrollIntoView lands exactly. */
+.docreview-issue-list > .docreview-issue:nth-child(n + 3):not(.docreview-issue-collapsed) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 480px;
+}
+
+.docreview-issue[data-accepted] {
+  border-color: #b5d8c7;
 }
 
 .docreview-issue-ignored {
@@ -360,67 +524,424 @@
   gap: 8px;
 }
 
-.docreview-issue-collapsed-row .docreview-issue-title {
+.docreview-issue-locate {
+  display: block;
+  width: 100%;
   margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.docreview-issue-locate:disabled {
+  cursor: default;
+}
+
+.docreview-issue-locate:not(:disabled):hover .docreview-issue-locate-hint {
+  text-decoration: underline;
+  color: #174b9f;
+}
+
+.docreview-issue-locate-hint {
+  margin: 14px 0 0;
+  font-size: 13px;
+  color: #245dc1;
+}
+
+.docreview-issue-index {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  height: 28px;
+  margin: 0;
+  border-radius: 7px;
+  background: #edf2fa;
+  color: #425a80;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.docreview-issue-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0 0 16px;
+  font-weight: 650;
+  font-size: 16px;
+  color: #172033;
+}
+
+.docreview-issue-basis {
+  display: block;
+  margin: 5px 0 0;
+  font-size: 13px;
+  font-weight: 400;
+  color: #64748b;
+}
+
+.docreview-comparison {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.docreview-issue-original,
+.docreview-issue-suggested {
+  min-width: 0;
+  padding: 14px 16px;
+  border: 1px solid #e5e9f0;
+  border-radius: 9px;
+  background: #f8f9fc;
+}
+
+.docreview-issue-suggested {
+  border-color: #cce4d9;
+  background: #f2faf6;
+}
+
+.docreview-issue-label {
+  display: block;
+  margin: 0 0 7px;
+  font-size: 13px;
+  font-weight: 650;
+  color: #596579;
+}
+
+.docreview-issue-suggested .docreview-issue-label {
+  color: #24714f;
+}
+
+.docreview-comparison-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 16px;
+  line-height: 1.85;
+  color: #253249;
+}
+
+.docreview-diff-removed,
+.docreview-diff-added {
+  border-radius: 3px;
+  padding: 1px 0;
+  font-weight: 650;
+  text-decoration-thickness: 1px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.docreview-diff-removed {
+  background: #fce2e2;
+  color: #a22e38;
+  text-decoration-line: line-through;
+}
+
+.docreview-diff-added {
+  background: #cdeedc;
+  color: #155b3d;
+  text-decoration-line: underline;
+  text-underline-offset: 3px;
+}
+
+.docreview-diff-space {
+  display: inline;
+  padding-inline: 2px;
+  font-family: ui-monospace, monospace;
+}
+
+.docreview-explanation-box {
+  padding: 12px 16px;
+  border-left: 3px solid #c6d5ee;
+  background: #f5f7fc;
+  border-radius: 0 8px 8px 0;
+}
+
+.docreview-issue-explanation {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.75;
+  color: #526078;
+  white-space: pre-wrap;
+}
+
+.docreview-issue-details {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  margin-top: 10px;
+  border: 1px solid #e5e9f0;
+  border-radius: 8px;
+}
+
+.docreview-issue-manual {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border: 1px solid #ebd7a8;
+  border-radius: 8px;
+  background: #fff9ed;
+  color: #825b18;
+  font-size: 14px;
+}
+
+.docreview-issue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid #edf0f5;
+}
+
+.docreview-issue-btn {
+  min-height: 36px;
+  padding: 7px 14px;
+  border: 1px solid #d7deeb;
+  border-radius: 7px;
+  background: #ffffff;
+  color: #475569;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.docreview-issue-accept:not(:disabled) {
+  border-color: #245dc1;
+  background: #245dc1;
+  color: #ffffff;
   font-weight: 600;
+}
+
+.docreview-issue-btn:not(:disabled):hover {
+  border-color: #245dc1;
+  box-shadow: 0 0 0 2px #e7eefc;
+}
+
+.docreview-issue-btn.active {
+  border-color: #acd4bd;
+  background: #e8f6ee;
+  color: #216643;
+  opacity: 1;
+}
+
+.docreview-sidebar button:focus-visible,
+.docreview-sidebar summary:focus-visible,
+.docreview-sidebar textarea:focus-visible {
+  outline: 2px solid #245dc1;
+  outline-offset: 4px;
+}
+
+@container docreview (min-width: 760px) {
+  .docreview-comparison {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+
+  .docreview-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 20px;
+  }
+
+  .docreview-footer button {
+    flex: none;
+  }
+
+  .docreview-footer .docreview-note {
+    margin: 0;
+  }
+}
+
+@container docreview (max-width: 480px) {
+  .docreview-header,
+  .docreview-body,
+  .docreview-footer {
+    padding: 14px;
+  }
+
+  .docreview-common-status {
+    padding-inline: 14px;
+  }
+
+  .docreview-tabs {
+    padding-inline: 14px;
+  }
+
+  .docreview-title {
+    font-size: 15px;
+  }
+
+  .docreview-header-actions {
+    gap: 5px;
+  }
+
+  .docreview-preview-label span {
+    display: none;
+  }
+
+  .docreview-issue {
+    padding: 14px;
+    border-radius: 10px;
+  }
+
+  .docreview-issue-original,
+  .docreview-issue-suggested,
+  .docreview-explanation-box,
+  .docreview-issue-details {
+    padding: 12px;
+  }
+}
+
+/* M7 版式检查与 M8 版式套用：与 AI 核稿独立，无模型调用。 */
+.docreview-layout {
+  margin: 0;
+}
+
+.docreview-layout-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.docreview-layout-status {
+  margin: 0 0 8px;
+  font-size: 13px;
   color: #5d6679;
 }
 
-.docreview-issue {
-  margin: 0 0 12px;
-  padding: 10px 12px;
+.docreview-layout-error {
+  color: #b42318;
+}
+
+.docreview-layout-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.docreview-layout-start {
+  padding: 8px 12px;
+  border: 1px solid #1769e0;
+  border-radius: 6px;
+  background: #1769e0;
+  color: #ffffff;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.docreview-layout-start:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.docreview-layout-report {
+  margin-top: 4px;
+}
+
+.docreview-layout-list {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.docreview-layout-item {
+  margin: 0 0 8px;
+  padding: 8px 10px;
   border: 1px solid #eef1f6;
   border-radius: 6px;
   background: #fbfcfe;
 }
 
-.docreview-issue-title {
-  margin: 0 0 6px;
-  font-weight: 700;
-  font-size: 13px;
-}
-
-.docreview-issue-basis {
-  display: block;
-  margin-top: 2px;
-  font-size: 12px;
-  font-weight: 400;
-  color: #5d6679;
-}
-
-.docreview-issue p {
-  margin: 4px 0;
-  font-size: 12px;
-  line-height: 1.5;
-  color: #2b3550;
-}
-
-.docreview-issue-label {
-  display: inline-block;
-  min-width: 44px;
-  margin-right: 6px;
-  font-size: 11px;
-  color: #5d6679;
-}
-
-.docreview-issue-actions {
+.docreview-layout-item-name {
   display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: 8px;
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
 }
 
-.docreview-issue-btn {
-  padding: 5px 10px;
-  border: 1px solid #d7deeb;
-  border-radius: 5px;
-  background: #ffffff;
-  color: #172033;
-  font-size: 12px;
-  cursor: pointer;
+.docreview-layout-item-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
 }
 
-.docreview-issue-btn.active {
-  border-color: #1a7f37;
+.docreview-layout-source {
+  flex: none;
+  font-size: 13px;
+  font-weight: 400;
+  color: #667085;
+}
+
+.docreview-layout-match {
   background: #e8f6ee;
   color: #1a7f37;
 }
+
+.docreview-layout-mismatch {
+  background: #fdecea;
+  color: #b42318;
+}
+
+.docreview-layout-unchecked {
+  background: #eef1f6;
+  color: #5d6679;
+}
+
+.docreview-layout-item-values {
+  margin: 0;
+  font-size: 13px;
+  color: #5d6679;
+}
+
+.docreview-layout-item-reason {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: #98a2b3;
+}
+
+.docreview-layout-note {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: #5d6679;
+}
+.docreview-batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.docreview-version { font-size: 12px; color: #61708a; font-weight: 400; }
+.docreview-diagnostics { margin: 12px 0; padding: 10px 12px; background: #f5f7fb; border-radius: 8px; color: #52627f; font-size: 13px; line-height: 1.65; }
+.docreview-diagnostics summary { cursor: pointer; font-weight: 600; }
+.docreview-diagnostics p { margin: 8px 0 0; }
+.docreview-diagnostics dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 12px; }
+.docreview-diagnostics dd { margin: 0; }
+
+.docreview-batch-status {
+  font-size: 14px;
+  line-height: 1.7;
+  color: #52627f;
+  margin: 0 0 16px;
+}
+
+.docreview-layout-details { margin-top: 8px; font-size: 13px; }
+.docreview-layout-details summary { cursor: pointer; }
+.docreview-layout-details ul { padding-left: 18px; }
+.docreview-layout-details li { margin: 12px 0; overflow-wrap: anywhere; }
+.docreview-layout-details p { margin: 4px 0; }
+.docreview-layout-details button { padding: 5px 10px; cursor: pointer; }

@@ -126,12 +126,13 @@ export class DocumentSession {
   }
 
   /**
-   * Replaces the ready snapshot after a verified local write. Does not change
+   * Replaces the ready snapshot after a verified local write or fresh review read. Does not change
    * the session id. Used so the next Accept can re-locate remaining issues
    * against the new text without calling the model again.
    */
   async commitSnapshot(rawText: string): Promise<boolean> {
     if (this.status !== 'ready') return false;
+    const generation = ++this.generation;
     const normalized = normalizeLineEndings(rawText);
     let fingerprint: string;
     try {
@@ -139,6 +140,7 @@ export class DocumentSession {
     } catch {
       return false;
     }
+    if (generation !== this.generation || this.status !== 'ready') return false;
     this.rawText = rawText;
     this.normalizedText = normalized.normalizedText;
     this.fingerprint = fingerprint;

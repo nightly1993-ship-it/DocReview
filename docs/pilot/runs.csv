@@ -1,0 +1,7 @@
+run_id,date,build_version,scenario_id,document_type,length_band,model,thinking,prompt_revision,reviewed_suggestions,correct_suggestions,gold_issues,missed_issues,adopted_suggestions,locate_attempts,correct_locations,accept_attempts,verified_writes,rejected_writes,restored_writes,uncertain_writes,elapsed_seconds,cost,cost_currency,result,error_code
+A19-20260910-01,2026-09-10,,A19,,,,,,,,,,,,,,,,,,,,,失败,range-mismatch
+A19-20260910-02,2026-09-10,,A19,,,,,,,,,,,,,,,,,,,,,失败,api-unsupported
+A19-20260910-03,2026-09-10,,A19,,,,,,,,,,,,,,,,,,,,,失败,range-mismatch
+A20-20260911-01,2026-09-11,,A20,,,,,,,,,,,,,,,,,,,,,通过,
+A21-20260911-01,2026-09-11,,A21,,,,,,,,,,,,,,,,,,,,,失败,document-changed
+A22-20260911-01,2026-09-11,,A22,,,,,,,,,,,,,,,,,,,,,失败,

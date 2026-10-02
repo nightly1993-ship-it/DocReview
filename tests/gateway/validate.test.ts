@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { MAX_BODY_BYTES, MAX_TEXT_UTF16 } from '../../gateway/constants.mjs';
-import { isTokenValid, parseReviewBody } from '../../gateway/validate.mjs';
+import {
+  MAX_BODY_BYTES,
+  MAX_TEXT_UTF16,
+} from '../../experiments/local-gateway/constants.mjs';
+import {
+  isTokenValid,
+  parseReviewBody,
+} from '../../experiments/local-gateway/validate.mjs';
 
 const TOKEN = 'a-secret-token-'.padEnd(32, 'x');
 

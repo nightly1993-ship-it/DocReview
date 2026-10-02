@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ANNOUNCE_FAST_ATTEMPTS,
+  ANNOUNCE_RETRY_MAX_MS,
+  ANNOUNCE_RETRY_MS,
+  announceRetryDelayMs,
   announceTargetOrigins,
   departTargetOrigin,
+  shouldAnnounceToTop,
   handleChildReadRequest,
   shouldAcceptAck,
   shouldAckAnnounce,
@@ -187,7 +192,7 @@ describe('handleChildReadRequest (per-request response origin)', () => {
         message: createFrameReadResultFail(
           'req-2',
           'frame-1',
-          'capacity-exhausted',
+          'read-limit-exceeded',
         ),
         targetOrigin: OA_ORIGIN,
       },
@@ -245,5 +250,46 @@ describe('handleChildReadRequest (per-request response origin)', () => {
         targetOrigin: OA_ORIGIN,
       },
     ]);
+  });
+});
+
+describe('announce top-origin gate', () => {
+  it('announces when the top-level origin is the OA top', () => {
+    expect(shouldAnnounceToTop([OA_ORIGIN])).toBe(true);
+    expect(shouldAnnounceToTop([WPS_ORIGIN, OA_ORIGIN])).toBe(true);
+  });
+
+  it('stays silent when the top-level origin is anything else', () => {
+    expect(shouldAnnounceToTop(['http://portal.example'])).toBe(false);
+    expect(shouldAnnounceToTop([OA_ORIGIN, 'http://portal.example'])).toBe(false);
+    expect(shouldAnnounceToTop([WPS_ORIGIN])).toBe(false);
+    expect(shouldAnnounceToTop(['null'])).toBe(false);
+  });
+
+  it('falls back to announcing when the ancestor chain is unavailable', () => {
+    expect(shouldAnnounceToTop(undefined)).toBe(true);
+    expect(shouldAnnounceToTop(null)).toBe(true);
+    expect(shouldAnnounceToTop([])).toBe(true);
+  });
+});
+
+describe('announce retry schedule', () => {
+  it('keeps the fast cadence for the initial window', () => {
+    for (let attempt = 0; attempt < ANNOUNCE_FAST_ATTEMPTS; attempt += 1) {
+      expect(announceRetryDelayMs(attempt)).toBe(ANNOUNCE_RETRY_MS);
+    }
+    expect(ANNOUNCE_FAST_ATTEMPTS * ANNOUNCE_RETRY_MS).toBe(10_000);
+  });
+
+  it('then doubles up to a slow steady cadence and never stops', () => {
+    const delays = Array.from({ length: 8 }, (_, i) => announceRetryDelayMs(ANNOUNCE_FAST_ATTEMPTS + i));
+    expect(delays).toEqual([500, 1000, 2000, 4000, 4000, 4000, 4000, 4000]);
+    expect(announceRetryDelayMs(10_000)).toBe(ANNOUNCE_RETRY_MAX_MS);
+    expect(announceRetryDelayMs(Number.MAX_SAFE_INTEGER)).toBe(ANNOUNCE_RETRY_MAX_MS);
+  });
+
+  it('treats invalid attempt counts as the fast cadence', () => {
+    expect(announceRetryDelayMs(Number.NaN)).toBe(ANNOUNCE_RETRY_MS);
+    expect(announceRetryDelayMs(-1)).toBe(ANNOUNCE_RETRY_MS);
   });
 });

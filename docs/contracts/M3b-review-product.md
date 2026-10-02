@@ -1,4 +1,6 @@
-# Contract：M3b 只读核稿产品（BYOK）
+# Contract：M3b 只读核稿产品（历史里程碑）
+
+> Provider、模型和 Manifest 权限部分已由 M6 扩展；本合同只用于追溯 M3b 当时的固定 DeepSeek 边界。当前状态以 `PROJECT.md`、ADR-001 和 M6 合同为准。
 
 - **里程碑**：M3b 只读核稿产品
 - **状态**：与 M3b 代码实现同步

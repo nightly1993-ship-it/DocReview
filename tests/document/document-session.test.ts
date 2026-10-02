@@ -105,6 +105,20 @@ describe('DocumentSession read-generation races', () => {
     return { promise, resolve, reject };
   }
 
+  it.each(['invalidate', 'reread'])('rejects a pending snapshot commit after %s', async (operation) => {
+    const gate = deferred();
+    const session = new DocumentSession((text) => text === 'pending'
+      ? gate.promise.then(() => 'fp-pending') : Promise.resolve(`fp-${text}`));
+    await session.acceptRawText('original');
+    const commit = session.commitSnapshot('pending');
+    if (operation === 'invalidate') session.invalidate();
+    else { session.startReading(); await session.acceptRawText('new'); }
+    const expected = session.snapshot();
+    gate.resolve();
+    expect(await commit).toBe(false);
+    expect(session.snapshot()).toEqual(expected);
+  });
+
   it('does not let an older read overwrite a newer read after retry', async () => {
     const oldGate = deferred();
     const delayedFingerprint = (text: string): Promise<string> => {

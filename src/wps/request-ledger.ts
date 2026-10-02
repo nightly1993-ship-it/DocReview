@@ -5,8 +5,12 @@
  * with `capacity-exhausted` instead of forgetting old ids.
  */
 
-/** Fixed capacity of seen request ids per frame/page lifetime. */
-export const MAX_TRACKED_REQUEST_IDS = 32;
+/**
+ * Fixed page lifetime budget, including reveal and write verification reads.
+ * 32 was a read-only prototype budget: a reveal + accept uses at least three.
+ * 4096 supports repeated full reviews without evicting replay protection.
+ */
+export const MAX_TRACKED_REQUEST_IDS = 4096;
 
 export type LedgerRecordResult = 'recorded' | 'duplicate' | 'capacity-exhausted';
 

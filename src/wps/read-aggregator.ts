@@ -120,6 +120,14 @@ export class ReadAggregator {
   }
 
   private aggregate(): ReadOutcome {
+    // A capacity rejection is an unread branch, not evidence of no editor.
+    // Never choose another branch while this one's source is unverified.
+    const capacity = this.branches.find((branch) =>
+      !branch.ok && (branch.errorCode === 'read-limit-exceeded' || branch.errorCode === 'capacity-exhausted'),
+    );
+    if (capacity?.errorCode !== null && capacity?.errorCode !== undefined) {
+      return { status: 'failed', errorCode: capacity.errorCode };
+    }
     const successes = this.branches.filter((branch) => branch.ok);
     if (successes.length === 1) {
       const text = successes[0]!.text;

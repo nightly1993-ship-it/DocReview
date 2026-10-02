@@ -7,7 +7,11 @@
  * - `shouldAckAnnounce`: the top acks a `frame-announce` only when the frame
  *   is actually registered, replaced, or already known (`duplicate`). A
  *   capacity or unapproved rejection is never acked, so a child keeps
- *   retrying (or, for unapproved, is never registered).
+ *   retrying on a bounded, backing-off schedule (or, for unapproved, is never
+ *   registered).
+ * - `shouldAnnounceToTop` / `announceRetryDelayMs`: a child only announces
+ *   when the top-level origin is the OA top (or unknown), and re-announces on
+ *   a fast-then-slow schedule instead of a fixed 250 ms forever.
  * - `shouldAcceptAck`: a child accepts a `frame-ack` only when it comes from
  *   `window.top`, from an approved origin, and names this frame's own
  *   instance id.
@@ -40,6 +44,44 @@ import type { WpsReadAttempt } from './wps-read';
  */
 export function announceTargetOrigins(): readonly string[] {
   return [OA_TOP_ORIGIN];
+}
+
+/**
+ * Child-side top-origin gate. Chromium exposes the ancestor chain through
+ * `location.ancestorOrigins`; its last entry is the top-level origin. When the
+ * top is known and is not the OA top (e.g. the WPS editor opened under a
+ * portal or another host), no OA registry can ever ack, and every announce
+ * would only produce a target-origin mismatch — so the child stays silent.
+ * When the chain is unavailable the child falls back to announcing.
+ */
+export function shouldAnnounceToTop(
+  ancestorOrigins: ArrayLike<string> | null | undefined,
+): boolean {
+  if (ancestorOrigins === null || ancestorOrigins === undefined) return true;
+  if (ancestorOrigins.length === 0) return true;
+  return ancestorOrigins[ancestorOrigins.length - 1] === OA_TOP_ORIGIN;
+}
+
+/** Fast re-announce cadence while the OA top may still be initialising. */
+export const ANNOUNCE_RETRY_MS = 250;
+/** Fast attempts (~10 s) before backing off. */
+export const ANNOUNCE_FAST_ATTEMPTS = 40;
+/** Slow steady cadence once backed off; retries pause while the page is hidden. */
+export const ANNOUNCE_RETRY_MAX_MS = 4_000;
+
+/**
+ * Delay before re-announce number `attempt` (0-based, counted since the last
+ * (re)start). A fast window absorbs a late-initialising OA top; afterwards the
+ * delay doubles up to a slow steady cadence. Retries never stop for good while
+ * the page is visible (a rejected or late frame can still register), and the
+ * caller pauses them while hidden and restarts the fast window on visibility.
+ */
+export function announceRetryDelayMs(attempt: number): number {
+  if (!Number.isFinite(attempt) || attempt < ANNOUNCE_FAST_ATTEMPTS) {
+    return ANNOUNCE_RETRY_MS;
+  }
+  const doublings = Math.min(attempt - ANNOUNCE_FAST_ATTEMPTS + 1, 8);
+  return Math.min(ANNOUNCE_RETRY_MS * 2 ** doublings, ANNOUNCE_RETRY_MAX_MS);
 }
 
 /**
@@ -96,7 +138,7 @@ export interface ChildReadHandlerParams {
  * Child-side: handles one validated `frame-read-request`. The request must
  * name this frame's own instance. The request id is recorded once in the
  * ledger (replays rejected, full ledger fails closed with
- * `capacity-exhausted`). Both the immediate capacity failure and the async
+ * `read-limit-exceeded`). Both the immediate capacity failure and the async
  * read reply are posted to the captured `responseOrigin`, never to a shared
  * mutable origin.
  */
@@ -111,7 +153,7 @@ export function handleChildReadRequest(params: ChildReadHandlerParams): void {
       createFrameReadResultFail(
         request.requestId,
         frameInstanceId,
-        'capacity-exhausted',
+        'read-limit-exceeded',
       ),
       responseOrigin,
     );

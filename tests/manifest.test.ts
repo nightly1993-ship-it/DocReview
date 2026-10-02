@@ -8,6 +8,11 @@ describe('formal extension manifest source config', () => {
       'storage',
       'scripting',
       'webNavigation',
+      'identity',
+    ]);
+    expect(extensionManifest.optional_host_permissions).toEqual([
+      'https://*/*',
+      'http://*/*',
     ]);
     expect(extensionManifest.host_permissions).toEqual([
       'https://api.deepseek.com/*',
@@ -29,7 +34,13 @@ describe('formal extension manifest source config', () => {
     }
   });
 
-  it('does not contain the isolated probe wildcard', () => {
+  it('keeps every new provider/login origin optional and never declares sync storage', () => {
+    const fixed = JSON.stringify(extensionManifest.host_permissions);
+    expect(fixed).not.toContain('auth.openai.com');
+    expect(fixed).not.toContain('auth.x.ai');
+    expect(fixed).not.toContain('chatgpt.com');
+    expect(fixed).not.toContain('ark.cn-beijing.volces.com');
     expect(JSON.stringify(extensionManifest)).not.toContain('<all_urls>');
+    expect(JSON.stringify(extensionManifest)).not.toContain('storage.sync');
   });
 });

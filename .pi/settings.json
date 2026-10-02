@@ -1,10 +1,6 @@
 {
-  "subagents": {
-    "agentOverrides": {
-      "worker": {
-        "model": "ark-plan/deepseek-v4-flash-260801",
-        "thinking": "high"
-      }
-    }
+  "subagent": {
+    "model": "zai-coding-cn/glm-5.3-flash",
+    "thinking": "max"
   }
 }

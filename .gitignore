@@ -8,3 +8,11 @@ coverage/
 .env
 .env.*
 !.env.example
+
+# Local extension packaging/signing artifacts
+/*.crx
+/*.pem
+/experiments/wps-probe/.private/
+
+# Extension signing key for the fixed-ID build (never commit or package)
+/.keys/

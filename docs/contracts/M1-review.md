@@ -1,9 +1,12 @@
 # Contract：M1 Review Domain / Schema / Mock / Fake
 
+> 类型名中的 `Gateway*` 是早期接缝命名，仍被代码复用；当前产品网络架构以 ADR-001/M6 为准。
+
 - **里程碑**：M1 Domain/Schema/Mock/Fake
 - **状态**：与 M1 代码实现同步
-- **依据**：`docs/adr/ADR-001-model-gateway.md`、`docs/adr/ADR-003-runtime-session-lifecycle.md`、`docs/architecture/overview.md` §里程碑归属
+- **依据**：`docs/adr/ADR-001-model-gateway.md`、`docs/adr/ADR-003-runtime-session-lifecycle.md`、`docs/architecture/overview.md`
 - **代码级范围**：纯 TypeScript Domain、strict unknown-response Schema、行尾 Normalizer 与边界映射、本地 Fingerprint、LocalResolver、ReviewSession 纯状态机、Gateway 请求/响应接缝的 in-memory Fake。
+- **实现路径**：核稿逻辑位于 `src/review/core/`，Gateway DTO/Schema 位于 `src/review/gateway/`，Fake 位于 `src/testing/review/`。
 
 本文档只定义代码级类型、限制、状态机、映射与错误枚举；不定义 HTTP 传输、认证、限流或正文传输大小策略（归 M3a/M3b）。
 
@@ -22,10 +25,16 @@ interface GatewayReviewRequest {
   text: string;
   profile: string;
   locale: string;
+  numbering?: {
+    source: 'saved-docx';
+    paragraphs: readonly { line: number; level: number; pattern?: string; label?: string }[];
+  };
 }
 ```
 
-- 恰好四个字段；Builder 每次构建全新对象，绝不展开 session/文档对象。
+- 四个必需字段，加可选 `numbering`（用户 2026-09-10 授权补齐自动编号识别）；Builder 每次构建全新对象，绝不展开 session/文档对象。旧四字段仍有效。
+- 编号只含已保存 DOCX 正文与本次核稿正文一致时的段首 LF 行号、0–8 层级、可选 ≤64 字编号模板与实际序号 label；最多 2000 项，行号严格递增且不越正文行数。`%1` 等只存在于模板；label 由本地受支持的格式/起始/重启规则计算，未知时省略。numId、styleId、文件字节/URL 等不发送。
+- 额外键、稀疏数组、accessor、symbol、非法数值/模板/label 拒绝。编号是辅助语义，只进入模型阅读数据的独立编号字段，绝不加进 text、原文摘录、指纹或 WPS Range；缺失/空数组不授权自动补号。
 - `text` 必须是行尾归一化文本（不含 `\r`）。
 - `requestId`：1–64 ASCII，匹配 `[A-Za-z0-9_-]+`。
 - `profile`：1–64 字符，必须存在于注入的本地已批准 Profile 集合。
@@ -188,7 +197,7 @@ interface ReviewSessionState {
 
 ## 8. Fake/Mock
 
-`src/testing/fake-review-gateway.ts`：in-memory Fake，无网络、fetch、存储、浏览器或定时器调用。
+`src/testing/review/fake-review-gateway.ts`：in-memory Fake，无网络、fetch、存储、浏览器或定时器调用。
 
 - FIFO `unknown` 响应队列；队列耗尽后 `request()` resolve `undefined`；
 - 可配置 `failNext` 模拟下一次 Gateway 失败；

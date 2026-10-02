@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import { readActiveDocumentText } from '../../src/wps/wps-read';
 import { MAX_TEXT_LENGTH } from '../../src/wps/read-protocol';
-import { createFakeWpsApi } from '../../src/testing/fake-wps-api';
+import { createFakeWpsApi } from '../../src/testing/wps/fake-wps-api';
 
 describe('readActiveDocumentText (PoC-verified path)', () => {
   it('reads the PoC short document `test\\r`', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createSlidingWindowLimiter } from '../../gateway/rate-limit.mjs';
+import { createSlidingWindowLimiter } from '../../experiments/local-gateway/rate-limit.mjs';
 
 describe('sliding window rate limiter', () => {
   it('allows up to max requests and rejects the next', () => {

@@ -8,7 +8,7 @@ export default defineConfig(
     '.wxt/**',
     'coverage/**',
     'node_modules/**',
-    'probe-extension/**',
+    'experiments/wps-probe/**',
     'docs/archive/**',
   ]),
   eslint.configs.recommended,
@@ -20,7 +20,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['scripts/**/*.mjs'],
+    files: ['scripts/**/*.mjs', '.claude/**/*.mjs'],
     languageOptions: {
       globals: {
         console: 'readonly',
@@ -29,7 +29,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['gateway/**/*.mjs'],
+    files: ['experiments/local-gateway/**/*.mjs'],
     languageOptions: {
       globals: {
         console: 'readonly',

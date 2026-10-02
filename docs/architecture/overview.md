@@ -1,74 +1,94 @@
 # Architecture Overview
 
-- **何时读取**：跨模块设计、目录调整、模块依赖或新增系统边界时
-- **不要读取**：单文件修复、纯样式、已有 Contract 内的实现
-- **当前基线**：`PROJECT.md` 2.3
+本文档只描述稳定模块边界、依赖方向和数据流，不记录版本进度或临时任务状态。当前产品能力以根目录 `PROJECT.md` 为准。
 
-## 模块图
+## 运行结构
 
 ```text
-Shadow DOM / Popup
-├── 核稿：DocumentSession / ReviewSession / Resolver / 文本 Accept
-├── 对话（M5）：页面内存多轮，不得直接写 WPS
-├── 版式（M7/M8）：本地 GB/T 规则，独立入口，不调模型
-└── 设置：Key + 思考档位（storage.local）
+Popup / Shadow DOM Sidebar
+├── 核稿与对话 UI
+├── Provider / Model 配置 UI
+├── 文本 Accept
+└── 版式检查与套用
           │
           ▼
 MV3 Background
-├── DeepSeek transport（仅核稿/对话）
-├── 文本 one-shot MAIN
-└── 日后版式 one-shot MAIN（另 Contract）
-       │                     │
-       ▼                     ▼
-DeepSeek API            OA WPSOpenApi
+├── Review / Chat 协调
+├── Model Registry
+│   ├── Catalog / Provider Profile
+│   ├── API Adapters
+│   ├── Auth Drivers / Credential
+│   └── exact-origin + redirect-locked fetch
+├── 定向文本 one-shot MAIN
+└── 定向版式 one-shot MAIN
+          │
+          ▼
+唯一 OA/WPS 文档 frame
 ```
 
-## 稳定边界
+## 代码目录职责
 
-| 边界 | 规则 | 决策文档 |
-|---|---|---|
-| Extension ↔ DeepSeek | 仅核稿/对话；本地 id/指纹/OA URL 不外发；Key 只在 local | `docs/adr/ADR-001-model-gateway.md` |
-| Isolated ↔ MAIN/WPS | 页面不授权写入；文本与版式都是单文档 one-shot | `docs/adr/ADR-002-trusted-wps-write.md` |
-| Page ↔ Worker | Session 属于页面；重启不重放写入 | `docs/adr/ADR-003-runtime-session-lifecycle.md` |
-| 核稿 ↔ 版式 | 无共享写事务；版式不调用模型 | `PROJECT.md` §2.3 |
-
-## 数据流
-
-**核稿 / 改字**
-
-```text
-WPS 原文 → 归一化 + fingerprint → DeepSeek → Schema → UI
-→ 用户接受 → 本地 Resolver 定位 → TextTransaction
-```
-
-**对话（M5）**
-
-```text
-正文 + 用户问题（+ 可选某条建议）→ DeepSeek 多轮 → 仅展示
-→ 若要改字，必须生成建议并走核稿 Accept
-```
-
-**版式（M7/M8）**
-
-```text
-WPS 版式属性（已验证 API）→ 本地 9704 规则 → 报告
-→ 用户确认某一白名单项 → 独立 format transaction → 复读
-```
-
-## 里程碑归属
-
-| 首次实现 | 模块 |
+| 路径 | 职责 |
 |---|---|
-| M0 | 工程、权限、目录 |
-| M1 | Domain、Schema、Normalizer、Resolver、Session |
-| M2 | WPS 只读、DocumentSession、侧栏 |
-| M3a | 本机 Gateway Spike（非安装前提） |
-| M3b | BYOK、DeepSeek、只读核稿 UI |
-| M4 | 文本 TextTransaction |
-| M4.5 | 加固与试用 |
-| M5 | 侧栏 AI 对话 |
-| M6 | Provider Registry（API Key + OAuth） |
-| M7 | 版式只读检查 |
-| M8 | 白名单版式写入 |
+| `entrypoints/` | WXT 入口和浏览器运行时接线 |
+| `src/document/` | 正文规范化、指纹和文档会话 |
+| `src/review/` | 跨域 Background 协调与消息协议 |
+| `src/review/core/` | 核稿、对话、本地定位、规则目录和文本事务 |
+| `src/review/gateway/` | Gateway DTO、上限、Schema、错误和客户端 |
+| `src/review/provider/` | 模型目录、Provider Profile/Store、API Adapter 和思考级别 |
+| `src/review/auth/` | Device Auth、OAuth、刷新和禁止重定向的请求封装 |
+| `src/layout/` | 版式模板、docx 指标解析、分类、比对和报告 |
+| `src/wps/` | frame 注册、读取协议和定向 one-shot 执行 |
+| `src/ui/` | 侧栏状态、布局和展示 |
+| `src/testing/review/` | 仅供自动化使用的 Gateway/核稿 Fake |
+| `src/testing/wps/` | 仅供自动化使用的 WPS Fake |
+| `tests/review/{core,gateway,provider,auth}/` | 与 Review 源码分域对应的测试 |
+| `experiments/local-gateway/` | M3a 本机 Gateway Spike；不属于正式扩展路径 |
+| `experiments/wps-probe/` | OA/WPS 探针；不属于正式扩展路径 |
 
-未来模块不得提前实现；改变边界时先更新 ADR。
+实验目录只由定向测试或人工诊断使用，正式产品不得依赖。Review 根目录不再放置单一子域的实现；跨域依赖应指向明确子域，不新增 barrel 或兼容转发。
+
+## 稳定依赖方向
+
+- UI/入口负责用户意图和展示，不直接授权模型位置或 WPS Range；
+- Review/Chat 只调用 Registry 当前模型，不包含厂家业务分支；
+- Catalog 只描述能力，API Adapter 只负责协议，Auth Driver 只负责凭据；
+- Layout 不调用模型；模型层不读取 OA/WPS 会话标识；
+- WPS MAIN 只接受 Background 对唯一 frame 的一次性、白名单化操作；
+- Background 不持久化正文、对话、版式快照或写事务，也不在重启后重放写入；
+- 产品代码不依赖 `experiments/` 或 `src/testing/` Fake。
+
+## 模型数据流
+
+```text
+Model Catalog
+→ Provider Profile
+→ bound Credential
+→ API Adapter / Auth headers
+→ exact-origin permission check
+→ redirect:error POST
+→ unknown response / SSE parser
+→ Review Schema 或 bounded chat text
+```
+
+Profile 与凭据分离；Device pending 只在 `storage.session`，长期 token/key 只在 `storage.local`。Provider 失败不得静默换家。
+
+## WPS 数据流
+
+### 文本核稿与接受
+
+```text
+WPS 正文 → 本地快照/指纹 → 模型建议
+→ 用户接受 → 本地 Resolver → 写前复核
+→ 单 frame one-shot MAIN → 写后复读
+```
+
+### 版式检查与套用
+
+```text
+OA 同源已保存 docx → 内存解析 → GB/T 9704 报告
+用户点击套用 → 本地结构识别 → 单 frame one-shot MAIN
+→ 用户手动保存 → 再次读取已保存 docx 复核
+```
+
+文本与版式 transaction 相互独立；任何套用结果都不能直接替代保存后复核。

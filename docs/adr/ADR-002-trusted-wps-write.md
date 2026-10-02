@@ -1,23 +1,16 @@
 # ADR-002：可信 WPS 写入边界
 
-- **状态**：Accepted；M4 文本写入 Contract 见 `docs/contracts/M4-text-write.md`。版式写入不得复用本文的 Range 文本语义，须另立 Contract。
-- **何时读取**：MAIN world、WPS 写入、用户确认、Range 校验、恢复或 `uncertain`
+- **状态**：Accepted；文本写入见 `docs/contracts/M4-text-write.md`
+- **何时读取**：MAIN world、WPS 写入、用户确认、Range 校验、恢复、`uncertain`
 
 ## 信任边界
 
-- 页面和 MAIN world 不是写入授权来源。
-- Shadow DOM 只隔离样式，不自动证明用户意图。
-- 常驻页面接口不得包含 `REPLACE_RANGE`、`APPLY_FORMAT`、任意脚本执行或任意 WPS 方法转发。
-- 读取/定位命令仍需校验来源、参数、目标 frame 和响应大小。
+- 页面消息和 MAIN world 不是写入授权来源；
+- Accept 必须来自扩展 Shadow UI 的可信用户事件；合成 click 拒绝；
+- 常驻 MAIN reader 不包含写命令或任意 WPS 方法转发；
+- 写入使用 one-shot MAIN，只定向一个重新验证的 WPS frame，禁止 `allFrames`。
 
-## 用户授权
-
-1. Accept 来自扩展控制 UI 的可信用户事件和瞬时 user activation。
-2. 拒绝页面消息、`.click()`、`dispatchEvent()` 等合成触发。
-3. 一次性授权绑定 issueId、transactionId 和 DocumentSession，短 TTL、单次消费。
-4. 页面内确认无法通过遮挡/点击劫持测试时，最终确认迁移到 extension-owned UI。
-
-## Transaction
+## 文本 Transaction
 
 ```text
 prepared → applying → verified
@@ -26,22 +19,26 @@ prepared → applying → verified
                    ↘ uncertain
 ```
 
-写入必须：
+门禁分层：
 
-1. 只定向一个已校验 documentId；不支持时使用一个重新验证的 frameId + navigationEpoch。
-2. 禁止 `allFrames` 和自动重试。
-3. one-shot MAIN executor 内复核 session、request、fingerprint、Range、原文和上下文。
-4. 写后立即复读。
-5. 仅在当前 Range 仍等于预期 replacementText 时显式写回 originalText。
-6. 无法证明成功或安全恢复、frame reload、活动文档变化、返回丢失或恢复失败时进入 `uncertain`，锁死写入。
-7. 通用 Undo 不是一致性保证。
+1. Content Script：新鲜复读、session/fingerprint 校验、LocalResolver 唯一定位；
+2. Background：确认唯一批准 WPS frame，单 frame 注入；
+3. one-shot MAIN：Range 当前原文匹配才写；
+4. Isolated：写后全文复读；不能证明成功则受保护恢复或进入 `uncertain`。
 
-V1.0 只允许正文、同段、纯文本短片段、唯一定位、文档未变化、非只读/非锁定场景。GB/T 版式检查与写入属于 V1.3/V2.0，常驻 MAIN 仍不得增加 `APPLY_FORMAT`。
+恢复只在当前 Range 仍等于建议文本时写回原文。通用 Undo/Redo 不作为一致性保证。
 
-## PoC 限制
+V1.0 的同段纯文本短片段和唯一定位规则继续适用。2026-09-12用户明确授权受控跨段自动写入：按M4 §4.1仅开放短范围、普通结构、可确认一致格式的上下文，新增只读结构/格式检查，仍只有一次Text赋值。未知能力和复杂结构拒写。连续接受时，每条都重新复读和定位，不沿用旧 offset。
 
-当前探针空正文分支会写入 `test` 且不恢复原空正文，写测试还使用 `allFrames: true`。修正前不得再次运行可逆写测试，不得复用到正式代码。
+2026-09-11 用户授权的一键接受沿用上述单卡事务：一次真实点击仅授权当前固定可写集合，整批串行占用操作槽，各卡重新定位及写前后复核。失败、恢复、结果不明、正文或会话变化停止后续卡；取消不打断当前已派发事务的复核。不持久化/重放集合，不保存或整批回滚。详见 M4 第 6 节。
 
-## 后续 Contract
+## 实现边界与残余风险
 
-M4 前补齐 transaction Schema、ledger TTL、错误码、部分写入判定、审计事件和 `uncertain` 人工解锁流程。
+- 当前不持久化 transaction ledger；页面内 `writing/writeLocked` 串行和失败关闭是权威状态；
+- Background 重启/返回丢失不重放，页面按 `uncertain` 处理；
+- WPS `Range.Text` 在复杂段落可能影响局部格式，仍只承诺测试文档中的最小差异替换；
+- 探针空正文写 `test` 和 `allFrames` 可逆测试不得再运行或复制。
+
+## 版式写入
+
+GB/T 版式属于 M7/M8。不得复用文本 Range transaction 修改 PageSetup/ParagraphFormat；须另立 Contract，常驻 MAIN 仍不得增加 `APPLY_FORMAT`。

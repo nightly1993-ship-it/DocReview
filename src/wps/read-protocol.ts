@@ -49,6 +49,7 @@ export const WPS_READ_ERROR_CODES = [
   'invalid-message',
   'unknown',
   'capacity-exhausted',
+  'read-limit-exceeded',
 ] as const;
 export type WpsReadErrorCode = (typeof WPS_READ_ERROR_CODES)[number];
 

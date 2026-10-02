@@ -10,6 +10,19 @@ function localSource(): object {
 }
 
 describe('ReadAggregator', () => {
+  it.each(['read-limit-exceeded', 'capacity-exhausted'] as const)('preserves %s even when another branch returns text', (errorCode) => {
+    const aggregator = new ReadAggregator();
+    const a = localSource();
+    const b = localSource();
+    aggregator.start('req-1', 0, [
+      { source: a, instanceId: 'a', origin: OA_ORIGIN },
+      { source: b, instanceId: 'b', origin: WPS_ORIGIN },
+    ]);
+    aggregator.receive({ source: a, instanceId: 'a', origin: OA_ORIGIN, requestId: 'req-1', ok: true, text: '合成正文' });
+    aggregator.receive({ source: b, instanceId: 'b', origin: WPS_ORIGIN, requestId: 'req-1', ok: false, errorCode });
+    expect(aggregator.settleWhenComplete()).toEqual({ status: 'failed', errorCode });
+  });
+
   it('becomes ready when the only branch completes with a success', () => {
     const aggregator = new ReadAggregator();
     const self = localSource();

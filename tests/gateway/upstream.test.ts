@@ -3,12 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   UPSTREAM_MODEL,
   UPSTREAM_URL,
-} from '../../gateway/constants.mjs';
+} from '../../experiments/local-gateway/constants.mjs';
 import {
   createLiveUpstream,
   mockReviewResponse,
   type UpstreamTransport,
-} from '../../gateway/upstream.mjs';
+} from '../../experiments/local-gateway/upstream.mjs';
 
 describe('mockReviewResponse', () => {
   it('returns a deterministic Schema-valid response echoing requestId', () => {

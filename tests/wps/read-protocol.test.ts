@@ -216,11 +216,11 @@ describe('read-protocol: frame-read-result', () => {
     expect(parseFrameReadResult(message)).toEqual(message);
   });
 
-  it('accepts a capacity-exhausted failure result', () => {
+  it.each(['capacity-exhausted', 'read-limit-exceeded'] as const)('accepts a %s failure result', (code) => {
     const message = createFrameReadResultFail(
       'req-1',
       'frame-1',
-      'capacity-exhausted',
+      code,
     );
     expect(parseFrameReadResult(message)).toEqual(message);
   });
@@ -290,6 +290,7 @@ describe('read-protocol: final read-result', () => {
       'ambiguous-source',
       'document-changed',
       'capacity-exhausted',
+      'read-limit-exceeded',
     ] as const) {
       const message = createFinalReadResultFail('req-1', code);
       expect(parseFinalReadResult(message)).toEqual(message);

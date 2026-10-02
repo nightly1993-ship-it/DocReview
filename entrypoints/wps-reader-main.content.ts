@@ -23,11 +23,13 @@
 
 import { defineContentScript } from 'wxt/utils/define-content-script';
 import {
+  announceRetryDelayMs,
   announceTargetOrigins,
   departTargetOrigin,
   handleChildReadRequest,
   shouldAcceptAck,
   shouldAckAnnounce,
+  shouldAnnounceToTop,
 } from '../src/wps/announce-handshake';
 import {
   ReadAggregator,
@@ -60,8 +62,6 @@ import { readActiveDocumentText } from '../src/wps/wps-read';
 const QUIET_PERIOD_MS = 600;
 /** Deadline for every branch of a read once dispatched. */
 const READ_TIMEOUT_MS = 3000;
-/** Retry interval for a child's `frame-announce` until it is acked. */
-const ANNOUNCE_RETRY_MS = 250;
 
 export default defineContentScript({
   matches: ['http://192.168.1.2:8089/*', 'http://192.168.1.7:8089/*'],
@@ -110,7 +110,13 @@ export default defineContentScript({
       // pagehide therefore target that single exact origin only — never the
       // WPS origin — so the browser records no target-origin mismatch.
       let topOrigin: string | null = null;
+      let acked = false;
       let announceTimer: number | null = null;
+      let announceAttempt = 0;
+      // Only an OA top can ever ack. Under any other top (portal, WPS opened
+      // directly elsewhere) announcing would only log target-origin mismatches.
+      const announceAllowed =
+        top !== null && shouldAnnounceToTop(window.location.ancestorOrigins);
 
       const sendAnnounce = (): void => {
         for (const origin of announceTargetOrigins()) {
@@ -119,16 +125,38 @@ export default defineContentScript({
       };
       const stopAnnouncing = (): void => {
         if (announceTimer !== null) {
-          clearInterval(announceTimer);
+          clearTimeout(announceTimer);
           announceTimer = null;
         }
       };
-
-      if (top !== null) {
-        // Re-announce until acked so a child that runs before the top's
-        // listener is installed is never permanently lost from the registry.
+      const scheduleAnnounce = (): void => {
+        stopAnnouncing();
+        if (acked) return;
+        announceTimer = setTimeout(() => {
+          announceTimer = null;
+          if (acked) return;
+          sendAnnounce();
+          announceAttempt += 1;
+          scheduleAnnounce();
+        }, announceRetryDelayMs(announceAttempt));
+      };
+      /** (Re)start: announce now, fast window first, then back off. */
+      const restartAnnouncing = (): void => {
+        if (!announceAllowed || acked) return;
+        announceAttempt = 0;
         sendAnnounce();
-        announceTimer = setInterval(sendAnnounce, ANNOUNCE_RETRY_MS);
+        scheduleAnnounce();
+      };
+
+      if (announceAllowed) {
+        // Re-announce until acked so a child that runs before the top's
+        // listener is installed is not lost: ~10 s at 250 ms, then backing
+        // off to a slow steady cadence (hidden tabs are throttled further by
+        // the browser). Becoming visible restarts the fast window.
+        restartAnnouncing();
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden) restartAnnouncing();
+        });
         window.addEventListener('pagehide', () => {
           stopAnnouncing();
           postToTop(createFrameDepart(ownInstanceId), departTargetOrigin(topOrigin));
@@ -152,6 +180,7 @@ export default defineContentScript({
             return;
           }
           topOrigin = event.origin;
+          acked = true;
           stopAnnouncing();
           return;
         }
@@ -336,7 +365,7 @@ export default defineContentScript({
       hasReadySnapshot = false;
       if (record === 'capacity-exhausted') {
         activeRequestId = null;
-        postToSelf(createFinalReadResultFail(requestId, 'capacity-exhausted'));
+        postToSelf(createFinalReadResultFail(requestId, 'read-limit-exceeded'));
         return;
       }
       // Bounded registration quiet period before freezing the snapshot, so

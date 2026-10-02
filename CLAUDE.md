@@ -1,0 +1,9 @@
+@AGENTS.md
+
+## Claude 专用接入（2026-10-02）
+
+- 项目规则以 `AGENTS.md` 为准；其中 Pi 子代理型号、Codex `load_workspace_dependencies` 只适用于对应客户端，Claude 不照搬。
+- 官方技能通过 `.claude/skills/` 软链接复用 `.agents/skills/` 同一份内容（`chrome-extensions`、`modern-web-guidance`），不重复安装、不分叉修改。
+- `.mcp.json` 注册项目级 `chrome-devtools` MCP（与 Codex 相同固定版本和隐私参数）。首次使用需在 Claude Code 中批准项目 MCP；浏览器端在 `chrome://inspect/#remote-debugging` 开启远程调试并在 Chrome 提示中允许。
+- Claude 桌面版经 `.claude/chrome-devtools-mcp.sh` → `chrome-devtools-mcp-launcher.mjs` 启动 DevTools MCP；本地 MCP 不继承 Claude 权限，读 Chrome 端口文件依赖 node 的完全磁盘访问权限，失效时自动改用独立调试 Chrome。
+- 连接、验证、排障见 `docs/references/chrome-development-tools.md`。

@@ -40,7 +40,7 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 
 ### 错误枚举 `WpsReadErrorCode`
 
-`no-wps-api` | `api-unsupported` | `not-string` | `text-too-large` | `invalid-message` | `unknown` | `capacity-exhausted`
+`no-wps-api` | `api-unsupported` | `not-string` | `text-too-large` | `invalid-message` | `unknown` | `capacity-exhausted` | `read-limit-exceeded`
 
 ### 聚合错误枚举 `ReadOutcomeErrorCode`
 
@@ -75,7 +75,7 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 ### 登记与生命周期（`src/wps/frame-registry.ts`）
 
 - 每个批准源 MAIN frame 启动后生成安全 `frameInstanceId`，直接向 `window.top` 发送 `frame-announce`。顶层始终是 OA 顶层页，其 origin 固定为 `OA_TOP_ORIGIN = 'http://192.168.1.2:8089'`（Isolated 侧栏只在该 origin 运行，WPS 编辑器是子 frame），因此 `frame-announce` 只向这一个精确 `targetOrigin` 发送，**不做逐批准 origin 探测**，浏览器不会对不匹配 targetOrigin 记录错误。
-- **announce 握手（防漏登记）**：子 frame 以有界间隔（`ANNOUNCE_RETRY_MS = 250`）重发 `frame-announce`，直到收到来自 `window.top`、批准 origin、匹配自身 `frameInstanceId` 的 `frame-ack`，或 `pagehide`。顶层只在 registry 返回 `registered`/`replaced`/`duplicate` 时向该 `WindowProxy` 的精确 `event.origin` 回 `frame-ack`；`rejected-capacity`/`rejected-unapproved` 一律不回 ack（被拒绝的 frame 不会被告知登记成功）。
+- **announce 握手（防漏登记）**：子 frame 先用 `location.ancestorOrigins` 末项判断顶层源（`shouldAnnounceToTop`）：已知且不是 `OA_TOP_ORIGIN` 时不发 announce/depart（无 OA 注册表可回 ack，避免 targetOrigin 不匹配错误）；无法获知时照常发送。允许发送时立即 announce，然后按 `announceRetryDelayMs` 重发：前约 10 秒每 `ANNOUNCE_RETRY_MS = 250` ms（覆盖顶层延迟初始化），之后翻倍退避到 `ANNOUNCE_RETRY_MAX_MS = 4000` ms 稳定慢速，不永久停止；页面重新可见时重启快速窗口。直到收到来自 `window.top`、批准 origin、匹配自身 `frameInstanceId` 的 `frame-ack`，或 `pagehide`。（2026-10-02 安全与稳定加固 ④）顶层只在 registry 返回 `registered`/`replaced`/`duplicate` 时向该 `WindowProxy` 的精确 `event.origin` 回 `frame-ack`；`rejected-capacity`/`rejected-unapproved` 一律不回 ack（被拒绝的 frame 不会被告知登记成功）。
 - `pagehide` 时发送 `frame-depart`，回发目标为 `departTargetOrigin(topOrigin)`：已捕获 ack 的 `topOrigin` 时用该精确 origin，否则用固定 `OA_TOP_ORIGIN`；同样只发一个精确 origin，不做探测。
 - 顶层 `FrameRegistry` 以 `WindowProxy` 为键、固定容量 `MAX_REGISTRY_FRAMES = 64`（真实页面约 22 frame，留有裕量）：
   - 新 source → `registered`，epoch+1；
@@ -88,13 +88,14 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 
 ### 每帧 request-id 账本（`src/wps/request-ledger.ts`）
 
-- 每个 frame/page lifetime 维护固定容量 `MAX_TRACKED_REQUEST_IDS = 32` 的已见 `requestId` 集合。
-- 容量满后拒绝新增（`capacity-exhausted`），**不得淘汰**；旧 id 重放永远 `duplicate`（不重新读取、不重新转发）。
+- 每个 frame/page lifetime 维护固定容量 `MAX_TRACKED_REQUEST_IDS = 4096` 的已见 `requestId` 集合。
+- 容量包含首次读取、定位复读及写前/写后复核。原 M2 只读预算 32 不适合连续核稿，调整为 4096；保持有限内存与全部已见 id 的终身重放拦截。
+- 容量满后账本内部仍返回 `capacity-exhausted`，顶层/子帧将其映射为专用 `read-limit-exceeded`；**不得淘汰**；旧 id 重放永远 `duplicate`（不重新读取、不重新转发）。registry 的 64 frame 上限与永久锁死不变，继续报告 `capacity-exhausted`。
 
 ### 读取流程（顶层 MAIN 编排）
 
 1. Isolated 生成 `requestId`，自投 `read-request`（精确 `targetOrigin = OA origin`）。
-2. 顶层 MAIN 校验来源（`event.source === window`、`event.origin === ownOrigin`）、在账本记录 `requestId`（重复拒绝；满则最终 `capacity-exhausted`）。
+2. 顶层 MAIN 校验来源（`event.source === window`、`event.origin === ownOrigin`）、在账本记录 `requestId`（重复拒绝；满则最终 `read-limit-exceeded`）。
 3. 等待有界 registration quiet period（`QUIET_PERIOD_MS = 600`），期间迟到 announce 被吸收进快照。
 4. 冻结 `registryEpoch` 与 registry 快照；本地顶层 frame 作为本地分支直接读取。
 5. 向快照中每个非本地 frame 的 `WindowProxy` 用其记录的精确 origin 发送 `frame-read-request`（绑定 `requestId`、该 frame 的 `frameInstanceId`、`maxTextLength`）。
@@ -113,7 +114,8 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 | 0 个成功但有失败 | `failed(首个失败 errorCode)` |
 | deadline 有分支未完成 | `failed(timeout)` |
 | 读中 registry epoch 变化 | `failed(document-changed)` |
-| 账本/registry 容量满 | `failed(capacity-exhausted)` |
+| 任一账本容量满（优先于其他 frame 的成功结果） | `failed(read-limit-exceeded)` |
+| registry 容量满 | `failed(capacity-exhausted)` |
 
 未通过 source/origin/instance/`requestId`/形状绑定、重复、迟到或请求已结束后的结果一律丢弃。**不得声称“所有伪造均可识别或丢弃”**：allowlisted 页面在持有当前 `requestId` 时可伪造同形状成功结果，这是已接受的 M2 只读残余风险（见 §1）；伪造正文只能影响本地只读快照展示，无法触发任何写入或网络行为。
 
@@ -175,4 +177,16 @@ interface DocumentSessionSnapshot {
 - 多模型、长文分段、表格/分页解析、版式能力；
 - 新增依赖、权限、host permission、`web_accessible_resources`、`<all_urls>`；
 - 同 frame SPA 切文档、renderer 崩溃（无 pagehide）、静默跨源跳转的绝对检测；
-- `probe-extension/` 的“可逆替换测试”及其写入逻辑。
+- `experiments/wps-probe/` 的“可逆替换测试”及其写入逻辑。
+
+2.1.5 UI 将读取账本容量与编辑器登记容量分开说明，定位与写前复读也展示同一容量原因；不因容量失败清空账本、跳过复核或自动刷新公文页。
+
+
+## 2.1.30 已核对构建的修订稳定读取
+
+当前四个宿主资源名精确匹配时（见 `src/wps/revision-stable-read.ts`），在公开 `Content.Text` 后执行只读核对。实测公开全文依赖final.specHidden缓存，缓存由glyph排版的load/updateHidden逐页更新，未排版时可能含删除修订。
+
+- 公共全文必须与同宿主当前specHidden读取完全一致，原始主文档长度与文本相符；完整字符段连续覆盖主文档，受长度和数量上限保护。
+- 使用宿主viewSettings.utils.isRevisionHiddenChp判断应隐藏修订，结合既有隐藏区间，在本地字符串上取区间并集；没有关键词过滤、视图修改、修订接受/删除或宿主缓存更新。
+- 匹配构建但快照/元数据不一致失败关闭；未知构建维持既有公开API路径，不继承当前修复验收。
+- 处理仅改变读入快照；M4原始指纹、唯一定位、Range复核和写后验证继续，不增加修订区域自动写入能力，不对隐藏修订做猜测坐标补偿。

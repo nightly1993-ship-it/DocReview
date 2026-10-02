@@ -4,6 +4,7 @@
 - **状态**：与 M3a 代码实现同步
 - **依据**：`docs/adr/ADR-001-model-gateway.md`、`docs/adr/ADR-003-runtime-session-lifecycle.md`、`docs/contracts/M1-review.md`
 - **代码级范围**：本机 Gateway HTTP、认证、硬上限、限流、日志字段、错误码、扩展侧 `ModelGatewayClient` 与注入 transport。不定义产品 UI、ReviewSession 取消或 WPS 写入。
+- **实验实现**：`experiments/local-gateway/`；不是正式扩展的安装前提或运行依赖。
 
 M1 已冻结四字段 DTO 与 unknown 响应 Schema。本文只冻结传输与门禁；不得放宽 M1 Schema。
 

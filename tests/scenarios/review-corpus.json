@@ -1,0 +1,280 @@
+[
+  {
+    "id": "R01",
+    "purpose": "落款插入占位不能命中标题空格",
+    "rawText": "标题 空格\r特此通知。\r2026年8月 日",
+    "issues": [
+      {
+        "ruleId": "number-format",
+        "originalText": "2026年8月 日",
+        "suggestedText": "2026年8月×日",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "标题 空格\r特此通知。\r2026年8月×日",
+    "manual": {}
+  },
+  {
+    "id": "R02",
+    "purpose": "跨类别乱序、同段合并、长度变化后再修改日期",
+    "rawText": "现将有关事顶通知如下,请遵照执行。\r2026年8月 日",
+    "issues": [
+      {
+        "ruleId": "number-format",
+        "originalText": "2026年8月 日",
+        "suggestedText": "2026年8月×日",
+        "explanation": "合成回归建议"
+      },
+      {
+        "ruleId": "punctuation-standard",
+        "originalText": "如下,请",
+        "suggestedText": "如下，请",
+        "explanation": "合成回归建议"
+      },
+      {
+        "ruleId": "typo-correction",
+        "originalText": "有关事顶",
+        "suggestedText": "事项",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      2,
+      0
+    ],
+    "expectedText": "现将事项通知如下，请遵照执行。\r2026年8月×日",
+    "manual": {}
+  },
+  {
+    "id": "R03",
+    "purpose": "多余空格删除保留邻文",
+    "rawText": "特此 通知。",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "特此 通知。",
+        "suggestedText": "特此通知。",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "特此通知。",
+    "manual": {}
+  },
+  {
+    "id": "R04",
+    "purpose": "仅空白不能定位或写入",
+    "rawText": "甲\r\r乙",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "\n\n",
+        "suggestedText": "",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "甲\r\r乙",
+    "manual": {
+      "0": "缺少可定位的文字上下文"
+    }
+  },
+  {
+    "id": "R05",
+    "purpose": "跨段摘录中间标题补号须核对自动编号",
+    "rawText": "前项工作。\r设计服务\r包括工程招标",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "前项工作。\n设计服务\n包括工程招标",
+        "suggestedText": "前项工作。\n（2）设计服务\n包括工程招标",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "前项工作。\r设计服务\r包括工程招标",
+    "manual": {
+      "0": "新增段首序号"
+    }
+  },
+  {
+    "id": "R06",
+    "purpose": "AI 少摘一个空行应说明空白差异",
+    "rawText": "前项工作。\r\r设计服务\r包括工程招标",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "前项工作。\n设计服务\n包括工程招标",
+        "suggestedText": "前项工作。\n（2）设计服务\n包括工程招标",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "前项工作。\r\r设计服务\r包括工程招标",
+    "manual": {
+      "0": "忽略空白后有 1 处相似文本"
+    }
+  },
+  {
+    "id": "R07",
+    "purpose": "重复标题报告精确匹配次数",
+    "rawText": "设计服务\r正文甲\r设计服务\r正文乙",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "设计服务",
+        "suggestedText": "（2）设计服务",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "设计服务\r正文甲\r设计服务\r正文乙",
+    "manual": {
+      "0": "匹配到 2 处"
+    }
+  },
+  {
+    "id": "R08",
+    "purpose": "原文不存在报告零匹配",
+    "rawText": "核对实际文字。",
+    "issues": [
+      {
+        "ruleId": "typo-correction",
+        "originalText": "模型改写的句子",
+        "suggestedText": "修订句子",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "核对实际文字。",
+    "manual": {
+      "0": "[source-not-found]"
+    }
+  },
+  {
+    "id": "R09",
+    "purpose": "短范围段落合并通过结构与格式复核后可写入",
+    "rawText": "采购方式\r根据有关办法",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "采购方式\n根据有关办法",
+        "suggestedText": "采购方式：根据有关办法",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "采购方式：根据有关办法",
+    "manual": {}
+  },
+  {
+    "id": "R10",
+    "purpose": "冲突不择一覆盖",
+    "rawText": "应当办理。",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "应当",
+        "suggestedText": "必须",
+        "explanation": "合成回归建议"
+      },
+      {
+        "ruleId": "redundant-word",
+        "originalText": "应当",
+        "suggestedText": "可以",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "应当办理。",
+    "manual": {
+      "0": "冲突"
+    }
+  },
+  {
+    "id": "R11",
+    "purpose": "重复标题唯一上下文可定位但补号仍须核对编号",
+    "rawText": "相关背景\r第一段正文。\r相关背景\r第二段正文。",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "相关背景\n第二段正文。",
+        "suggestedText": "一、相关背景\n第二段正文。",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "相关背景\r第一段正文。\r相关背景\r第二段正文。",
+    "manual": {
+      "0": "新增段首序号"
+    }
+  },
+  {
+    "id": "R12",
+    "purpose": "单元格边界不合并修改",
+    "rawText": "单元甲\u0007单元乙",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "单元甲\u0007单元乙",
+        "suggestedText": "单元甲单元乙",
+        "explanation": "合成回归建议"
+      }
+    ],
+    "expectedOrder": [
+      0
+    ],
+    "expectedText": "单元甲\u0007单元乙",
+    "manual": {
+      "0": "段落边界"
+    }
+  },
+  {
+    "id": "R13",
+    "purpose": "编号未知时疑似漏号保留手动卡，普通文字仍可接受",
+    "rawText": "合规原则：依法办理。\r（二）真实原则：准确记录。\r请处理事顶。",
+    "issues": [
+      {
+        "ruleId": "official-format",
+        "originalText": "合规原则：依法办理。",
+        "suggestedText": "（一）合规原则：依法办理。",
+        "explanation": "同组后项从第二项开始，首项疑似缺号，核对自动编号。"
+      },
+      {
+        "ruleId": "typo-correction",
+        "originalText": "事顶",
+        "suggestedText": "事项",
+        "explanation": "合成笔误"
+      }
+    ],
+    "expectedOrder": [
+      0,
+      1
+    ],
+    "expectedText": "合规原则：依法办理。\r（二）真实原则：准确记录。\r请处理事项。",
+    "manual": {
+      "0": "无法确认"
+    }
+  }
+]
