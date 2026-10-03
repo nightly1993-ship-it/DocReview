@@ -187,8 +187,21 @@ describe('numbering and pagination diagnostics', () => {
       getPageMargin: () => ({ top: 2097, bottom: 1984, left: 1587, right: 1474 }) });
     const second = { ...section, getPageWidth: () => 20000 };
     doc.sections.getSection = ((pos: number) => pos > 0 ? second : section) as typeof doc.sections.getSection;
-    expect((await finding('sections'))?.observed).toContain('节2；不符1节');
+    // The non-conforming section's values are shown, not the first section's.
+    expect((await finding('sections'))?.observed).toBe('节2；不符1节；无法确认0节；第2节352.8×297毫米，上37、下35、左28、右26毫米');
     expect((await finding('sections'))?.status).toBe('mismatch');
+  });
+  it('reports the current page setup values of a conforming document', async () => {
+    const { section } = setup();
+    Object.assign(section, { getPageWidth: () => 11906, getPageHeight: () => 16838,
+      getPageMargin: () => ({ top: 2097, bottom: 1984, left: 1587, right: 1474 }) });
+    expect(await finding('sections')).toMatchObject({ status: 'match',
+      observed: '节1；不符0节；无法确认0节；第1节210×297毫米，上37、下35、左28、右26毫米' });
+  });
+  it('shows no values for a section whose page setup cannot be read', async () => {
+    const { section } = setup();
+    Object.assign(section, { getPageWidth: () => 11906, getPageHeight: () => undefined });
+    expect(await finding('sections')).toMatchObject({ status: 'unchecked', observed: '节1；不符0节；无法确认1节' });
   });
   it('rejects formatting changes interleaved with a cooperative yield', async () => {
     const { ps } = setup();

@@ -665,6 +665,14 @@ export function mergeDocxParagraphMetrics(
   };
 }
 
+/** Applies a whole parsed saved docx: paragraph metrics and, when present, its last-section page setup. */
+export function mergeSavedDocx(
+  report: LayoutReport,
+  docx: { paragraphs: readonly (ParagraphMetrics & { inTable?: boolean })[]; truncated: boolean; page?: LayoutValues },
+): LayoutReport {
+  return mergeDocxParagraphMetrics(report, docx.paragraphs, docx.truncated, docx.page);
+}
+
 /** Marks all docx-backed style cards unchecked without exposing a file id. */
 export function markDocxUnavailable(
   report: LayoutReport,

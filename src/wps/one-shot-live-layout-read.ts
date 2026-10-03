@@ -316,16 +316,25 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     const grid = call(firstSection, 'getGridHeight'), columns = call(firstSection, 'getColumnsCount');
     items.push(item('pagination', '网格与分页', '检查空段段距、分页设置和排版稳定性',
       `节${sections.size}；页${integer(pages) ? pages : '未知'}/稳定${integer(stable) ? stable : '未知'}；栏${integer(columns) ? columns : '未知'}；首节网格${num(grid) ? grid / 20 + '磅' : '未知'}；空段非零段距${blankSpacing}`));
-    let sectionBad = 0, sectionUnknown = 0;
+    let sectionBad = 0, sectionUnknown = 0, sectionIndex = 0;
+    // Values of one section for display: the first non-conforming one, else the first.
+    let shownSection = '', shownBad = false;
     for (const section of sections) {
+      sectionIndex++;
       const margin = call(section, 'getPageMargin');
       const checks = [[call(section, 'getPageWidth'), 210], [call(section, 'getPageHeight'), 297],
         [get(margin, 'top'), 37], [get(margin, 'bottom'), 35], [get(margin, 'left'), 28], [get(margin, 'right'), 26]];
-      if (checks.some(([v]) => !num(v))) sectionUnknown++;
-      else if (checks.some(([v, target]) => Math.abs((v as number) * 25.4 / 1440 - (target as number)) > 1)) sectionBad++;
+      if (checks.some(([v]) => !num(v))) { sectionUnknown++; continue; }
+      const mm = checks.map(([v]) => Math.round((v as number) * 25.4 / 1440 * 10) / 10);
+      const bad = checks.some(([v, target]) => Math.abs((v as number) * 25.4 / 1440 - (target as number)) > 1);
+      if (bad) sectionBad++;
+      if (mm.every(value => value >= 0 && value < 10000) && (!shownSection || (bad && !shownBad))) {
+        shownSection = `；第${sectionIndex}节${mm[0]}×${mm[1]}毫米，上${mm[2]}、下${mm[3]}、左${mm[4]}、右${mm[5]}毫米`;
+        shownBad = bad;
+      }
     }
     items.push(item('sections', '各节纸张与页边距', 'A4；上37、下35、左28、右26毫米，允许1毫米误差',
-      `节${sections.size}；不符${sectionBad}节；无法确认${sectionUnknown}节`, sectionBad ? 'mismatch' : !sections.size || sectionUnknown ? 'unchecked' : 'match'));
+      `节${sections.size}；不符${sectionBad}节；无法确认${sectionUnknown}节${shownSection}`, sectionBad ? 'mismatch' : !sections.size || sectionUnknown ? 'unchecked' : 'match'));
     items.push(item('keep', '段落分页属性', '结合版面核对标题与下文、段内分页', `与下段同页${keepNext}段；段中不分页${keepLines}段；段前分页${pageBreaks}段；这些设置不自动判错`));
     const nativeApi = get(data, 'api');
     const idle = call(nativeApi, 'isWholeIdle'), queries = call(nativeApi, 'hasQueryCommands'), updating = get(typo, 'isupdating');

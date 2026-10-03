@@ -70,7 +70,7 @@ import {
 } from '../src/review/messages';
 import {
   markDocxUnavailable,
-  mergeDocxParagraphMetrics,
+  mergeSavedDocx,
   type LayoutReport,
 } from '../src/layout/report';
 import {
@@ -678,11 +678,9 @@ export default defineContentScript({
           layoutReport = markDocxUnavailable(parsed, docx.error);
           return;
         }
-        layoutReport = mergeDocxParagraphMetrics(
-          parsed,
-          docx.paragraphs,
-          docx.truncated,
-        );
+        // Includes paper size and margins of the saved file's last section
+        // (ADR-004); the public PageSetup bridge is only the fallback.
+        layoutReport = mergeSavedDocx(parsed, docx);
       } catch {
         if (isCurrentDocument(documentGeneration, documentSession)) {
           layoutError = '格式检查失败，请检查网络后重试。';

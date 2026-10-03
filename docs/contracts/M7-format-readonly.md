@@ -103,11 +103,11 @@ status: match | mismatch | unchecked
 2. 使用当前 OA 页同源 `GET /weaver/weaver.file.FileDownload?fileid=`，`credentials: include`、`redirect: error`；10 秒超时、响应 ≤2MB、PK 魔数守卫（不得把 `f=` 当作下载参数）。
 3. 内存解析 `word/document.xml`：最多 400 个 ZIP 条目、正文 XML ≤1000000 字符、最多 10000 段（引擎安全上限）；只读取 `w:body` 内段落，文本只取前缀 24 字符供本地分类，正文不进入报告/模型；最后一节 `sectPr` 的 `pgSz`/`pgMar` 供纸张/页边（twips）。
 4. method 0 直接读取，method 8 使用 `DecompressionStream('deflate-raw')`；其他压缩方式、`.doc`/OLE2、坏包、缺正文、超时、超限均失败关闭。
-5. docx 检查项（含纸张/页边，若 `sectPr` 可读）属于已保存来源；WPS PageSetup 只读仅作兑底。侧栏展示（2.1.47 起）：有当前编辑器实时结果时以其为准，已保存来源的同类项不重复列出，仅当当前内容已符合而已保存版本仍有不符合项时，给出一句保存并刷新后复查的提示及可展开的问题列表；没有实时结果时按已保存来源展示并注明“未保存的修改不在其中”。报告对象与判定不因展示合并而改变。通道失败或任一必需属性没有可判定证据时，相应整体项保持 `unchecked`；已观测到的明确不匹配仍为 `mismatch`。原因只使用有限码（fileid-not-found、not-docx、timeout、too-large、network、archive-invalid 等），不伪造符合。
+5. docx 检查项（含纸张/页边，若 `sectPr` 可读）属于已保存来源；WPS PageSetup 只读仅作兑底。侧栏展示（2.1.47 起）：有当前编辑器实时结果时以其为准，已保存来源的同类项不重复列出，仅当当前内容已符合而已保存版本仍有不符合项时，给出一句保存并刷新后复查的提示及可展开的问题列表；没有实时结果时按已保存来源展示并注明“未保存的修改不在其中”。纸张与页边距（2.1.49 起）：有实时结果时按实时逐节读数（各节宽高与四边，1 毫米容差）判定，结论明确时不受公开 PageSetup 读取失败影响，并显示首个不符合节（无则首节）的毫米读数；逐节读数无法确认时才采用当前编辑器 PageSetup 的完整读数，已保存 `sectPr` 只用于已保存来源展示和“当前已符合、已保存版本不符合”的保存提示。报告对象与判定不因展示合并而改变。通道失败或任一必需属性没有可判定证据时，相应整体项保持 `unchecked`；已观测到的明确不匹配仍为 `mismatch`。原因只使用有限码（fileid-not-found、not-docx、timeout、too-large、network、archive-invalid 等），不伪造符合。
 
 ## 9. 不保证
 
-- 当前 OA/WPS 的 PageSetup 可读或单位稳定（PoC 未验证）。
+- 当前 OA/WPS 的 PageSetup 可读或单位稳定：2026-10-03 当前部署的公开 PageSetup 属性读取均抛错（见 `docs/evidence/poc.md`），纸张与页边距以实时逐节读数和已保存 `sectPr` 为准。
 - 页边距读值等于印刷成品白边。
 - 已保存 docx 不包含编辑器中尚未保存的改动。
 - M8 白名单写入。

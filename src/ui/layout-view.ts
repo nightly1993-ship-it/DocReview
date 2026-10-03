@@ -147,7 +147,17 @@ const parseFontResources = (observed: string | null) =>
   parseFixed(/^字体(\d+)种：就绪(\d+)，错误(\d+)，未知(\d+)，疑似替代(\d+)$/u,
     ['fonts', 'ready', 'failed', 'unknown', 'fallback'], observed);
 const parseSections = (observed: string | null) =>
-  parseFixed(/^节(\d+)；不符(\d+)节；无法确认(\d+)节$/u, ['sections', 'bad', 'unknown'], observed);
+  parseFixed(/^节(\d+)；不符(\d+)节；无法确认(\d+)节(?:；第\d+节.*)?$/u, ['sections', 'bad', 'unknown'], observed);
+
+/** Values of the section the live reader chose to show, as a plain line; null when absent or unexpected. */
+function liveSectionValues(observed: string | null, sections: number): string | null {
+  const mm = '(\\d{1,4}(?:\\.\\d)?)';
+  const match = new RegExp(`；第(\\d{1,6})节${mm}×${mm}毫米，上${mm}、下${mm}、左${mm}、右${mm}毫米$`, 'u').exec(observed ?? '');
+  if (match === null) return null;
+  const [, index, width, height, top, bottom, left, right] = match;
+  const values = `${width} × ${height} 毫米；上 ${top}、左 ${left}、下 ${bottom}、右 ${right} 毫米`;
+  return sections > 1 ? `第 ${index} 节：${values}` : values;
+}
 const parseKeep = (observed: string | null) =>
   parseFixed(/^与下段同页(\d+)段；段中不分页(\d+)段；段前分页(\d+)段；/u, ['keepNext', 'keepLines', 'pageBreakBefore'], observed);
 
@@ -290,36 +300,71 @@ function worstStatus(statuses: readonly LayoutFindingStatus[]): LayoutFindingSta
   return 'unchecked';
 }
 
-function buildPageItem(
-  paper: LayoutFinding | undefined,
-  page: LayoutFinding | undefined,
-  sections: LayoutFinding | undefined,
-): LayoutViewItem | null {
-  const parts = [paper, page].filter((item): item is LayoutFinding => item !== undefined);
-  if (parts.length === 0 && sections === undefined) return null;
-  const status = worstStatus([...parts, ...(sections === undefined ? [] : [sections])].map(item => item.status));
+/** Paper and margin cards (PageSetup or saved file), worst status first. */
+function buildPageCardsItem(parts: readonly LayoutFinding[]): LayoutViewItem | null {
+  if (parts.length === 0) return null;
+  const status = worstStatus(parts.map(item => item.status));
   const current = parts
     .map(item => item.observed)
     .filter((value): value is string => value !== null && value.length > 0)
     .map(plainMargins)
     .join('；');
-  const sectionCounts = sections === undefined ? null : parseSections(sections.observed);
-  let problem: string | null = null;
-  if (status === 'mismatch') {
-    const otherSections = sectionCounts !== null && sectionCounts.bad > 0 && parts.every(item => item.status !== 'mismatch');
-    problem = otherSections ? `有 ${sectionCounts.bad} 节的纸张或页边距不符合` : '与标准不一致';
-  } else if (status === 'unchecked') {
-    const unchecked = parts.find(item => item.status === 'unchecked');
-    problem = unchecked === undefined && sectionCounts !== null && sectionCounts.unknown > 0
-      ? `有 ${sectionCounts.unknown} 节的页面设置无法读取，请人工核对`
-      : unchecked?.reason === 'unit-unknown' ? '读数单位无法判断，请人工核对' : layoutReasonText(unchecked?.reason);
-  }
+  const unchecked = parts.find(item => item.status === 'unchecked');
   return {
     key: 'page',
     label: PAGE_LABEL,
     status,
-    problem,
+    problem: status === 'mismatch' ? '与标准不一致'
+      : status === 'unchecked'
+        ? unchecked?.reason === 'unit-unknown' ? '读数单位无法判断，请人工核对' : layoutReasonText(unchecked?.reason)
+        : null,
     current: current.length > 0 ? current : null,
+    expected: PAGE_EXPECTED,
+    rows: [],
+  };
+}
+
+/**
+ * The live reader checks every section of the current content, so a
+ * conclusive live result decides. The public PageSetup bridge throws on some
+ * deployments; that gap must not turn a confirmed result into "needs
+ * checking". Saved-file values never decide the live view.
+ */
+function buildLivePageItem(
+  paper: LayoutFinding | undefined,
+  page: LayoutFinding | undefined,
+  sections: LayoutFinding | undefined,
+): LayoutViewItem {
+  const counts = sections === undefined ? null : parseSections(sections.observed);
+  const current = sections === undefined ? null : liveSectionValues(sections.observed, counts?.sections ?? 0);
+  const conclusive = sections !== undefined && counts !== null && counts.sections > 0 && (
+    (sections.status === 'mismatch' && counts.bad > 0) ||
+    (sections.status === 'match' && counts.bad === 0 && counts.unknown === 0));
+  if (conclusive) {
+    return {
+      key: 'page',
+      label: PAGE_LABEL,
+      status: sections.status,
+      problem: sections.status === 'mismatch'
+        ? counts.sections > 1 ? `有 ${counts.bad} 节的纸张或页边距不符合` : '与标准不一致'
+        : null,
+      current,
+      expected: PAGE_EXPECTED,
+      rows: [],
+    };
+  }
+  // Not conclusive: a full current-editor PageSetup reading may still decide.
+  const editor = buildPageCardsItem([paper, page].filter((item): item is LayoutFinding =>
+    item !== undefined && item.source !== 'saved-docx'));
+  if (editor !== null && editor.status !== 'unchecked') return editor;
+  return {
+    key: 'page',
+    label: PAGE_LABEL,
+    status: 'unchecked',
+    problem: counts !== null && counts.unknown > 0
+      ? `有 ${counts.unknown} 节的页面设置无法读取，请人工核对`
+      : '无法自动确认，请人工核对',
+    current,
     expected: PAGE_EXPECTED,
     rows: [],
   };
@@ -418,10 +463,11 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
   const liveAvailable = Object.keys(LIVE_FIELDS).some(id => liveById.has(id));
   const paper = report.items.find(item => item.id === 'paper');
   const page = report.items.find(item => item.id === 'page');
+  const pageCards = [paper, page].filter((item): item is LayoutFinding => item !== undefined);
   const truncatedNote = report.truncated === true ? '公文较长，只检查了前 10000 段。' : '';
 
   if (!liveAvailable) {
-    const pageItem = buildPageItem(paper, page, undefined);
+    const pageItem = buildPageCardsItem(pageCards);
     const grouped = group([
       ...(pageItem === null ? [] : [{ label: PAGE_LABEL, item: pageItem }]),
       ...savedEntries(report.items),
@@ -443,8 +489,7 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
     if (detail.anchor !== undefined && !anchors.has(detail.paragraph)) anchors.set(detail.paragraph, detail.anchor);
   }
   const entries: { label: string; item: LayoutViewItem | 'not-applicable' }[] = [];
-  const pageItem = buildPageItem(paper, page, liveById.get('live-sections'));
-  if (pageItem !== null) entries.push({ label: PAGE_LABEL, item: pageItem });
+  entries.push({ label: PAGE_LABEL, item: buildLivePageItem(paper, page, liveById.get('live-sections')) });
   for (const [id, field] of Object.entries(LIVE_FIELDS)) {
     const finding = liveById.get(id);
     if (finding !== undefined) entries.push({ label: field.label, item: buildLiveFieldItem(finding, field, anchors) });
@@ -474,7 +519,11 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
   }
   const grouped = group(entries);
 
-  const savedGrouped = group(savedEntries(report.items.filter(item => item.source === 'saved-docx')));
+  const savedPage = buildPageCardsItem(pageCards.filter(item => item.source === 'saved-docx'));
+  const savedGrouped = group([
+    ...(savedPage === null ? [] : [{ label: PAGE_LABEL, item: savedPage }]),
+    ...savedEntries(report.items.filter(item => item.source === 'saved-docx')),
+  ]);
   const savedChecked = savedGrouped.problems.length + savedGrouped.passed.length > 0;
   // Only the difference that changes what the user should do is shown: the
   // current content passes but the saved file does not, so it must be saved.

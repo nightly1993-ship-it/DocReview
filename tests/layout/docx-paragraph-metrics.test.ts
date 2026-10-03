@@ -7,6 +7,7 @@ import {
 import {
   parseDocxParagraphMetrics,
 } from '../../src/layout/docx-paragraph-metrics';
+import { buildLayoutReport, mergeSavedDocx } from '../../src/layout/report';
 
 
 describe('parseDocxParagraphMetrics', () => {
@@ -262,6 +263,21 @@ describe('parseDocxParagraphMetrics', () => {
         leftMargin: 1587,
       },
     });
+  });
+
+  it('carries the saved page setup into the report when PageSetup cannot be read', async () => {
+    const xml =
+      '<w:document><w:body>' +
+      '<w:p><w:r><w:t>普通正文</w:t></w:r></w:p>' +
+      '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>' +
+      '<w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"/>' +
+      '</w:sectPr></w:body></w:document>';
+    const docx = await parseDocxParagraphMetrics(buildDocxZip([{ name: 'word/document.xml', content: xml }]));
+    if ('error' in docx) throw new Error(docx.error);
+    // A deployment whose PageSetup properties throw yields no values at all.
+    const merged = mergeSavedDocx(buildLayoutReport({}), docx);
+    expect(merged.items.find(item => item.id === 'paper')).toMatchObject({ status: 'match', source: 'saved-docx' });
+    expect(merged.items.find(item => item.id === 'page')).toMatchObject({ status: 'match', source: 'saved-docx' });
   });
 
   it('prefers the last sectPr when a paragraph also carries one', async () => {

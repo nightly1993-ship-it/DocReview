@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { LayoutFinding, LayoutReport } from '../../src/layout/report';
+import { buildLayoutReport, type LayoutFinding, type LayoutReport } from '../../src/layout/report';
 import { buildLayoutView, layoutDiagnostics } from '../../src/ui/layout-view';
 
 const base = { templateVersion: 'GB/T 9704-2012', unit: 'mm' as const };
@@ -90,6 +90,48 @@ describe('layout view: live results are primary, saved duplicates are merged', (
     const view = buildLayoutView({ ...report, items });
     expect(view.problems.map(item => [item.label, item.problem])).toEqual([['字体显示', '有 1 种字体未能加载，显示的字形可能被替换']]);
     expect(view.uncertain.map(item => [item.label, item.problem])).toEqual([['自动编号', '疑似跳号 2 处，1 段编号层级无法识别，请人工核对']]);
+  });
+});
+
+describe('layout view: paper and margins', () => {
+  // What a deployment whose PageSetup properties throw produces (2026-10-03).
+  const unreadable = buildLayoutReport({}).items.filter(item => item.id === 'paper' || item.id === 'page');
+  const conforming = '节1；不符0节；无法确认0节；第1节210×297毫米，上37、下35、左28、右26毫米';
+  const report = (sections: LayoutFinding, cards: readonly LayoutFinding[]): LayoutReport => ({ ...base, items: [
+    live('size', 'match', '符合12段；不符0段；无法确认0段；表格跳过3段'), sections, ...liveTechnical, ...cards,
+  ] });
+  const pageOf = (view: ReturnType<typeof buildLayoutView>) =>
+    [...view.problems, ...view.uncertain, ...view.passed].find(item => item.label === '纸张与页边距');
+
+  it('decides from the live section check when PageSetup cannot be read', () => {
+    const view = buildLayoutView(report(live('sections', 'match', conforming), unreadable));
+    expect(view.uncertain).toEqual([]);
+    expect(view.summary).toBe('已检查的项目均符合要求');
+    expect(pageOf(view)).toMatchObject({ status: 'match', problem: null, current: '210 × 297 毫米；上 37、左 28、下 35、右 26 毫米' });
+  });
+
+  it('names the non-conforming section and shows its values', () => {
+    const view = buildLayoutView(report(
+      live('sections', 'mismatch', '节2；不符1节；无法确认0节；第2节352.8×297毫米，上37、下35、左28、右26毫米'), unreadable));
+    expect(view.problems).toEqual([expect.objectContaining({ label: '纸张与页边距', problem: '有 1 节的纸张或页边距不符合',
+      current: '第 2 节：352.8 × 297 毫米；上 37、左 28、下 35、右 26 毫米' })]);
+  });
+
+  it('falls back to a full editor PageSetup reading but never to the saved file', () => {
+    const unknown = live('sections', 'unchecked', '节1；不符0节；无法确认1节');
+    expect(pageOf(buildLayoutView(report(unknown, [paper, page])))).toMatchObject({ status: 'match' });
+    const savedCards = [{ ...paper, source: 'saved-docx' as const }, { ...page, source: 'saved-docx' as const }];
+    expect(pageOf(buildLayoutView(report(unknown, savedCards)))).toMatchObject({
+      status: 'unchecked', problem: '有 1 节的页面设置无法读取，请人工核对' });
+    expect(pageOf(buildLayoutView(report(unknown, unreadable)))).toMatchObject({ status: 'unchecked' });
+  });
+
+  it('asks to save when only the saved file has different margins', () => {
+    const savedPage = { ...page, source: 'saved-docx' as const, status: 'mismatch' as const, observed: '天头 25.4 mm，订口 31.8 mm' };
+    const view = buildLayoutView(report(live('sections', 'match', conforming), [{ ...paper, source: 'saved-docx' }, savedPage]));
+    expect(view.problems).toEqual([]);
+    expect(view.savedComparison?.items.map(item => [item.label, item.current])).toEqual([
+      ['纸张与页边距', '210.0 × 297.0 毫米；上 25.4 毫米，左 31.8 毫米']]);
   });
 });
 

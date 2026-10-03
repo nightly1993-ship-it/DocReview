@@ -122,6 +122,10 @@ DocReview2.1.35现场42段，41段实际widow_control=true、公开PF.WidowContr
 
 原生 final 模型可读：段落属性含 basestyle{id,name}、line_spacing{rule,value}、段前后（含自动/行单位）、缩进（绝对值/字符数）、horizontal_align_mode、widow_control、keep_next、keep_lines、sup_line_num、list_id（-1）、list_level、nest_level（0）、para_type（0）及修订标记；字符属性含中西文字体、字号、加粗、倾斜、下划线、删除线、缩放、字距、颜色及修订标记（各字符段均带插入修订）。isRevisionHiddenMode() 为 true（最终状态视图）。2.1.48 据此在已核对构建上用原生只读模型执行跨段门禁与写后复核（M4 §4.1）。本次未写入、未改选区/视图/修订、未保存；真实合并、拆段、删空段写入及保存后的格式待用户在测试副本验收（`docs/tasks/current.md` 第6项），合成回归不代表真实通过。
 
+### 2026-10-03：公开 PageSetup 读取失败，原生逐节页面读数可用（2.1.48）
+
+用户截图显示格式检查把“纸张与页边距”列为需人工确认。代理从扩展页向 test 公文唯一 WPS frame 注入只读函数，只输出类型和数值：公开 `Sections.Count` 为 1，`Sections.Item(1).PageSetup` 与 `ActiveDocument.PageSetup` 均为对象，但 PageWidth/PageHeight/四边距六项读取全部抛错（2026-08-27 记录的可读状态在当前部署不再成立）。原生 `sections.getSection(0)` 读数为宽 11906、高 16838、上 2097、下 1984、左 1587、右 1474 twips，即 A4 与标准页边距（1 毫米容差内）。原因：2.1.47 起合并展示时，公开 PageSetup 的 api-unsupported 卡片把已符合的实时逐节结果降为“需确认”；另外内容脚本从未把已保存 docx 的 `sectPr` 读数传入报告。2.1.49 修正两处（M7 第 8 节第 5 项）。未写入、未改选区或页面设置、未保存。
+
 ## 尚未验证或不能保证
 
 - 多表、嵌套、多栏等特殊表格的适应宽度与表格段落跳过效果（当前部署普通单表测试副本已通过，见上文 2026-09-21 记录）；
