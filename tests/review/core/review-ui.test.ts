@@ -6,6 +6,7 @@ import { RuleCatalog } from '../../../src/review/core/rule-catalog';
 import {
   describeChatFailure,
   describeReviewFailure,
+  displayManualReason,
   displayReviewText,
   manualReviewReason,
   formatReviewFailure,
@@ -121,6 +122,11 @@ describe('plain-language failure text', () => {
     expect(describeChatFailure('anything-else')).toBe('对话失败，请稍后重试。');
     expect(formatWriteFailure('range-mismatch')).not.toMatch(/\[|range-mismatch/u);
     expect(formatWriteFailure(null)).toBe('修改失败，请重试。');
+  });
+
+  it('drops only a trailing source code from a manual note', () => {
+    expect(displayManualReason('原文匹配到 2 处，请手动核对。[source-ambiguous]')).toBe('原文匹配到 2 处，请手动核对。');
+    expect(displayManualReason('须核对[注]中的编号。')).toBe('须核对[注]中的编号。');
   });
 });
 

@@ -578,6 +578,18 @@
   margin-bottom: 14px;
 }
 
+/* Reminder without replacement text: one full-width quote, also on wide panels. */
+.docreview-comparison.docreview-comparison-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.docreview-comparison-note {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: #596579;
+}
+
 .docreview-issue-original,
 .docreview-issue-suggested {
   min-width: 0;

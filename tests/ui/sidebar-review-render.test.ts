@@ -106,6 +106,27 @@ describe('Sidebar review section (expanded)', () => {
     expect(html).not.toContain('点击定位到原文');
     expect(html).toContain('忽略');
   });
+  it('shows a reminder without replacement text once, as a note to check', () => {
+    const html = render({
+      status: 'ready', issues: [{ ...ISSUE, originalText: '五个园区产业用房', suggestedText: '五个园区产业用房',
+        explanation: '名称与上文不完全对应，请核实。' }],
+      rejectedCount: 0, accepted: [], ignored: [], message: null,
+    });
+    expect(html.match(/五个园区产业用房/gu)).toHaveLength(1);
+    expect(html).not.toContain('<span class="docreview-issue-label">修改建议</span>');
+    // Said once, next to the quote, not repeated as a manual note.
+    expect(html.match(/没有给出修改后的文字/gu)).toHaveLength(1);
+    expect(html).toContain('点击定位到原文');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>需手动处理<\/button>/u);
+  });
+  it('keeps trailing source codes out of the manual note', () => {
+    const html = render({
+      status: 'ready', issues: [{ ...ISSUE, manualReason: '核稿时这段原文曾唯一匹配，现在已找不到。请重新核稿或手动核对。[source-not-found]' }],
+      rejectedCount: 0, accepted: [], ignored: [], message: null,
+    });
+    expect(html).toContain('现在已找不到');
+    expect(html).not.toContain('source-not-found');
+  });
   it('allows locating nonblank manual cards while keeping Accept disabled', () => {
     const html = render({
       status: 'ready', issues: [{ ...ISSUE, originalText: '采购方式\n根据办法',

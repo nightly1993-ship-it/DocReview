@@ -30,6 +30,7 @@ import {
   describeIdleBlock,
   describeStale,
   manualReviewReason,
+  displayManualReason,
   revealReviewReason,
   IDLE_SIDEBAR_REVIEW,
   ignoredReviewIssues,
@@ -804,8 +805,9 @@ function ReviewResults({
                         <p className="docreview-issue-locate-hint">点击定位到原文</p>
                       )}
                     </button>
-                    {manualReason !== null && (
-                      <p className="docreview-issue-manual">{manualReason}</p>
+                    {/* A plain reminder is already explained next to its quote. */}
+                    {manualReason !== null && !(issue.originalText === issue.suggestedText && issue.manualReason === undefined) && (
+                      <p className="docreview-issue-manual">{displayManualReason(manualReason)}</p>
                     )}
                     {manualReason === null && issue.boundaryReview === true && (
                       <p className="docreview-note">这条修改涉及分段，接受前会先检查段落格式。</p>

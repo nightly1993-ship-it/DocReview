@@ -49,6 +49,19 @@ describe('follow verified edits only in unchanged suggestion context', () => {
     const next = refresh(card('😀说明\n结语', '😀说明\n新结语'), '😀说明', '😁说明');
     expect(next).toMatchObject({ originalText: '😁说明\n结语', suggestedText: '😁说明\n新结语' });
   });
+  it('keeps a reminder without replacement text out of the overlap refusal', () => {
+    // A verified edit crossing the start of the quote: nothing was going to be
+    // written for this card, so it must not claim an automatic accept stopped.
+    const next = refresh(card('甲乙丙丁', '甲乙丙丁'), '言甲', '语申', '前言甲乙丙丁');
+    expect(next.manualReason).not.toContain('同一修改范围');
+    expect(next.manualReason).toContain('现在已找不到');
+    expect(next.originalText).toBe('甲乙丙丁');
+  });
+  it('follows a verified edit inside a reminder quote', () => {
+    const next = refresh(card('甲乙乙丙', '甲乙乙丙'), '乙乙', '乙');
+    expect(next).toMatchObject({ originalText: '甲乙丙', suggestedText: '甲乙丙', contextRefreshCount: 1 });
+    expect(next.manualReason).toBeUndefined();
+  });
   it('does not mark an accepted original missing as a new manual issue', () => {
     const issue = card('原文', '新文', { candidateIndex: 0 });
     const next = refresh(issue, '原文', '新文');

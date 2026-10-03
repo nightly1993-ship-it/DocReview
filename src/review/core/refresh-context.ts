@@ -39,7 +39,19 @@ export function refreshAfterVerifiedWrite(
         // Edits merely touching the outside of this context need no refresh.
         const inside = editStart < end && editEnd > at ||
           editStart === editEnd && editStart > at && editStart < end;
-        if (inside) {
+        if (inside && issue.originalText === issue.suggestedText) {
+          // A reminder without replacement text has no edit to protect: follow
+          // a verified edit inside its quote; otherwise leave the quote and let
+          // the location check below report that it changed.
+          if (editStart >= at && editEnd <= end) {
+            const newOriginal = issue.originalText.slice(0, editStart - at) + edit.insertText + issue.originalText.slice(editEnd - at);
+            const newMatches = findPreferredOccurrences(after, newOriginal);
+            if (newOriginal.trim().length > 0 && newOriginal.length <= 2048 && newMatches.length === 1 && newMatches[0] === at) {
+              next = { ...issue, originalText: newOriginal, suggestedText: newOriginal,
+                contextRefreshCount: (issue.contextRefreshCount ?? 0) + 1 };
+            }
+          }
+        } else if (inside) {
           const intent = characterSpan(issue.originalText, issue.suggestedText);
           const intentStart = at + intent.originalStart;
           const intentEnd = at + intent.originalEnd;

@@ -48,6 +48,11 @@ export function manualReviewReason(
   return null;
 }
 
+/** On-screen form of a manual reason: a trailing source code stays in the data, not in front of the user. */
+export function displayManualReason(reason: string): string {
+  return reason.replace(/\s*\[[a-z-]{1,32}\]$/u, '');
+}
+
 /** Blank-only snippets lack meaningful context for navigation. */
 export function revealReviewReason(issue: Pick<PresentedIssue, 'originalText'>): string | null {
   return issue.originalText.trim().length === 0

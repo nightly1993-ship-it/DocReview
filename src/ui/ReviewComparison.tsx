@@ -28,6 +28,19 @@ function DiffText({ segments, side, text }: {
 
 export function ReviewComparison({ original, suggested }: { original: string; suggested: string }) {
   const segments = useMemo(() => reviewTextDiff(original, suggested), [original, suggested]);
+  // A reminder without replacement text: an identical "suggestion" box would
+  // look like a broken edit, so show the quote once and say what to do.
+  if (original === suggested) {
+    return (
+      <div className="docreview-comparison docreview-comparison-single">
+        <div className="docreview-issue-original">
+          <span className="docreview-issue-label">原文</span>
+          <p className="docreview-comparison-text">{displayReviewText(original)}</p>
+        </div>
+        <p className="docreview-comparison-note">这条是需要核实的提醒，AI 没有给出修改后的文字，请按说明核实后自行决定是否修改。</p>
+      </div>
+    );
+  }
   return (
     <div className="docreview-comparison">
       <div className="docreview-issue-original">
