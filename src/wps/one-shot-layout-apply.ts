@@ -336,13 +336,49 @@ export async function executeOneShotLayoutApply(
     return true;
   };
 
+  // 成文日期、发文机关署名、联系人（附注）与标题续行：只看本段及相邻段的
+  // 文字。与实时检查、已保存检查使用同一组规则。表格单元格（含 \u0007）不参与。
+  const roleLine = (value: string): string | undefined =>
+    value.includes('\u0007') ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
+  // 整段只有日期：阿拉伯数字或汉字数字，月、日可留空待填（如“2026年9月  日”）；
+  // 正文中含日期的句子不算。
   const isSignatureDateLine = (value: string): boolean => {
-    const trimmed = stripBell(value).replace(/[\r\n]+/gu, ' ').trim();
-    if (trimmed.length < 6 || trimmed.length > 24) return false;
-    return /\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/u.test(trimmed);
+    const line = roleLine(value);
+    return line !== undefined && line.length <= 24 &&
+      /^(?:[0-9０-９]{4}|[〇零一二三四五六七八九]{4})\s*年\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*月\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*日\s*。?$/u.test(line);
   };
+  const isNoteLine = (value: string): boolean => {
+    const line = roleLine(value);
+    return line !== undefined && line.length <= 80 && /^[（(]?\s*(?:联系人|联系电话|联系方式)/u.test(line);
+  };
+  const isSignatureCandidate = (value: string): boolean => {
+    const line = roleLine(value);
+    return line !== undefined && line.length >= 2 && line.length <= 30 &&
+      !/[。！？；：:，,]/u.test(line) && !isOrdinalPrefix(line) && !isSignatureDateLine(line) && !isNoteLine(line) &&
+      !/^(?:特此|此复|此致|专此|谨此|妥否|当否|以上|附件|附：|抄送|印发)/u.test(line);
+  };
+  // 标题回行分段：上一行未以文种词结尾时，紧随的短行可能是续行。续行的
+  // 最后一行必须以文种词结尾（见 continuesTitle），避免把标题后的短句当标题。
+  const endsWithDocumentType = (value: string): boolean =>
+    /(?:通知|通报|报告|请示|批复|复函|函|意见|决定|决议|公告|通告|公报|公示|命令|议案|纪要|办法|规定|规则|细则|方案|计划|规划|要点|总结|讲话|说明|章程|制度|条例|准则|标准|指引|指南|预案|清单|名单|简报|建议|提案|协议|合同|倡议书|声明|启事)$/u
+      .test(roleLine(value) ?? '');
+  const isTitleContinuation = (previous: string, value: string): boolean => {
+    const before = roleLine(previous);
+    const line = roleLine(value);
+    return before !== undefined && line !== undefined && before.length <= 40 &&
+      !/[。！？；：:，,、]$/u.test(before) && !endsWithDocumentType(before) &&
+      line.length >= 2 && line.length <= 25 && !/[。！？；：:，,]/u.test(line) && !/^[（(—–-]/u.test(line) &&
+      !isOrdinalPrefix(line) && !isSignatureDateLine(line) && !isNoteLine(line) && !isRecipientLine(line);
+  };
+  // 全角字符 1 字、半角 0.5 字；署名以成文日期为准居中：右缩进 4+(日期宽−署名宽)/2。
+  const lineWidth = (line: string): number => Array.from(line).reduce((total, char) => {
+    const code = char.codePointAt(0) ?? 0;
+    return total + (code <= 0x7e || (code >= 0xff61 && code <= 0xff9f) ? 0.5 : 1);
+  }, 0);
+  const signatureRightIndent = (signature: string, date: string): number =>
+    Math.max(0, Math.round((4 + (lineWidth(roleLine(date) ?? '') - lineWidth(roleLine(signature) ?? '')) / 2) * 100) / 100);
 
-  type ParagraphKind = 'h1' | 'h2' | 'h3' | 'h4' | 'title' | 'recipient' | 'date' | 'body';
+  type ParagraphKind = 'h1' | 'h2' | 'h3' | 'h4' | 'title' | 'recipient' | 'date' | 'signature' | 'note' | 'body';
 
   const nestedCandidates = async (
     holder: unknown,
@@ -510,13 +546,18 @@ export async function executeOneShotLayoutApply(
         firstLineIndent: 0,
       };
     }
-    if (kind === 'date') {
+    if (kind === 'date' || kind === 'signature') {
+      // 右缩进（成文日期 4 字、署名居中）只经已核对构建的原生段落命令写入。
       return {
         font: '仿宋_GB2312',
         size: 16,
         alignment: 'right',
         firstLineIndent: 0,
       };
+    }
+    if (kind === 'note') {
+      // 附注（联系人）：居左空二字。
+      return { font: '仿宋_GB2312', size: 16, alignment: 'left', firstLineIndent: 2 };
     }
     return {
       font: '仿宋_GB2312',
@@ -525,6 +566,9 @@ export async function executeOneShotLayoutApply(
       firstLineIndent: 2,
     };
   };
+
+  // 组写中只有成文日期带固定右缩进（4 字）；署名逐段写，不入组。
+  const groupRightIndent = (kind: ParagraphKind): number | undefined => kind === 'date' ? 4 : undefined;
 
   const assign = (holder: unknown, property: string, value: unknown): boolean => {
     if (!isObjectLike(holder)) return false;
@@ -1357,6 +1401,8 @@ export async function executeOneShotLayoutApply(
   type NumberingRead = { state: 'unavailable' | 'none' | 'unknown' }
     | { state: 'numbered'; label: string; kind: 'h1' | 'h2' | 'h3' | 'h4' };
   const numberingCounts = { recognized: 0, skipped: 0 };
+  // 落款空行调整结果（见 normalizeSignatureSpacing）；未识别到落款单位时保持 undefined。
+  let signatureSpacing: 'adjusted' | 'compliant' | 'skipped' | undefined;
   const numberingBuildSupported = nativeBuildMatches();
   const automaticHeading = (label: string): 'h1' | 'h2' | 'h3' | 'h4' | undefined => {
     if (label.length > 64 || /[\r\n]/u.test(label)) return undefined;
@@ -1610,6 +1656,8 @@ export async function executeOneShotLayoutApply(
     holder: unknown,
     result: StyleWriteResult,
     blankOnly = false,
+    // Right indent in characters (成文日期 4, 署名 centered on the date).
+    rightIndentChars?: number,
   ): Promise<StyleWriteResult> => {
     if (!nativeBuildSupported || !nativeInitialHost) return result;
     let issued = false;
@@ -1737,6 +1785,27 @@ export async function executeOneShotLayoutApply(
           widowVerified = true;
         }
       }
+      // Inspected build: Para_RightIndentAbsAndRef=103 with Unit_ref=4 runs
+      // the executor's _setIndent, which sets right_indent_chars=100×value and
+      // right_indent_abs=0 through setPapx (paragraph properties only).
+      const rightTarget = rightIndentChars === undefined || blankOnly ? undefined : Math.round(rightIndentChars * 100);
+      const rightSet = ({ prop }: NativeParagraph): boolean =>
+        nativeValue(prop, 'right_indent_chars') === rightTarget && nativeValue(prop, 'right_indent_abs') === 0;
+      let rightVerified = false;
+      if (rightTarget !== undefined && Number.isSafeInteger(rightTarget) && rightTarget >= 0 && rightTarget <= 4000) {
+        const current = verifiedParagraphs();
+        if (!current) throw GROUP_STRICT_ERROR;
+        if (current.every(rightSet)) rightVerified = true;
+        else {
+          const before = hidden ? preservation() : undefined;
+          if (!hidden || before !== undefined) {
+            dispatch({ pos: start, len: end - start, opType: 103, value: rightTarget / 100, unit: 4,
+              rgs: [{ pos: start, len: end - start }] }, rightSet);
+            if (hidden && preservation() !== before) throw GROUP_STRICT_ERROR;
+            rightVerified = true;
+          }
+        }
+      }
       for (const [opType, side] of [[104, 'before'], [105, 'after']] as const) {
         const current = verifiedParagraphs();
         if (!current) throw GROUP_STRICT_ERROR;
@@ -1761,6 +1830,7 @@ export async function executeOneShotLayoutApply(
       // Recheck both sides after the second command, not the retained PF proxy.
       const final = verifiedParagraphs();
       if (!final || (blankOnly && !final.every(fixedLine)) || (widowVerified && !final.every(widowOff))
+        || (rightVerified && !final.every(rightSet))
         || !final.every(({ prop }) => ['before', 'after'].every((side) =>
           nativeZeroSide(prop, side)))) throw GROUP_STRICT_ERROR;
       return { ...result, spacing: true };
@@ -2034,6 +2104,8 @@ export async function executeOneShotLayoutApply(
 
   const summarizeCounts = (counts: OneShotLayoutApplyCounts): string => {
     return [
+      ...(signatureSpacing === undefined ? [] : [`落款空行:${
+        signatureSpacing === 'adjusted' ? '已调整' : signatureSpacing === 'compliant' ? '已符合' : '未调整'}`]),
       ...(numberingCounts.recognized + numberingCounts.skipped > 0
         ? [`自动编号:识别${String(numberingCounts.recognized)}段/未能确认${String(numberingCounts.skipped)}段（未确认段跳过）`] : []),
       `页边:${counts.pageMargins.success}/4${
@@ -2261,6 +2333,221 @@ export async function executeOneShotLayoutApply(
       }
       return undefined;
     };
+
+    // 落款空行（用户 2026-10-03 要求）：落款单位与正文之间空 3 行，落款单位、
+    // 成文日期、联系人之间不空行。仅已核对构建且完整 DOCX 表格扫描时，按原生
+    // 模型的可见文字识别；全部段标增删在格式写入之前、自下而上完成。每次写前
+    // 严格复核原生文字与 Range.Text，写后重读并核对可见行序列；派发后任何不符
+    // 都按 apply-failed 锁定，不重放。
+    const normalizeSignatureSpacing = async (): Promise<void> => {
+      if (!nativeBuildSupported || !nativeInitialHost || !nativeInitialDoc) return;
+      const app = nativeInitialHost;
+      const doc = nativeInitialDoc;
+      // tail: start of the trailing visible run ending at the paragraph mark when
+      // every hidden character precedes it (undefined when visible text is split).
+      interface Line { pos: number; end: number; kind: 'blank' | 'text' | 'barrier'; text: string; raw: string; clean: boolean; tail: number | undefined }
+      const editable = (): boolean => {
+        try {
+          if (nativeRuntime.APP !== app || app.data.doc !== doc || readLive(globalThis, 'WPSOpenApi') !== api
+            || app.isReadOnly() !== false || app.restrictEditHandler.isRestrictProtectOn !== false
+            || app.data.api.isConnected() !== true || app.data.api.hasBlocking() !== false
+            || app.data.selection.selContext.isInHeaderFooter !== false) return false;
+          const info = app.data.selection.selInfo.getSelectionInfo();
+          return ['isInTextbox', 'isTextboxSelected', 'isInHeaderFooter', 'isInFootnoteOrEndnote',
+            'isPapxNonEditable', 'isSelectionRangeNonEditable', 'isNonEditableInRestrictedMode',
+            'isIncludeUnEditableControl', 'isOutOfEditableArea'].every(key => info[key] === false);
+        } catch { return false; }
+      };
+      // Visible lines of the main text. Fully hidden paragraphs are omitted;
+      // a paragraph whose mark is hidden but text is visible is a barrier.
+      const visibleLines = (): Line[] | undefined => {
+        try {
+          if (!editable()) return undefined;
+          const logic = doc.getDataLogic('final');
+          const length = doc.getMainTextLength();
+          const body = doc.getBodyRange(0);
+          if (!Number.isSafeInteger(length) || length < 1 || length > 1_000_000 || body.begin !== 0 || body.end !== length) return undefined;
+          const prime = readLive(logic.specHidden, 'prime');
+          const getRaw = readLive(prime, 'getText');
+          const collectChars = readLive(logic, 'collectChpxs');
+          const utils = readLive(readLive(doc, 'viewSettings'), 'utils');
+          const isHidden = readLive(utils, 'isRevisionHiddenChp');
+          if (typeof getRaw !== 'function' || typeof collectChars !== 'function' || typeof isHidden !== 'function') return undefined;
+          const raw: unknown = getRaw.call(prime, 0, length);
+          const runs = logic.collectPapxs(0, length);
+          const chars: unknown = collectChars.call(logic, 0, length);
+          if (typeof raw !== 'string' || raw.length !== length || !Array.isArray(runs) || runs.length < 1 || runs.length > 10000
+            || !Array.isArray(chars) || chars.length < 1 || chars.length > 100000) return undefined;
+          const contiguous = (items: NativeParagraph[]): boolean => {
+            let position = 0;
+            for (const item of items) {
+              if (item.good !== true || item.pos !== position || !Number.isSafeInteger(item.len) || item.len < 1 || !item.prop) return false;
+              position += item.len;
+            }
+            return position === length;
+          };
+          const charRuns = chars as NativeParagraph[];
+          if (!contiguous(runs) || !contiguous(charRuns)) return undefined;
+          const lines: Line[] = [];
+          let c = 0;
+          for (const p of runs) {
+            const stop = p.pos + p.len;
+            while (c < charRuns.length && charRuns[c]!.pos + charRuns[c]!.len <= p.pos) c += 1;
+            let visible = '';
+            let clean = true;
+            let tail: number | undefined = p.pos;
+            for (let j = c; j < charRuns.length && charRuns[j]!.pos < stop; j += 1) {
+              const run = charRuns[j]!;
+              const begin = Math.max(p.pos, run.pos), end = Math.min(stop, run.pos + run.len);
+              if (isHidden.call(utils, run.prop)) {
+                clean = false;
+                tail = visible.length === 0 ? end : undefined;
+                continue;
+              }
+              const part = logic.specHidden.getText(begin, end - begin).text;
+              if (typeof part !== 'string') return undefined;
+              if (part !== raw.slice(begin, end)) { clean = false; tail = undefined; }
+              visible += part;
+            }
+            if (visible.length === 0) continue;
+            const table = (nativeValue(p.prop, 'nest_level') ?? 0) !== 0 || (nativeValue(p.prop, 'para_type') ?? 0) !== 0
+              || p.prop.table_row !== undefined || visible.includes('\u0007');
+            const ownRaw = raw.slice(p.pos, stop);
+            const kind: Line['kind'] = table || !visible.endsWith('\r') || visible.slice(0, -1).includes('\r')
+              || tablePrefixSet.has(visible.trim().slice(0, 24)) ? 'barrier'
+              : /^[ \t\u3000]*\r$/u.test(visible) ? 'blank' : 'text';
+            lines.push({ pos: p.pos, end: stop, kind, text: visible.replace(/\r$/u, '').trim(), raw: ownRaw, clean,
+              tail: tail !== undefined && raw.slice(tail, stop) === visible ? tail : undefined });
+          }
+          return lines;
+        } catch { return undefined; }
+      };
+      interface Block { bodyEnd: number; gap: number[]; first: number; last: number; inner: number[] }
+      const findBlocks = (lines: Line[]): Block[] => {
+        const blocks: Block[] = [];
+        // Up to two blank lines between neighbouring block lines are inner gaps.
+        const gapAbove = (from: number): number[] => {
+          const gap: number[] = [];
+          for (let at = from; at >= 0 && lines[at]!.kind === 'blank' && gap.length < 3; at -= 1) gap.push(at);
+          return gap;
+        };
+        const gapBelow = (from: number): number[] => {
+          const gap: number[] = [];
+          for (let at = from; at < lines.length && lines[at]!.kind === 'blank' && gap.length < 3; at += 1) gap.push(at);
+          return gap;
+        };
+        for (let date = 0; date < lines.length; date += 1) {
+          const line = lines[date]!;
+          if (line.kind !== 'text' || !isSignatureDateLine(line.text)) continue;
+          const inner: number[] = [];
+          let first = date;
+          let found = 0;
+          while (found < 2) {
+            const gap = gapAbove(first - 1);
+            const at = first - 1 - gap.length;
+            if (gap.length > 2 || at < 0 || lines[at]!.kind !== 'text' || !isSignatureCandidate(lines[at]!.text)) break;
+            inner.push(...gap);
+            first = at;
+            found += 1;
+          }
+          if (found === 0) continue;
+          const gap: number[] = [];
+          let bodyEnd = first - 1;
+          while (bodyEnd >= 0 && lines[bodyEnd]!.kind === 'blank') { gap.push(bodyEnd); bodyEnd -= 1; }
+          if (bodyEnd < 0 || lines[bodyEnd]!.kind !== 'text') continue;
+          let last = date;
+          for (;;) {
+            const below = gapBelow(last + 1);
+            const at = last + 1 + below.length;
+            if (below.length > 2 || at >= lines.length || lines[at]!.kind !== 'text' || !isNoteLine(lines[at]!.text)) break;
+            inner.push(...below);
+            last = at;
+          }
+          blocks.push({ bodyEnd, gap: gap.reverse(), first, last, inner: inner.sort((a, b) => a - b) });
+        }
+        return blocks;
+      };
+      // Token view of a block region: body end, blanks and block lines.
+      const tokens = (lines: Line[], from: number, to: number): string[] =>
+        lines.slice(from, to + 1).map(line => line.kind === 'blank' ? '\u0000' : `${line.kind}:${line.text}`);
+
+      const initial = visibleLines();
+      if (initial === undefined) return;
+      const blocks = findBlocks(initial);
+      if (blocks.length === 0) return;
+      type Operation = { at: number; kind: 'delete' } | { at: number; kind: 'insert'; count: number };
+      const plans: { block: Block; operations: Operation[] }[] = [];
+      for (const block of blocks) {
+        const extra = block.gap.length > 3 ? block.gap.slice(3) : [];
+        const operations: Operation[] = [...block.inner, ...extra].map(at => ({ at, kind: 'delete' as const }));
+        if (block.gap.length < 3) operations.push({ at: block.first, kind: 'insert', count: 3 - block.gap.length });
+        const region = initial.slice(block.bodyEnd, block.last + 1);
+        // Only visible whitespace-only paragraphs are removed, and the marks are
+        // inserted before a signature line without hidden content.
+        // Blank lines lose only their visible spaces and mark; hidden revision
+        // text in front of them (a deleted passage) is left untouched.
+        const allowed = operations.every(op => op.kind === 'delete'
+          ? initial[op.at]!.kind === 'blank' && initial[op.at]!.tail !== undefined
+            && /^[ \t\u3000]*\r$/u.test(initial[op.at]!.raw.slice(initial[op.at]!.tail! - initial[op.at]!.pos))
+          : initial[op.at]!.clean)
+          && region.every(line => line.kind !== 'barrier')
+          && doc.contentControls.collect(initial[block.bodyEnd]!.pos, initial[block.last]!.end - initial[block.bodyEnd]!.pos).length === 0;
+        if (!allowed) { signatureSpacing = 'skipped'; return; }
+        if (operations.length > 0) plans.push({ block, operations: operations.sort((a, b) => b.at - a.at) });
+      }
+      if (plans.length === 0) { signatureSpacing = 'compliant'; return; }
+      // Earlier format/margin writes settle before the first text write.
+      await waitForEngineSettle(applicationCandidates);
+      let issued = false;
+      try {
+        // Bottom-up: later blocks first, and within a block the lowest line first,
+        // so positions above every pending operation stay valid.
+        for (const { block, operations } of plans.sort((a, b) => b.block.bodyEnd - a.block.bodyEnd)) {
+          let expected = tokens(initial, block.bodyEnd, block.last);
+          for (const op of operations) {
+            const lines = visibleLines();
+            if (lines === undefined) throw GROUP_STRICT_ERROR;
+            const target = lines[op.at];
+            const original = initial[op.at]!;
+            if (tokens(lines, block.bodyEnd, block.bodyEnd + expected.length - 1).join('\u0001') !== expected.join('\u0001')
+              || target === undefined || target.raw !== original.raw || target.pos !== original.pos) throw GROUP_STRICT_ERROR;
+            const local = op.at - block.bodyEnd;
+            let range: unknown;
+            let before: string;
+            let replacement: string;
+            if (op.kind === 'delete') {
+              if (target.tail === undefined || target.tail !== original.tail) throw GROUP_STRICT_ERROR;
+              range = await maybeAwait(buildDocumentRange(target.tail, target.end));
+              before = target.raw.slice(target.tail - target.pos);
+              replacement = '';
+              expected = [...expected.slice(0, local), ...expected.slice(local + 1)];
+            } else {
+              const width = /[\uD800-\uDBFF]/u.test(target.raw[0] ?? '') ? 2 : 1;
+              range = await maybeAwait(buildDocumentRange(target.pos, target.pos + width));
+              before = target.raw.slice(0, width);
+              replacement = `${'\r'.repeat(op.count)}${before}`;
+              expected = [...expected.slice(0, local), ...Array.from({ length: op.count }, () => '\u0000'), ...expected.slice(local)];
+            }
+            if (!isObjectLike(range) || await readTextStrict(range) !== before || !editable()) throw GROUP_STRICT_ERROR;
+            issued = true;
+            if (!assign(range, 'Text', replacement)) throw GROUP_STRICT_ERROR;
+            await waitForEngineSettle(applicationCandidates);
+            const after = visibleLines();
+            if (after === undefined
+              || tokens(after, block.bodyEnd, block.bodyEnd + expected.length - 1).join('\u0001') !== expected.join('\u0001')) {
+              throw GROUP_STRICT_ERROR;
+            }
+          }
+        }
+      } catch {
+        // Nothing written yet: leave the spacing alone. After a write, stop.
+        if (issued) throw GROUP_STRICT_ERROR;
+        signatureSpacing = 'skipped';
+        return;
+      }
+      signatureSpacing = 'adjusted';
+    };
+    await normalizeSignatureSpacing();
 
     const paragraphs = await getParagraphSource(activeDocumentRef, activeDocument);
     if (!isObjectLike(paragraphs)) {
@@ -2778,7 +3065,7 @@ export async function executeOneShotLayoutApply(
             const first = run[0]!;
             if (run.every(member => member.kind === first.kind)) {
               const coverage = await completeNativeParagraphFormat(groupAttempt.range,
-                await writeStyle(groupAttempt.range, first.kind, true));
+                await writeStyle(groupAttempt.range, first.kind, true), false, groupRightIndent(first.kind));
               if (!complete(coverage)) throw GROUP_STRICT_ERROR;
               for (let i = 0; i < run.length; i += 1) recordCounts(counts, coverage);
             } else {
@@ -2812,7 +3099,7 @@ export async function executeOneShotLayoutApply(
                 const coverage = await completeNativeParagraphFormat(target, {
                   ...specific, font: common.font && specific.font,
                   paragraphFormat: common.paragraphFormat && specific.paragraphFormat,
-                  lineSpacing: common.lineSpacing, spacing: common.spacing });
+                  lineSpacing: common.lineSpacing, spacing: common.spacing }, false, groupRightIndent(fresh[0]!.kind));
                 if (!complete(coverage)) throw GROUP_STRICT_ERROR;
                 for (let i = 0; i < fresh.length; i += 1) recordCounts(counts, coverage);
                 from = to;
@@ -2862,7 +3149,7 @@ export async function executeOneShotLayoutApply(
                 }
               }
             }
-            coverage = await completeNativeParagraphFormat(fresh.range, coverage);
+            coverage = await completeNativeParagraphFormat(fresh.range, coverage, false, groupRightIndent(fresh.kind));
             recordCounts(counts, coverage);
             targetedSinceSync += 1;
             if (targetedSinceSync >= STYLE_SYNC_EVERY) {
@@ -2878,6 +3165,10 @@ export async function executeOneShotLayoutApply(
     // headers and paragraphs outside the selected body. Legacy input is ignored.
     let applied = 0;
     let titleDetected = false;
+    // 标题续行：紧接上一标题段（Item 序号相邻，中间无空段/表格段），最多 2 段。
+    let lastTitleIndex = -1;
+    let lastTitleText = '';
+    let titleContinuations = 0;
     // 主送窗口：标题之后保持打开，直到命中第一行合格称谓行。空段、序号段、
     // 文号/公开属性等非称谓行不关窗口（09-03 真机路径）。命中后关闭，其后
     // 冒号正文不再当主送。命中与否以 counts.recipient.detected 为准。
@@ -2942,6 +3233,34 @@ export async function executeOneShotLayoutApply(
       } catch {
         return undefined;
       }
+    };
+    // 标题续行：本行以文种词结尾即标题结束；三行标题的中间行要求下一行
+    // 也是续行且以文种词结尾（只读预读一段）。
+    const continuesTitle = async (
+      paragraphIndex: number,
+      previous: string,
+      text: string,
+      continued: number,
+    ): Promise<boolean> => {
+      if (!isTitleContinuation(previous, text)) return false;
+      if (endsWithDocumentType(text)) return true;
+      if (continued !== 0) return false;
+      const next = await liveRangeForParagraph(paragraphIndex + 1);
+      return next !== undefined && isTitleContinuation(text, next.text) && endsWithDocumentType(next.text);
+    };
+    // 发文机关署名：紧接成文日期之上、中间无空段的 1～2 段。只读预读其后
+    // 至多两段的文字；返回以该日期为准居中的右缩进（字），不是署名返回 undefined。
+    const signatureIndentAhead = async (
+      paragraphIndex: number,
+      text: string,
+    ): Promise<number | undefined> => {
+      const next = await liveRangeForParagraph(paragraphIndex + 1);
+      if (next === undefined) return undefined;
+      if (isSignatureDateLine(next.text)) return signatureRightIndent(text, next.text);
+      if (!isSignatureCandidate(next.text)) return undefined;
+      const after = await liveRangeForParagraph(paragraphIndex + 2);
+      return after !== undefined && isSignatureDateLine(after.text)
+        ? signatureRightIndent(text, after.text) : undefined;
     };
     const findRecipientRangeAfterInsert = async (
       fromIndex: number,
@@ -3193,6 +3512,8 @@ export async function executeOneShotLayoutApply(
 
         const trimmedPrefix = prefix.trim();
         const ordinal = numbering.state === 'numbered' || isOrdinalPrefix(trimmedPrefix);
+        // 成文日期 4 字；署名按其后的成文日期居中。其余段不写右缩进。
+        let paragraphRightIndent: number | undefined;
         if (numbering.state === 'numbered') {
           kind = numbering.kind;
         } else if (!titleDetected && !ordinal) {
@@ -3203,6 +3524,19 @@ export async function executeOneShotLayoutApply(
           titleDetected = true;
           counts.title.detected += 1;
           recipientWindowOpen = true;
+          lastTitleIndex = index;
+          lastTitleText = rangeText;
+        } else if (
+          !ordinal &&
+          index === lastTitleIndex + 1 &&
+          titleContinuations < 2 &&
+          await continuesTitle(index, lastTitleText, rangeText, titleContinuations)
+        ) {
+          // 标题回行分段：续行同样按公文标题套用，主送窗口保持打开。
+          kind = 'title';
+          titleContinuations += 1;
+          lastTitleIndex = index;
+          lastTitleText = rangeText;
         } else if (
           titleDetected &&
           recipientWindowOpen &&
@@ -3214,6 +3548,12 @@ export async function executeOneShotLayoutApply(
           counts.recipient.detected += 1;
         } else if (isSignatureDateLine(rangeText)) {
           kind = 'date';
+          paragraphRightIndent = 4;
+        } else if (!ordinal && isNoteLine(rangeText)) {
+          kind = 'note';
+        } else if (!ordinal && titleDetected && isSignatureCandidate(rangeText) &&
+          (paragraphRightIndent = await signatureIndentAhead(index, rangeText)) !== undefined) {
+          kind = 'signature';
         } else {
           kind = await classify(prefix, rangeForRead, !titleDetected);
           if (
@@ -3323,7 +3663,7 @@ export async function executeOneShotLayoutApply(
               }
             }
           }
-          return completeNativeParagraphFormat(target, next);
+          return completeNativeParagraphFormat(target, next, false, paragraphRightIndent);
         };
 
         let coverage: StyleWriteResult;
@@ -3363,7 +3703,9 @@ export async function executeOneShotLayoutApply(
           await flushPendingFormatRun();
           coverage = emptyStyleWriteResult();
         } else if (
-          (kind === 'body' || (nativeBuildSupported && nativeInitialHost !== undefined && kind !== 'recipient')) &&
+          // 主送、署名与附注逐段写：署名右缩进因段而异，只走单段原生补写。
+          (kind === 'body' || (nativeBuildSupported && nativeInitialHost !== undefined &&
+            kind !== 'recipient' && kind !== 'signature' && kind !== 'note')) &&
           leadingSpaceResult === 'none' &&
           isRegularParagraphRawText(rangeText) &&
           // 超长单段（>8192）不入待合并队列：原样走逐段路径，严格兑现

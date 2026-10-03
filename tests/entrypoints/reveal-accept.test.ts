@@ -294,6 +294,21 @@ describe('content coordinator reveal/accept serialization', () => {
     expect(count('docreview-write')).toBe(1);
   });
 
+  it.each([
+    ['落款空行:已调整，页边:0/4', '落款前后的空行已调整'],
+    ['落款空行:未调整，页边:0/4', '落款前后的空行未能自动调整，请手动处理'],
+  ])('tells the user how the signature blank lines were handled (%s)', async (summary, expected) => {
+    const original = mocks.sendMessage.getMockImplementation()!;
+    mocks.sendMessage.mockImplementation(async message => {
+      if (message.type === 'docreview-layout-apply') return { ok: true, applied: 2, summary };
+      if (message.type === 'docreview-layout-live-read') return { ok: false, error: 'api-unsupported' };
+      return original(message);
+    });
+    await props().onApplyLayout!(true);
+    await vi.waitFor(() => expect(props().layoutApplyMessage).toContain(expected));
+    expect(props().layoutApplyMessage).not.toContain('落款空行:');
+  });
+
   it('automatically verifies current formatting after apply and pauses refresh while hidden', async () => {
     const original = mocks.sendMessage.getMockImplementation()!;
     const live = { ok: true, layout: { templateVersion: 'GBT-9704-2012', unit: 'unknown', items: [{

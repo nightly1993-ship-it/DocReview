@@ -285,6 +285,246 @@ export async function executeOneShotReveal(
       return text !== undefined && textsAlign(text, args.originalText);
     };
 
+    // Selection channels, tried in order; every candidate range was verified.
+    const selectAt = async (selStart: number, selEnd: number, range: unknown): Promise<boolean> => {
+      // Every channel discovery is independently guarded: one throwing
+      // accessor (for example ActiveWindow on some bridge builds) must never
+      // abort the remaining channels.
+      const guarded = async <T>(access: () => Promise<T>): Promise<T | undefined> => {
+        try {
+          return await access();
+        } catch {
+          return undefined;
+        }
+      };
+
+      // 1. A fresh range at the verified coordinates, then Select.
+      const freshRange = await guarded(() =>
+        maybeAwait(
+          (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
+            activeDocument,
+            selStart,
+            selEnd,
+          ),
+        ),
+      );
+      if (isObjectLike(freshRange) && (await callIfFunction(freshRange, 'Select', []))) {
+        return true;
+      }
+      if (isObjectLike(range) && (await callIfFunction(range, 'Select', []))) {
+        return true;
+      }
+
+      // 2. Range.SetRange (documented on this bridge) repositions the range;
+      //    some editors also scroll to it once selected.
+      const setRangeHolder = isObjectLike(freshRange) ? freshRange : range;
+      if (isObjectLike(setRangeHolder)) {
+        if (
+          await callIfFunction(setRangeHolder, 'SetRange', [
+            selStart,
+            selEnd,
+          ])
+        ) {
+          if (await callIfFunction(setRangeHolder, 'Select', [])) {
+            return true;
+          }
+        }
+      }
+
+      // 3. Selection through whichever parent exposes it.
+      let selection: unknown;
+      selection = await guarded(() => maybeAwait(application.Selection));
+      if (!isObjectLike(selection)) {
+        const activeWindow = await guarded(() => maybeAwait(application.ActiveWindow));
+        if (isObjectLike(activeWindow)) {
+          selection = await guarded(() => maybeAwait(activeWindow.Selection));
+        }
+      }
+      if (!isObjectLike(selection)) {
+        const documentWindow = await guarded(() =>
+          maybeAwait(activeDocument.ActiveWindow),
+        );
+        if (isObjectLike(documentWindow)) {
+          selection = await guarded(() => maybeAwait(documentWindow.Selection));
+        }
+      }
+      if (isObjectLike(selection)) {
+        if (
+          await callIfFunction(selection, 'SetRange', [selStart, selEnd])
+        ) {
+          return true;
+        }
+        if (
+          await callIfFunction(selection, 'SetRange', [
+            { Start: selStart, End: selEnd },
+          ])
+        ) {
+          return true;
+        }
+        const selectionRange = await guarded(() =>
+          maybeAwait((selection as Record<string, unknown>).Range),
+        );
+        if (isObjectLike(selectionRange)) {
+          if (
+            await callIfFunction(selectionRange, 'SetRange', [
+              selStart,
+              selEnd,
+            ])
+          ) {
+            return true;
+          }
+          if (
+            await callIfFunction(selectionRange, 'SetRange', [
+              { Start: selStart, End: selEnd },
+            ])
+          ) {
+            return true;
+          }
+          if (await callIfFunction(selectionRange, 'Select', [])) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    // Hidden revisions (text deleted under track changes) keep native
+    // positions that Content.Text and the review body omit, so a span after or
+    // across them cannot be found by offset calibration. On the verified builds
+    // map the span through the same visible body the reader uses, and select it
+    // only when Range.Text at the mapped native coordinates is exactly the
+    // host's own projection. The build gate and visibility rules match
+    // revision-stable-read.ts; this adapter stays local for serialization.
+    const readRevisionSnapshot = (publicText: string) => {
+      const env = globalThis as unknown as {
+        WPSOpenApi: unknown; APP?: { data: { doc: {
+          getMainTextLength(): number;
+          getDataLogic(name: 'final'): {
+            collectChpxs(start: number, length: number): { pos: number; len: number; prop: object }[];
+            specHidden: {
+              prime: { getText(start: number, length: number): string };
+              getText(start: number, length: number): { text: string };
+              hiddens: { forEachHintInRange(start: number, end: number, visit: (hint: { pos: number; end: number }) => void): void };
+            };
+          };
+          viewSettings: { utils: { isRevisionHiddenChp(prop: object): unknown } };
+        } } }; performance?: Pick<Performance, 'getEntriesByType'>;
+      };
+      if (env.WPSOpenApi !== api || env.APP == null) return null;
+      const scripts = new Set(env.performance?.getEntriesByType('resource').map(entry => new URL(entry.name).pathname.split('/').pop()));
+      if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(name => scripts.has(name))) return null;
+      const app = env.APP;
+      const doc = app.data.doc;
+      const length = doc.getMainTextLength();
+      if (!Number.isSafeInteger(length) || length < 0 || length > 500_000) throw new Error('revision-length');
+      const logic = doc.getDataLogic('final');
+      const hidden = logic.specHidden;
+      const raw = hidden.prime.getText(0, length);
+      if (typeof raw !== 'string' || raw.length !== length || hidden.getText(0, length).text !== publicText) throw new Error('revision-source');
+      const collected = logic.collectChpxs(0, length);
+      if (!Array.isArray(collected) || collected.length > 50_000) throw new Error('revision-runs');
+      const runs = collected.map(run => ({ pos: run.pos, len: run.len, prop: run.prop }));
+      const ranges: { start: number; end: number }[] = [];
+      const visibility: boolean[] = [];
+      let cursor = 0;
+      for (const run of runs) {
+        if (!Number.isSafeInteger(run.pos) || !Number.isSafeInteger(run.len) || run.pos !== cursor || run.len <= 0 ||
+          !Number.isSafeInteger(run.pos + run.len) || !run.prop) throw new Error('revision-run');
+        const end = Math.min(length, run.pos + run.len);
+        if (end <= cursor) throw new Error('revision-run');
+        const invisible = !!doc.viewSettings.utils.isRevisionHiddenChp(run.prop);
+        visibility.push(invisible);
+        if (invisible) ranges.push({ start: cursor, end });
+        cursor = end;
+      }
+      if (cursor !== length) throw new Error('revision-coverage');
+      if (ranges.length === 0) return null;
+      const collectHidden = () => {
+        const all = [...ranges];
+        hidden.hiddens.forEachHintInRange(0, length, hint => {
+          if (all.length >= 100_000 || !Number.isSafeInteger(hint.pos) || !Number.isSafeInteger(hint.end) ||
+            hint.pos < 0 || hint.end <= hint.pos || hint.end > length) throw new Error('revision-hidden');
+          all.push({ start: hint.pos, end: hint.end });
+        });
+        all.sort((a, b) => a.start - b.start || a.end - b.end);
+        const merged: { start: number; end: number }[] = [];
+        for (const range of all) {
+          const last = merged.at(-1);
+          if (last && range.start <= last.end) last.end = Math.max(last.end, range.end);
+          else merged.push({ ...range });
+        }
+        return merged;
+      };
+      const merged = collectHidden();
+      const positions: number[] = [];
+      const pieces: string[] = [];
+      const append = (start: number, end: number) => {
+        pieces.push(raw.slice(start, end));
+        for (let i = start; i < end; i += 1) positions.push(i);
+      };
+      cursor = 0;
+      for (const range of merged) {
+        if (range.start > cursor) append(cursor, range.start);
+        cursor = Math.max(cursor, range.end);
+      }
+      append(cursor, length);
+      const current = () => {
+        if (env.APP !== app || app.data.doc !== doc || env.WPSOpenApi !== api ||
+          doc.getMainTextLength() !== length || hidden.prime.getText(0, length) !== raw) return false;
+        const freshRuns = logic.collectChpxs(0, length);
+        const sameRuns = Array.isArray(freshRuns) && freshRuns.length === runs.length && freshRuns.every((run, i) =>
+          run.pos === runs[i]!.pos && run.len === runs[i]!.len &&
+          !!doc.viewSettings.utils.isRevisionHiddenChp(run.prop) === visibility[i]);
+        if (!sameRuns) return false;
+        // Cache warming may add/remove known revision hints, but cannot change
+        // visibility of another field/control anywhere in the reviewed body.
+        const freshHidden = collectHidden();
+        return freshHidden.length === merged.length && freshHidden.every((range, i) =>
+          range.start === merged[i]!.start && range.end === merged[i]!.end);
+      };
+      if (!current()) throw new Error('revision-changed');
+      return { raw, text: pieces.join(''), positions, ranges: merged, current,
+        // Public Range text may already hide cached revisions. Accept that
+        // exact host projection only; never strip arbitrary extra characters.
+        rangeView: (start: number, end: number, actual: unknown): string | undefined => {
+          if (!current() || start < 0 || end > length || end <= start ||
+            actual !== hidden.getText(start, end - start).text) return undefined;
+          return raw.slice(start, end);
+        },
+      };
+    };
+    let revision: ReturnType<typeof readRevisionSnapshot> = null;
+    try { revision = typeof contentText === 'string' ? readRevisionSnapshot(contentText) : null; }
+    catch { revision = null; }
+    if (revision !== null) {
+      const visible = revision.text;
+      let at: { start: number; end: number } | undefined;
+      const hinted = visible.slice(args.rawStart, args.rawEnd);
+      if (textsAlign(hinted, args.originalText) && hinted.length === args.originalText.length) {
+        at = { start: args.rawStart, end: args.rawEnd };
+      } else {
+        for (const needle of needlesFor(args.originalText)) {
+          const first = visible.indexOf(needle);
+          if (needle.length === 0 || first === -1) continue;
+          if (visible.indexOf(needle, first + 1) === -1) at = { start: first, end: first + needle.length };
+          break;
+        }
+      }
+      const nativeStart = at === undefined ? undefined : revision.positions[at.start];
+      const nativeLast = at === undefined ? undefined : revision.positions[at.end - 1];
+      if (nativeStart !== undefined && nativeLast !== undefined) {
+        const actual = await readRangeText(nativeStart, nativeLast + 1);
+        if (actual !== undefined && revision.rangeView(nativeStart, nativeLast + 1, actual) !== undefined) {
+          const target = await maybeAwait(
+            (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(activeDocument, nativeStart, nativeLast + 1),
+          );
+          if (await selectAt(nativeStart, nativeLast + 1, target)) return { ok: true };
+        }
+      }
+      // Otherwise the Range calibration below still applies.
+    }
+
     let verifiedRange: unknown;
     let verifiedStart = start;
     let verifiedEnd = end;
@@ -432,104 +672,7 @@ export async function executeOneShotReveal(
     }
     const range = verifiedRange;
 
-    // Every channel discovery is independently guarded: one throwing
-    // accessor (for example ActiveWindow on some bridge builds) must never
-    // abort the remaining channels.
-    const guarded = async <T>(access: () => Promise<T>): Promise<T | undefined> => {
-      try {
-        return await access();
-      } catch {
-        return undefined;
-      }
-    };
-
-    // 1. A fresh range at the verified coordinates, then Select.
-    const freshRange = await guarded(() =>
-      maybeAwait(
-        (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
-          activeDocument,
-          verifiedStart,
-          verifiedEnd,
-        ),
-      ),
-    );
-    if (isObjectLike(freshRange) && (await callIfFunction(freshRange, 'Select', []))) {
-      return { ok: true };
-    }
-    if (isObjectLike(range) && (await callIfFunction(range, 'Select', []))) {
-      return { ok: true };
-    }
-
-    // 2. Range.SetRange (documented on this bridge) repositions the range;
-    //    some editors also scroll to it once selected.
-    const setRangeHolder = isObjectLike(freshRange) ? freshRange : range;
-    if (isObjectLike(setRangeHolder)) {
-      if (
-        await callIfFunction(setRangeHolder, 'SetRange', [
-          verifiedStart,
-          verifiedEnd,
-        ])
-      ) {
-        if (await callIfFunction(setRangeHolder, 'Select', [])) {
-          return { ok: true };
-        }
-      }
-    }
-
-    // 3. Selection through whichever parent exposes it.
-    let selection: unknown;
-    selection = await guarded(() => maybeAwait(application.Selection));
-    if (!isObjectLike(selection)) {
-      const activeWindow = await guarded(() => maybeAwait(application.ActiveWindow));
-      if (isObjectLike(activeWindow)) {
-        selection = await guarded(() => maybeAwait(activeWindow.Selection));
-      }
-    }
-    if (!isObjectLike(selection)) {
-      const documentWindow = await guarded(() =>
-        maybeAwait(activeDocument.ActiveWindow),
-      );
-      if (isObjectLike(documentWindow)) {
-        selection = await guarded(() => maybeAwait(documentWindow.Selection));
-      }
-    }
-    if (isObjectLike(selection)) {
-      if (
-        await callIfFunction(selection, 'SetRange', [verifiedStart, verifiedEnd])
-      ) {
-        return { ok: true };
-      }
-      if (
-        await callIfFunction(selection, 'SetRange', [
-          { Start: verifiedStart, End: verifiedEnd },
-        ])
-      ) {
-        return { ok: true };
-      }
-      const selectionRange = await guarded(() =>
-        maybeAwait((selection as Record<string, unknown>).Range),
-      );
-      if (isObjectLike(selectionRange)) {
-        if (
-          await callIfFunction(selectionRange, 'SetRange', [
-            verifiedStart,
-            verifiedEnd,
-          ])
-        ) {
-          return { ok: true };
-        }
-        if (
-          await callIfFunction(selectionRange, 'SetRange', [
-            { Start: verifiedStart, End: verifiedEnd },
-          ])
-        ) {
-          return { ok: true };
-        }
-        if (await callIfFunction(selectionRange, 'Select', [])) {
-          return { ok: true };
-        }
-      }
-    }
+    if (await selectAt(verifiedStart, verifiedEnd, range)) return { ok: true };
 
     return { ok: false, errorCode: 'api-unsupported' };
   } catch {

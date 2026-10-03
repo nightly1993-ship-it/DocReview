@@ -415,3 +415,60 @@ describe('executeOneShotReveal', () => {
     expect(result).toEqual({ ok: false, errorCode: 'api-unsupported' });
   });
 });
+
+describe('executeOneShotReveal across hidden revisions', () => {
+  const buildFiles = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+    'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  // The date, a blank line that still holds a passage deleted under track
+  // changes, and the contact line: the reviewed body omits the deleted text.
+  function revisionHost(verified = true) {
+    const deleted = '已删除的历史内容'.repeat(9);
+    const parts = [['正文一。\r', false], ['2026年9月 日\r', false], [deleted, true], ['\r', false], ['（联系人：张三）\r', false]] as const;
+    const raw = parts.map(([text]) => text).join('');
+    let offset = 0;
+    const runs = parts.map(([text, hidden]) => { const run = { pos: offset, len: text.length, prop: { hidden } }; offset += text.length; return run; });
+    const hiddenRun = runs[2]!;
+    const project = (start: number, end: number) => Array.from({ length: Math.max(0, end - start) }, (_, i) => start + i)
+      .filter(i => i < hiddenRun.pos || i >= hiddenRun.pos + hiddenRun.len).map(i => raw[i]).join('');
+    const selected: [number, number][] = [];
+    vi.stubGlobal('APP', { data: { doc: {
+      getMainTextLength: () => raw.length,
+      getDataLogic: () => ({
+        collectChpxs: () => runs,
+        specHidden: {
+          prime: { getText: (start: number, length: number) => raw.slice(start, start + length) },
+          getText: (start: number, length: number) => ({ text: project(start, start + length) }),
+          hiddens: { forEachHintInRange: (_start: number, _end: number, visit: (hint: { pos: number; end: number }) => void) =>
+            visit({ pos: hiddenRun.pos, end: hiddenRun.pos + hiddenRun.len }) },
+        },
+      }),
+      viewSettings: { utils: { isRevisionHiddenChp: (prop: { hidden: boolean }) => prop.hidden } },
+    } } });
+    vi.stubGlobal('WPSOpenApi', { Application: { ActiveDocument: {
+      Content: { Text: project(0, raw.length) },
+      Range: (start: number, end: number) => ({ Text: project(start, end), Select: () => { selected.push([start, end]); } }),
+    } } });
+    vi.spyOn(performance, 'getEntriesByType').mockReturnValue(
+      (verified ? buildFiles : []).map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
+    const visible = project(0, raw.length);
+    const originalText = '2026年9月 日\r\r（联系人：张三）';
+    const at = visible.indexOf(originalText);
+    return { raw, hiddenRun, selected, request: { rawStart: at, rawEnd: at + originalText.length, originalText } };
+  }
+
+  it('maps a span across deleted text to native coordinates and selects it', async () => {
+    const host = revisionHost();
+    expect(await executeOneShotReveal(host.request)).toEqual({ ok: true });
+    const start = host.raw.indexOf('2026');
+    expect(host.selected).toEqual([[start, host.raw.indexOf('）') + 1]]);
+    expect(host.selected[0]![1] - start).toBe(host.request.originalText.length + host.hiddenRun.len);
+  });
+
+  it('cannot place such a span without the native model', async () => {
+    const host = revisionHost(false);
+    expect(await executeOneShotReveal(host.request)).toMatchObject({ ok: false, errorCode: 'range-mismatch' });
+    expect(host.selected).toEqual([]);
+  });
+});

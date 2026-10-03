@@ -18,6 +18,15 @@ describe('diagnostic privacy allowlist', () => {
       settleMs: 500, settleCalls: 2, settleTimeouts: 0, stylePasses: 3, fallbackPasses: 0 });
     expect(JSON.parse(formatDiagnostics({ ...input, layoutPerformance: null })).layout.performance).toBeNull();
   });
+  it('records how the signature blank lines were handled as an enum only', () => {
+    const base = { version: '2.1.52', snapshot: { status: 'ready' } as DocumentSessionSnapshot, review: IDLE_SIDEBAR_REVIEW };
+    const apply = (summary: string) => JSON.parse(formatDiagnostics({ ...base,
+      extras: { layoutApply: { applied: 3, summary } } })).layout.apply;
+    expect(apply('落款空行:已调整，页边:0/4').signatureSpacing).toBe('adjusted');
+    expect(apply('落款空行:未调整，页边:0/4').signatureSpacing).toBe('skipped');
+    expect(apply('页边:0/4').signatureSpacing).toBeNull();
+    expect(JSON.stringify(apply('落款空行:已调整'))).not.toContain('落款');
+  });
   it('exports useful numbers and known codes while excluding every free-text field', () => {
     const secret = '公文秘密 sk-private https://oa.private/doc/123';
     const result = formatDiagnostics({ version: '2.1.14',

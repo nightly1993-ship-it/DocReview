@@ -8,7 +8,7 @@
  * local-only locators (never diagnostics, model requests or storage). Pure and testable without a browser or WPS.
  */
 
-import { classifyParagraph } from './classify';
+import { classifyParagraph, documentRoles } from './classify';
 import { isWithinTolerance } from './compare';
 import {
   GBT_9704_2012_STYLES,
@@ -588,18 +588,27 @@ function buildStyleFindings(
     GBT_9704_2012_STYLES.map((style) => [style.id, style]),
   );
   const grouped = new Map<ParagraphKind, ParagraphMetrics[]>();
-  for (const paragraph of paragraphs) {
-    if (paragraph.prefix.trim().length === 0) continue;
+  const kinds = paragraphs.map((paragraph) =>
+    paragraph.prefix.trim().length === 0 ||
     // 表格单元格段落不参与公文样式卡统计（表格格式由用户自行维护）。
-    if (paragraph.inTable === true) continue;
-    if (paragraph.numberingKind === 'unknown') continue;
-    const kind = classifyParagraph(
-      paragraph.prefix,
-      paragraph.alignment,
-      paragraph.size,
-      paragraph.fontName,
-      paragraph.numberingKind,
-    );
+    paragraph.inTable === true ||
+    paragraph.numberingKind === 'unknown'
+      ? undefined
+      : classifyParagraph(
+        paragraph.prefix,
+        paragraph.alignment,
+        paragraph.size,
+        paragraph.fontName,
+        paragraph.numberingKind,
+      ));
+  // 标题续行计入公文标题；主送、成文日期、署名、附注各有版式，不计入正文卡。
+  const roles = documentRoles(paragraphs, kinds);
+  for (const [index, paragraph] of paragraphs.entries()) {
+    const base = kinds[index];
+    if (base === undefined) continue;
+    const role = roles.get(index);
+    if (role !== undefined && role !== 'title') continue;
+    const kind: ParagraphKind = role === 'title' ? 'title' : base;
     const bucket = grouped.get(kind);
     if (bucket === undefined) grouped.set(kind, [paragraph]);
     else bucket.push(paragraph);

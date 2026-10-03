@@ -50,6 +50,12 @@ const CODES = new Set([
   'request-id-mismatch', 'invalid-message',
   'source-read-failed', 'target-ambiguous', 'internal-error',
 ]);
+/** The apply summary's fixed 落款空行 label, as an enum. */
+function applySignatureSpacing(summary: string | undefined): 'adjusted' | 'compliant' | 'skipped' | null {
+  const value = /落款空行:(已调整|已符合|未调整)/u.exec(summary ?? '')?.[1];
+  return value === '已调整' ? 'adjusted' : value === '已符合' ? 'compliant' : value === '未调整' ? 'skipped' : null;
+}
+
 const NUMBERING_STATES = ['checking', 'recognized', 'none', 'unmatched', 'fresh-failed', 'failed', 'edited'];
 const NUMBERING_FAILURES = ['unavailable', 'unparseable', 'complex-content', 'styles', 'definitions', 'xml'];
 const code = (value: unknown) => typeof value === 'string' && CODES.has(value) ? value : null;
@@ -109,6 +115,7 @@ export function formatDiagnostics(input: {
       apply: extras.layoutApply == null ? null : {
         applied: count(extras.layoutApply.applied), counts: applyCounts(extras.layoutApply.counts),
         numbering: applyNumbering(extras.layoutApply.summary),
+        signatureSpacing: applySignatureSpacing(extras.layoutApply.summary),
       },
       performance: input.layoutPerformance == null ? null : {
         ...(input.layoutPerformance.barrierMs === undefined ? {} : { barrierMs: count(input.layoutPerformance.barrierMs) }),

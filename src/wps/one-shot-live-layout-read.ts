@@ -8,7 +8,7 @@ export interface LiveLayoutReadResult {
 /** Serialized into the approved frame. No closures, setters, fetches or commands. */
 export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResult> {
   type Obj = Record<string, unknown>;
-  type Kind = 'title' | 'recipient' | 'date' | 'h1' | 'h2' | 'h3' | 'h4' | 'body' | 'unknown';
+  type Kind = 'title' | 'recipient' | 'date' | 'signature' | 'note' | 'h1' | 'h2' | 'h3' | 'h4' | 'body' | 'unknown';
   type Check = 'font' | 'size' | 'spacing' | 'scaling' | 'indent' | 'alignment' | 'line' | 'before' | 'after' | 'widow';
   type State = 'match' | 'mismatch' | 'unchecked';
   interface Row { paragraph: number; kind: Kind; checks: Record<Check, State>; fonts: string[]; observed?: Partial<Record<Check, string>>; expected?: Partial<Record<Check, string>>; anchor?: string }
@@ -81,7 +81,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     const paraKeys = ['horizontal_align_mode', 'first_line_indent_chars', 'first_line_indent_abs', 'line_spacing',
       'para_margin_before', 'para_margin_after', 'para_margin_before_auto', 'para_margin_after_auto',
       'para_lineunit_margin_before', 'para_lineunit_margin_after', 'widow_control', 'keep_next', 'keep_lines',
-      'page_break_before', 'list_id', 'list_level', 'nest_level', 'para_type'];
+      'page_break_before', 'list_id', 'list_level', 'nest_level', 'para_type', 'right_indent_chars', 'right_indent_abs'];
     const charKeys = ['font_name_asia_east', 'font_name_ascii', 'font_name_complex', 'font_size_normal', 'spacing', 'character_scale'];
     let chIndex = 0;
     let deadline = performance.now() + 40;
@@ -109,6 +109,66 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       if (/^[（(][0-9０-９]+[）)]/u.test(label)) return 'h4';
       return undefined;
     };
+    // Same role rules as the apply path: dated line, signature lines right
+    // above it, contact note and title continuation. Table cells never count.
+    const roleLine = (value: string): string | undefined =>
+      value.includes('\u0007') ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
+    const isDateLine = (value: string): boolean => {
+      const line = roleLine(value);
+      return line !== undefined && line.length <= 24 &&
+        /^(?:[0-9０-９]{4}|[〇零一二三四五六七八九]{4})\s*年\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*月\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*日\s*。?$/u.test(line);
+    };
+    const isNoteLine = (value: string): boolean => {
+      const line = roleLine(value);
+      return line !== undefined && line.length <= 80 && /^[（(]?\s*(?:联系人|联系电话|联系方式)/u.test(line);
+    };
+    const isSignatureCandidate = (value: string): boolean => {
+      const line = roleLine(value);
+      return line !== undefined && line.length >= 2 && line.length <= 30 &&
+        !/[。！？；：:，,]/u.test(line) && heading(line) === undefined && !isDateLine(line) && !isNoteLine(line) &&
+        !/^(?:特此|此复|此致|专此|谨此|妥否|当否|以上|附件|附：|抄送|印发)/u.test(line);
+    };
+    const isRecipientText = (line: string): boolean => line.length <= 120 && /[:：]$/u.test(line) && !/[。！？；]|(?:如下|下列)[:：]$/u.test(line);
+    const endsWithDocumentType = (value: string): boolean =>
+      /(?:通知|通报|报告|请示|批复|复函|函|意见|决定|决议|公告|通告|公报|公示|命令|议案|纪要|办法|规定|规则|细则|方案|计划|规划|要点|总结|讲话|说明|章程|制度|条例|准则|标准|指引|指南|预案|清单|名单|简报|建议|提案|协议|合同|倡议书|声明|启事)$/u
+        .test(roleLine(value) ?? '');
+    const isTitleContinuation = (previous: string, value: string): boolean => {
+      const before = roleLine(previous);
+      const line = roleLine(value);
+      return before !== undefined && line !== undefined && before.length <= 40 &&
+        !/[。！？；：:，,、]$/u.test(before) && !endsWithDocumentType(before) &&
+        line.length >= 2 && line.length <= 25 && !/[。！？；：:，,]/u.test(line) && !/^[（(—–-]/u.test(line) &&
+        heading(line) === undefined && !isDateLine(line) && !isNoteLine(line) && !isRecipientText(line);
+    };
+    const lineWidth = (line: string): number => Array.from(line).reduce((total, char) => {
+      const code = char.codePointAt(0) ?? 0;
+      return total + (code <= 0x7e || (code >= 0xff61 && code <= 0xff9f) ? 0.5 : 1);
+    }, 0);
+    // Right indent target in 1/100 character, as the native model stores it.
+    const signatureTarget = (signature: string, date: string): number =>
+      Math.round(Math.max(0, 4 + (lineWidth(roleLine(date) ?? '') - lineWidth(roleLine(signature) ?? '')) / 2) * 100);
+    // Visible text of a later paragraph, for the read-only look-ahead only.
+    const visibleAt = (index: number, fromChar: number): string | undefined => {
+      const p = paragraphs[index];
+      if (!p) return undefined;
+      const props = p.prop as Obj;
+      if ((val(props, 'nest_level') ?? 0) !== 0 || (val(props, 'para_type') ?? 0) !== 0 || get(props, 'table_row') !== undefined) return undefined;
+      const start = p.pos as number, stop = start + (p.len as number);
+      let out = '';
+      for (let j = fromChar; j < chars.length && (chars[j]!.pos as number) < stop; j++) {
+        const c = chars[j]!;
+        if ((c.pos as number) + (c.len as number) <= start || call(revisionUtils, 'isRevisionHiddenChp', c.prop)) continue;
+        const begin = Math.max(start, c.pos as number), end = Math.min(stop, (c.pos as number) + (c.len as number));
+        const part = get(call(hidden, 'getText', begin, end - begin), 'text');
+        if (typeof part !== 'string') return undefined;
+        out += part;
+      }
+      return out;
+    };
+    // Visible lines in order, for the 落款空行 check (same block rule as the apply path).
+    const lineLog: { kind: 'blank' | 'text' | 'barrier'; text: string }[] = [];
+    // Title continuation state: last title paragraph (0-based) and its text.
+    let lastTitle: { index: number; text: string; continued: number } | undefined;
     for (const [paragraphIndex, p] of paragraphs.entries()) {
       if (performance.now() >= deadline) {
         const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
@@ -149,11 +209,12 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       if (pp.keep_lines === true) keepLines++;
       if (pp.page_break_before === true) pageBreaks++;
       if ((pp.nest_level !== undefined && pp.nest_level !== 0) || (pp.para_type !== undefined && pp.para_type !== 0)
-        || get(p.prop, 'table_row') !== undefined || visible.includes('\u0007')) { skipped++; continue; }
+        || get(p.prop, 'table_row') !== undefined || visible.includes('\u0007')) { skipped++; lineLog.push({ kind: 'barrier', text: '' }); continue; }
       if (visible.trim() === '') {
         empty++;
         // Fully hidden/deleted paragraphs have no visible paragraph mark.
         if (!/^[ \t\u3000]*\r$/u.test(visible)) continue;
+        lineLog.push({ kind: 'blank', text: '' });
         const eq = (v: unknown, target: unknown): State => v === undefined || v === null || typeof v !== typeof target
           ? 'unchecked' : v === target ? 'match' : 'mismatch';
         const every = (ss: State[]): State => ss.includes('mismatch') ? 'mismatch' : ss.includes('unchecked') ? 'unchecked' : 'match';
@@ -204,46 +265,86 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
         } else sequenceUnknown++;
         if (!kind) { kind = 'unknown'; numberingUnknown++; }
       }
-      const signature = JSON.stringify([paragraphIndex, visible, pp, runs.map(r => [r.content, r.props, r.names]), label, kind, rows.length, rows.at(-1)?.kind]);
+      // The role can depend on neighbouring paragraphs (title continuation,
+      // signature above the date), so it is settled before the cache key.
+      const mainFont = runs[0]?.names[0];
+      const size = runs[0]?.props.font_size_normal;
+      let rightTarget: number | undefined;
+      if (kind === undefined) {
+        const trimmedVisible = visible.trim();
+        const continuation = lastTitle !== undefined && lastTitle.index === paragraphIndex - 1 && lastTitle.continued < 2
+          && isTitleContinuation(lastTitle.text, visible) && (endsWithDocumentType(visible) || (lastTitle.continued === 0 && (() => {
+            const following = visibleAt(paragraphIndex + 1, chIndex);
+            return following !== undefined && isTitleContinuation(visible, following) && endsWithDocumentType(following);
+          })()));
+        const signatureDate = (): string | undefined => {
+          if (rows.length === 0 || !isSignatureCandidate(visible)) return undefined;
+          const following = visibleAt(paragraphIndex + 1, chIndex);
+          if (following === undefined) return undefined;
+          if (isDateLine(following)) return following;
+          if (!isSignatureCandidate(following)) return undefined;
+          const after = visibleAt(paragraphIndex + 2, chIndex);
+          return after !== undefined && isDateLine(after) ? after : undefined;
+        };
+        let date: string | undefined;
+        kind = heading(trimmedVisible) ?? (pp.horizontal_align_mode === 2 && (size === 440 || mainFont?.includes('小标宋')) || continuation ? 'title'
+          : isDateLine(visible) ? 'date'
+          : isNoteLine(visible) ? 'note'
+          : (date = signatureDate()) !== undefined ? 'signature'
+          : rows.at(-1)?.kind === 'title' && isRecipientText(trimmedVisible) ? 'recipient' : 'body');
+        if (kind === 'date') rightTarget = 400;
+        if (kind === 'signature' && date !== undefined) rightTarget = signatureTarget(visible, date);
+      }
+      if (kind === 'title') {
+        lastTitle = { index: paragraphIndex, text: visible,
+          continued: lastTitle !== undefined && lastTitle.index === paragraphIndex - 1 ? lastTitle.continued + 1 : 0 };
+      }
+      const role: Kind = kind;
+      const signature = JSON.stringify([paragraphIndex, visible, pp, runs.map(r => [r.content, r.props, r.names]), label, role, rightTarget, rows.length, rows.at(-1)?.kind]);
       const existing = cache.entries.get(pos);
       let row: Row;
       if (existing?.signature === signature) { row = existing.row; reused++; }
       else {
         checked++;
-        const mainFont = runs[0]?.names[0];
-        const size = runs[0]?.props.font_size_normal;
-        kind ??= heading(visible.trim()) ?? (pp.horizontal_align_mode === 2 && (size === 440 || mainFont?.includes('小标宋')) ? 'title'
-          : /^[\s\d０-９〇零一二三四五六七八九十]+年[\s\d０-９一二三四五六七八九十]+月[\s\d０-９一二三四五六七八九十]+日[\s。]*$/u.test(visible) ? 'date'
-          : rows.at(-1)?.kind === 'title' && visible.trim().length <= 120 && /[:：]$/u.test(visible.trim()) && !/[。！？；]|(?:如下|下列)[:：]$/u.test(visible.trim()) ? 'recipient' : 'body');
-        const wantedFont = kind === 'title' ? '方正小标宋简体' : kind === 'h1' ? '黑体' : kind === 'h2' ? '楷体_GB2312' : '仿宋_GB2312';
+        const wantedFont = role === 'title' ? '方正小标宋简体' : role === 'h1' ? '黑体' : role === 'h2' ? '楷体_GB2312' : '仿宋_GB2312';
         const eq = (v: unknown, target: unknown): State => v === undefined || typeof v !== typeof target || (typeof v === 'number' && !num(v)) ? 'unchecked' : v === target ? 'match' : 'mismatch';
         const every = (states: State[]): State => states.includes('mismatch') ? 'mismatch' : states.length === 0 || states.includes('unchecked') ? 'unchecked' : 'match';
         const charCheck = (key: string, target: unknown): State => every(runs.map(r => eq(r.props[key], target)));
-        const align = kind === 'title' ? 2 : kind === 'date' ? 3 : kind === 'body' ? 4 : 1;
-        const indent = ['title', 'recipient', 'date'].includes(kind) ? 0 : 200;
+        const align = role === 'title' ? 2 : role === 'date' || role === 'signature' ? 3 : role === 'body' ? 4 : 1;
+        const indent = ['title', 'recipient', 'date', 'signature'].includes(role) ? 0 : 200;
         const line = pp.line_spacing;
-        row = { paragraph: paragraphIndex + 1, kind, fonts: [...new Set(runs.flatMap(r => r.names).filter((v): v is string => v !== undefined))], checks: {
+        const firstLine: State = indent !== 0 && pp.first_line_indent_chars === 0 && num(pp.first_line_indent_abs) && pp.first_line_indent_abs !== 0
+          ? 'unchecked' : every([eq(pp.first_line_indent_chars, indent), ...(indent === 0 ? [eq(pp.first_line_indent_abs, 0)] : [])]);
+        // Right indent set only in points cannot be converted reliably; leave it unconfirmed.
+        const right: State | undefined = rightTarget === undefined ? undefined
+          : !num(pp.right_indent_chars) ? 'unchecked'
+          : pp.right_indent_chars === 0 && num(pp.right_indent_abs) && pp.right_indent_abs !== 0 ? 'unchecked'
+          : Math.abs(pp.right_indent_chars - rightTarget) <= 25 ? 'match' : 'mismatch';
+        row = { paragraph: paragraphIndex + 1, kind: role, fonts: [...new Set(runs.flatMap(r => r.names).filter((v): v is string => v !== undefined))], checks: {
           font: every(runs.flatMap(r => r.names.map(n => eq(n, wantedFont)))),
-          size: charCheck('font_size_normal', kind === 'title' ? 440 : 320),
+          size: charCheck('font_size_normal', role === 'title' ? 440 : 320),
           spacing: charCheck('spacing', 0), scaling: charCheck('character_scale', 100),
-          indent: indent !== 0 && pp.first_line_indent_chars === 0 && num(pp.first_line_indent_abs) && pp.first_line_indent_abs !== 0
-            ? 'unchecked' : every([eq(pp.first_line_indent_chars, indent), ...(indent === 0 ? [eq(pp.first_line_indent_abs, 0)] : [])]),
+          indent: right === undefined ? firstLine : every([firstLine, right]),
           alignment: eq(pp.horizontal_align_mode, align),
           line: every([eq(get(line, 'rule'), 'exact'), eq(get(line, 'value'), 560)]),
           before: every([eq(pp.para_margin_before, 0), eq(pp.para_lineunit_margin_before, 0), eq(pp.para_margin_before_auto, false)]),
           after: every([eq(pp.para_margin_after, 0), eq(pp.para_lineunit_margin_after, 0), eq(pp.para_margin_after_auto, false)]),
           widow: eq(pp.widow_control, false),
         } };
-        if (kind === 'unknown') for (const k of Object.keys(row.checks) as Check[]) row.checks[k] = 'unchecked';
+        if (role === 'unknown') for (const k of Object.keys(row.checks) as Check[]) row.checks[k] = 'unchecked';
       }
       row.observed = { ...paragraphValues(pp), font: row.fonts.join('、').slice(0,120) || '未知',
+        ...(rightTarget === undefined ? {} : { indent: `首行${short(pp.first_line_indent_chars,100,'字')}，右${short(pp.right_indent_chars,100,'字')}` }),
         size: [...new Set(runs.map(r => short(r.props.font_size_normal,20,'磅')))].join('、').slice(0,120),
         spacing: [...new Set(runs.map(r => short(r.props.spacing,20,'磅')))].join('、').slice(0,120),
         scaling: [...new Set(runs.map(r => short(r.props.character_scale,1,'%')))].join('、').slice(0,120) };
       row.expected = { font: row.kind === 'title' ? '方正小标宋简体' : row.kind === 'h1' ? '黑体' : row.kind === 'h2' ? '楷体_GB2312' : '仿宋_GB2312',
-        size: row.kind === 'title' ? '22磅' : '16磅', indent: ['title','recipient','date'].includes(row.kind) ? '0字' : '2字',
-        alignment: row.kind === 'title' ? '居中' : row.kind === 'date' ? '右对齐' : row.kind === 'body' ? '两端对齐' : '左对齐' };
+        size: row.kind === 'title' ? '22磅' : '16磅',
+        indent: row.kind === 'date' ? '首行0字，右空4字' : row.kind === 'signature' && rightTarget !== undefined
+          ? `首行0字，右空${rightTarget / 100}字（以成文日期为准居中）` : ['title','recipient'].includes(row.kind) ? '0字' : '2字',
+        alignment: row.kind === 'title' ? '居中' : row.kind === 'date' || row.kind === 'signature' ? '右对齐' : row.kind === 'body' ? '两端对齐' : '左对齐' };
       next.set(pos, { signature, row }); rows.push(row);
+      lineLog.push(visible.endsWith('\r') ? { kind: 'text', text: visible.trim() } : { kind: 'barrier', text: '' });
       row.fonts.forEach(f => fonts.add(f));
 
     }
@@ -268,9 +369,9 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       if (current && current.until <= Date.now()) delete runtime.__docreviewLiveLayoutV2;
     }, 30_100);
     const labels: Record<Check, string> = { font: '字体', size: '字号', spacing: '字符间距', scaling: '字符缩放',
-      indent: '首行缩进', alignment: '对齐', line: '固定行距', before: '段前', after: '段后', widow: '孤行控制' };
+      indent: '缩进', alignment: '对齐', line: '固定行距', before: '段前', after: '段后', widow: '孤行控制' };
     const expected: Record<Check, string> = { font: '按公文标题、各级标题和正文分类', size: '公文标题22磅，其余16磅', spacing: '0磅', scaling: '100%',
-      indent: '标题/主送/日期0字，其余2字', alignment: '标题居中、日期右对齐、正文两端、其余左对齐', line: '固定28磅', before: '0磅、0行、关闭自动', after: '0磅、0行、关闭自动', widow: '关闭' };
+      indent: '标题/主送0字，成文日期右空4字，署名以日期居中，其余首行2字', alignment: '标题居中、日期和署名右对齐、正文两端、其余左对齐', line: '固定28磅', before: '0磅、0行、关闭自动', after: '0磅、0行、关闭自动', widow: '关闭' };
     const emittedAnchors = new Set<number>();
     const items = (Object.keys(labels) as Check[]).map(k => {
       const targets = [...rows, ...blankRows.filter(r => r.checks[k] !== undefined)].sort((a, b) => a.paragraph - b.paragraph);
@@ -335,6 +436,35 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     }
     items.push(item('sections', '各节纸张与页边距', 'A4；上37、下35、左28、右26毫米，允许1毫米误差',
       `节${sections.size}；不符${sectionBad}节；无法确认${sectionUnknown}节${shownSection}`, sectionBad ? 'mismatch' : !sections.size || sectionUnknown ? 'unchecked' : 'match'));
+    // 落款空行: blank lines between the body and the first signature line
+    // (should be 3) and inside the signature block (should be 0).
+    const spacing: { gap: number; inner: number }[] = [];
+    for (let date = 0; date < lineLog.length; date++) {
+      if (lineLog[date]!.kind !== 'text' || !isDateLine(lineLog[date]!.text)) continue;
+      const blanksAbove = (from: number): number => { let n = 0; while (from - n >= 0 && lineLog[from - n]!.kind === 'blank' && n < 3) n++; return n; };
+      const blanksBelow = (from: number): number => { let n = 0; while (from + n < lineLog.length && lineLog[from + n]!.kind === 'blank' && n < 3) n++; return n; };
+      let first = date, found = 0, inner = 0;
+      while (found < 2) {
+        const gap = blanksAbove(first - 1), at = first - 1 - gap;
+        if (gap > 2 || at < 0 || lineLog[at]!.kind !== 'text' || !isSignatureCandidate(lineLog[at]!.text)) break;
+        inner += gap; first = at; found++;
+      }
+      if (!found) continue;
+      let gap = 0, bodyEnd = first - 1;
+      while (bodyEnd >= 0 && lineLog[bodyEnd]!.kind === 'blank') { gap++; bodyEnd--; }
+      if (bodyEnd < 0 || lineLog[bodyEnd]!.kind !== 'text') continue;
+      for (let last = date; ;) {
+        const below = blanksBelow(last + 1), at = last + 1 + below;
+        if (below > 2 || at >= lineLog.length || lineLog[at]!.kind !== 'text' || !isNoteLine(lineLog[at]!.text)) break;
+        inner += below; last = at;
+      }
+      spacing.push({ gap, inner });
+    }
+    if (spacing.length) {
+      const shown = spacing.find(s => s.gap !== 3 || s.inner !== 0) ?? spacing[0]!;
+      items.push(item('signature-spacing', '落款空行', '落款单位与正文之间空3行，落款单位、成文日期、联系人之间不空行',
+        `正文后空${shown.gap}行；落款内空${shown.inner}行`, spacing.every(s => s.gap === 3 && s.inner === 0) ? 'match' : 'mismatch'));
+    }
     items.push(item('keep', '段落分页属性', '结合版面核对标题与下文、段内分页', `与下段同页${keepNext}段；段中不分页${keepLines}段；段前分页${pageBreaks}段；这些设置不自动判错`));
     const nativeApi = get(data, 'api');
     const idle = call(nativeApi, 'isWholeIdle'), queries = call(nativeApi, 'hasQueryCommands'), updating = get(typo, 'isupdating');

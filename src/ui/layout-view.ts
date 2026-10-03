@@ -61,8 +61,8 @@ const LIVE_FIELDS: Readonly<Record<string, LiveField>> = {
   'live-size': { label: '字号', expected: '公文标题22磅（二号），其余16磅（三号）' },
   'live-spacing': { label: '字符间距', expected: '标准（0磅）' },
   'live-scaling': { label: '字符缩放', expected: '100%' },
-  'live-indent': { label: '首行缩进', expected: '公文标题、主送机关、成文日期不缩进，其余首行缩进2字' },
-  'live-alignment': { label: '对齐方式', expected: '公文标题居中，成文日期右对齐，正文两端对齐，其余左对齐' },
+  'live-indent': { label: '缩进', expected: '公文标题、主送机关不缩进；成文日期右空4字，发文机关署名以成文日期为准居中；联系人和正文首行缩进2字' },
+  'live-alignment': { label: '对齐方式', expected: '公文标题居中，成文日期和发文机关署名右对齐，正文两端对齐，其余左对齐' },
   'live-line': { label: '行距', expected: '固定值28磅' },
   'live-before': { label: '段前间距', expected: '0，不使用“自动”' },
   'live-after': { label: '段后间距', expected: '0，不使用“自动”' },
@@ -503,6 +503,19 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
       key: fontResources.id, label: '字体显示', status: 'mismatch',
       problem: resources === null ? '部分字体未能加载，显示的字形可能被替换' : `有 ${resources.failed} 种字体未能加载，显示的字形可能被替换`,
       current: null, expected: '公文所用字体均能正常加载', rows: [],
+    } });
+  }
+  const spacing = liveById.get('live-signature-spacing');
+  if (spacing !== undefined && spacing.status !== 'unchecked') {
+    const counts = parseFixed(/^正文后空(\d+)行；落款内空(\d+)行$/u, ['gap', 'inner'], spacing.observed);
+    const parts = counts === null ? ['落款前后的空行不符合要求'] : [
+      counts.gap !== 3 ? `落款单位与正文之间空 ${counts.gap} 行（应为 3 行）` : '',
+      counts.inner > 0 ? `落款单位、日期、联系人之间有 ${counts.inner} 个空行` : '',
+    ].filter(Boolean);
+    entries.push({ label: '落款空行', item: {
+      key: spacing.id, label: '落款空行', status: spacing.status,
+      problem: spacing.status === 'mismatch' ? parts.join('；') : null,
+      current: null, expected: '落款单位与正文之间空 3 行；落款单位、成文日期、联系人之间不空行', rows: [],
     } });
   }
   const numbering = parseNumbering(liveById.get('live-numbering')?.observed ?? null);

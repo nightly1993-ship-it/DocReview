@@ -142,6 +142,7 @@ Background 内存 ledger 只用于去重/失败关闭，不恢复执行。Worker
 - Background 注入独立 one-shot MAIN（`docreview-reveal`），唯一 WPS frame。核对应 Range.Text 后只调用 `Select`/`SetRange`。禁止赋值 Text、Font、ParagraphFormat、Highlight，禁止 Save/Undo。
 - 失败不进入 `uncertain`、不锁写入。无跳转能力返回 `api-unsupported`。
 - 不持久化位置；每次点击重新定位。
+- 隐藏修订（2.1.53）：四个已核对构建上文档含隐藏的删除修订时，先用与写入相同的稳定可见正文把原文定位到可见坐标，再按隐藏区间映射为原生坐标；只有该坐标的 `Range.Text` 恰好等于宿主投影才选中，否则回到下述 Range 校准。核稿卡片与格式检查段落定位共用此路径，仍只调用 `Select`/`SetRange`。
 - 跳转从新鲜复读开始到 MAIN 返回结束占用页面操作槽，与接受、版式套用互斥；期间侧栏禁用新的跳转、接受、重新读取。不得覆盖前一次复读的回调，不排队自动写入。
 - 跳转结果绑定 document/session 与 review generation；文档失效后清除定位提示并丢弃迟到反馈。接受开始即清除旧定位提示。
 - 跳转成功不代表可以接受：跳转允许的多处/容忍匹配不用于写入授权。写前读取失败与该条无法唯一定位分别提示，仍按原有门禁拒写。
