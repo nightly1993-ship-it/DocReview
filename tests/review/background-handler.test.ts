@@ -352,6 +352,60 @@ describe('handleBackgroundMessage', () => {
     expect(reveal).not.toHaveBeenCalled();
   });
 
+  describe('editor document identity (code review P1)', () => {
+    const TARGET = 'SYNTHETICDOC0001:0123abcd';
+    const writeRequest = { transactionId: 'tx-1', phase: 'write', rawStart: 0, rawEnd: 2, originalText: '事项', suggestedText: '事宜' };
+    const revealRequest = { rawStart: 0, rawEnd: 2, originalText: '事项' };
+
+    it('passes a bound write, locate and apply on to the injectors', async () => {
+      const write = vi.fn(async (): Promise<OneShotWriteOutcome> => ({ ok: true, textAfter: 'x' }));
+      const reveal = vi.fn(async () => ({ ok: true as const }));
+      const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({ ok: false, errorCode: 'target-ambiguous' }));
+      const d = { ...deps(fakeWriter({ write }), fakeLayoutReader(), fakeLayoutApplier({ apply })), revealer: { reveal } };
+      await handleBackgroundMessage(d, { type: 'docreview-write', request: writeRequest, target: TARGET }, 42);
+      expect(write).toHaveBeenCalledWith(expect.objectContaining({ transactionId: 'tx-1' }), 42, TARGET);
+      await handleBackgroundMessage(d, { type: 'docreview-reveal', request: revealRequest, target: TARGET }, 42);
+      expect(reveal).toHaveBeenCalledWith(revealRequest, 42, TARGET);
+      expect(await handleBackgroundMessage(d, { type: 'docreview-layout-apply', tableScanComplete: true, target: TARGET }, 42))
+        .toEqual({ ok: false, error: 'target-ambiguous' });
+      expect(apply).toHaveBeenCalledWith(42, undefined, true, [], TARGET);
+    });
+
+    it.each([
+      ['an address', 'http://192.168.1.7:8089/doc'],
+      ['a bare frame number', '4'],
+      ['a non-string', 4],
+      ['an over-long value', `${'A'.repeat(129)}:0123abcd`],
+    ])('rejects %s as an identity before any injection', async (_name, target) => {
+      const write = vi.fn();
+      const reveal = vi.fn();
+      const apply = vi.fn();
+      const d = { ...deps(fakeWriter({ write }), fakeLayoutReader(), fakeLayoutApplier({ apply })), revealer: { reveal } };
+      for (const message of [
+        { type: 'docreview-write', request: writeRequest, target },
+        { type: 'docreview-reveal', request: revealRequest, target },
+        { type: 'docreview-layout-apply', target },
+      ]) {
+        expect(await handleBackgroundMessage(d, message, 42)).toEqual({ ok: false, error: 'payload-invalid' });
+      }
+      expect(write).not.toHaveBeenCalled();
+      expect(reveal).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+    });
+
+    it('answers an identity query only with a resolved opaque identity', async () => {
+      const resolve = vi.fn(async (): Promise<string | undefined> => TARGET);
+      const d = { ...deps(), wpsTarget: { resolve } };
+      expect(await handleBackgroundMessage(d, { type: 'docreview-wps-target' }, 42)).toEqual({ ok: true, target: TARGET });
+      expect(resolve).toHaveBeenCalledWith(42);
+      resolve.mockResolvedValueOnce(undefined);
+      expect(await handleBackgroundMessage(d, { type: 'docreview-wps-target' }, 42)).toEqual({ ok: false, error: 'target-ambiguous' });
+      resolve.mockResolvedValueOnce('http://192.168.1.7:8089/doc');
+      expect(await handleBackgroundMessage(d, { type: 'docreview-wps-target' }, 42)).toEqual({ ok: false, error: 'target-ambiguous' });
+      expect(await handleBackgroundMessage(d, { type: 'docreview-wps-target', extra: 1 }, 42)).toEqual({ ok: false, error: 'payload-invalid' });
+    });
+  });
+
   it('runs generic PKCE token exchange through a reserved credential generation', async () => {
     const profile: ProviderProfile = {
       ...createDeepSeekPreset(),

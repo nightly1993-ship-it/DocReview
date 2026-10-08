@@ -373,6 +373,14 @@ describe('parseChatResponse', () => {
     ).toEqual({ ok: true, text: '答复', servedModel: 'grok-4.5' });
   });
 
+  it('accepts the requested model of this turn and rejects a malformed one', () => {
+    expect(parseChatResponse({ ok: true, text: '答复', requestedModel: 'grok-4.5', servedModel: 'grok-4.5-0601' }))
+      .toEqual({ ok: true, text: '答复', requestedModel: 'grok-4.5', servedModel: 'grok-4.5-0601' });
+    expect(parseChatResponse({ ok: true, text: '答复', requestedModel: 'bad\nmodel' })).toBeNull();
+    expect(parseReviewResponse({ ok: true, value: {}, requestedModel: 'deepseek-flash' }))
+      .toEqual({ ok: true, value: {}, requestedModel: 'deepseek-flash' });
+  });
+
   it('rejects ok:false, non-objects, empty/overlong text, and extra keys', () => {
     expect(parseChatResponse({ ok: false, error: 'no-key' })).toBeNull();
     expect(parseChatResponse('junk')).toBeNull();
@@ -438,6 +446,12 @@ describe('parseReviewResponse', () => {
 });
 
 describe('isBackgroundResponse', () => {
+  it('accepts only an exact opaque editor document identity', () => {
+    expect(isBackgroundResponse({ ok: true, target: 'SYNTHETICDOC0001:0123abcd' })).toBe(true);
+    expect(isBackgroundResponse({ ok: true, target: 'http://192.168.1.7:8089/doc' })).toBe(false);
+    expect(isBackgroundResponse({ ok: true, target: 'SYNTHETICDOC0001:0123abcd', text: 'x' })).toBe(false);
+    expect(isBackgroundResponse({ ok: true, target: 4 })).toBe(false);
+  });
   it('accepts has-key, review-value, write-outcome, and error responses', () => {
     expect(
       isBackgroundResponse({

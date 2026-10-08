@@ -340,6 +340,14 @@ describe('discoverSavedDocxUrl（A29：优先页面自身鉴权下载链接）',
     expect(discoverSavedDocxUrl(noEditor)).toBeUndefined();
   });
 
+  it('不采用 fileid 与编辑器不一致的唯一链接（可能是附件）', () => {
+    const mismatched = docWithAnchors(
+      [anchor(authLink('222'))],
+      [iframe(`${origin}/docs/e9/weboffice_wps.jsp?fileid=111`)],
+    );
+    expect(discoverSavedDocxUrl(mismatched)).toBeUndefined();
+  });
+
   it('fetchSavedDocx 使用页面链接加击穿参数请求，鉴权参数原样保留', async () => {
     const fetchImpl = vi.fn(async () => response(goodBytes));
     await expect(

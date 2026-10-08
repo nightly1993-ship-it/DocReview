@@ -8,7 +8,8 @@
 - 页面消息和 MAIN world 不是写入授权来源；
 - Accept 必须来自扩展 Shadow UI 的可信用户事件；合成 click 拒绝；
 - 常驻 MAIN reader 不包含写命令或任意 WPS 方法转发；
-- 写入使用 one-shot MAIN，只定向一个重新验证的 WPS frame，禁止 `allFrames`。
+- 写入使用 one-shot MAIN，只定向一个重新验证的 WPS frame，禁止 `allFrames`；
+- frameId 跨导航不变，因此写入、恢复、只读定位与版式套用还绑定会话读取时的编辑器文档身份（`documentId` 与地址摘要，2.1.54），身份不一致在派发前拒绝，并按 `documentIds` 注入。
 
 ## 文本 Transaction
 
@@ -22,7 +23,7 @@ prepared → applying → verified
 门禁分层：
 
 1. Content Script：新鲜复读、session/fingerprint 校验、LocalResolver 唯一定位；
-2. Background：确认唯一批准 WPS frame，单 frame 注入；
+2. Background：确认唯一批准 WPS frame 且文档身份与请求一致，只注入该文档；注入设等待上限（写入 60 秒、套用 270 秒），超时按结果不明处理，不重试；
 3. one-shot MAIN：Range 当前原文匹配才写；
 4. Isolated：写后全文复读；不能证明成功则受保护恢复或进入 `uncertain`。
 
@@ -36,6 +37,7 @@ V1.0 的同段纯文本短片段和唯一定位规则继续适用。2026-09-12�
 
 - 当前不持久化 transaction ledger；页面内 `writing/writeLocked` 串行和失败关闭是权威状态；
 - Background 重启/返回丢失不重放，页面按 `uncertain` 处理；
+- 文档身份只证明 frame 仍是读取时的那份文档，不替代新鲜复读、唯一定位和 MAIN 内 Range 复核；身份只在扩展内部流转；
 - WPS `Range.Text` 在复杂段落可能影响局部格式，仍只承诺测试文档中的最小差异替换；
 - 探针空正文写 `test` 和 `allFrames` 可逆测试不得再运行或复制。
 

@@ -347,6 +347,17 @@ function firstElementBlock(markup: string, localName: string): string | undefine
   return markup.slice(open.index, end);
 }
 
+/**
+ * Current formatting only: tracked changes keep the previous properties in
+ * *PrChange elements and deleted content in del/moveFrom. Those are history,
+ * not the effective format, so they are removed before any property lookup;
+ * a property the current markup does not set stays unknown.
+ */
+const REVISION_HISTORY = /<((?:[A-Za-z_][\w.-]*:)?(?:pPrChange|rPrChange|sectPrChange|numPrChange|tblPrChange|tblGridChange|trPrChange|tcPrChange|del|moveFrom))(?=[\s/>])(?:[^>]*?\/>|[^>]*>[\s\S]*?<\/\1\s*>)/giu;
+export function withoutRevisionHistory(markup: string): string {
+  return markup.replace(REVISION_HISTORY, '');
+}
+
 function parseParagraphFields(paragraph: string): Omit<DocxParagraph, 'prefix'> {
   const fields: Omit<DocxParagraph, 'prefix'> = parseFontAndSize(paragraph);
 
@@ -508,7 +519,9 @@ function readSpacingAttrs(pPrBlock: string): StyleSpacingEntry {
  * offending entry is skipped so spacing inheritance stays best-effort and the
  * check falls back to 未标注 (fail-closed) instead of erroring.
  */
-function parseStyleSpacingIndex(stylesXml: string): StyleSpacingIndex {
+function parseStyleSpacingIndex(rawStylesXml: string): StyleSpacingIndex {
+  // Style definitions can carry tracked formatting changes too.
+  const stylesXml = withoutRevisionHistory(rawStylesXml);
   const index: StyleSpacingIndex = {
     spacing: new Map(),
     basedOn: new Map(),
@@ -653,7 +666,7 @@ function parseParagraphs(
       truncated = true;
       break;
     }
-    const block = match[0];
+    const block = withoutRevisionHistory(match[0]);
     const inTable = insideAnyInterval(intervals, match.index);
     const fields = parseParagraphFields(block);
     // 段前/段后无直接值时解析样式/文档默认继承：13磅这类“未标注但生效”的

@@ -92,6 +92,7 @@ import {
   executeOneShotLayoutApply,
   type LayoutApplyOutcome,
 } from '../src/wps/one-shot-layout-apply';
+import { wpsTargetOf } from '../src/wps/wps-target';
 
 const storageAdapter: LocalStorageAdapter = {
   get: (key) => browser.storage.local.get(key),
@@ -189,17 +190,20 @@ const WPS_ORIGIN = 'http://192.168.1.7:8089';
 /**
  * Finds the single approved WPS frame in the sender tab. Returns the frameId
  * only when exactly one frame has the WPS origin; 0 or >1 is ambiguous and
- * fails closed. Never writes to all frames.
+ * fails closed. Never writes to all frames. `target` is the opaque identity of
+ * the frame's current document (see wps-target.ts).
  */
 async function findWpsFrameId(
   tabId: number,
-): Promise<{ ok: true; frameId: number } | { ok: false }> {
-  let frames: { frameId: number; url: string }[] | null;
+): Promise<{ ok: true; frameId: number; documentId?: string; target?: string } | { ok: false }> {
+  let frames: { frameId: number; url: string; documentId?: string }[] | null;
   try {
     const all = await browser.webNavigation.getAllFrames({ tabId });
     frames = (all ?? []).map((frame) => ({
       frameId: frame.frameId,
       url: frame.url,
+      ...((frame as { documentId?: unknown }).documentId === undefined ? {}
+        : { documentId: String((frame as { documentId?: unknown }).documentId) }),
     }));
   } catch {
     return { ok: false };
@@ -212,31 +216,67 @@ async function findWpsFrameId(
     }
   });
   if (wpsFrames.length !== 1) return { ok: false };
-  return { ok: true, frameId: wpsFrames[0]!.frameId };
+  const frame = wpsFrames[0]!;
+  const target = wpsTargetOf(frame.documentId, frame.url);
+  return { ok: true, frameId: frame.frameId,
+    ...(frame.documentId === undefined || target === undefined ? {} : { documentId: frame.documentId, target }) };
+}
+
+/**
+ * Where to inject. With an expected identity the frame must still hold that
+ * very document, and the injection is pinned to its documentId: a navigation
+ * after this check makes executeScript fail instead of reaching a new document.
+ */
+async function injectionTarget(
+  tabId: number,
+  expected?: string,
+): Promise<{ tabId: number; frameIds: number[] } | { tabId: number; documentIds: string[] } | undefined> {
+  const frame = await findWpsFrameId(tabId);
+  if (!frame.ok) return undefined;
+  if (expected === undefined) return { tabId, frameIds: [frame.frameId] };
+  if (frame.target !== expected || frame.documentId === undefined) return undefined;
+  return { tabId, documentIds: [frame.documentId] };
+}
+
+/**
+ * Upper bound for one injected operation. A bridge promise that never settles
+ * must not keep the page busy forever: the caller maps the rejection to its
+ * own failure (a write or apply already dispatched becomes "result unknown",
+ * which locks the page; nothing is retried). Apply stays below Chrome's
+ * five-minute limit for a single extension event.
+ */
+const INJECTION_DEADLINE_MS = { read: 60_000, reveal: 30_000, write: 60_000, apply: 270_000 } as const;
+function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('injection-deadline')), ms); }),
+  ]).finally(() => { if (timer !== undefined) clearTimeout(timer); });
 }
 
 const writer = {
   async write(
     request: OneShotWriteArgs,
     tabId?: number,
+    expected?: string,
   ): Promise<OneShotWriteOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'write-failed' };
     }
-    const target = await findWpsFrameId(tabId);
-    if (!target.ok) {
+    const target = await injectionTarget(tabId, expected);
+    if (target === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     try {
-      const results = await browser.scripting.executeScript<
+      const results = await withDeadline(browser.scripting.executeScript<
         [OneShotWriteArgs],
         Promise<OneShotWriteOutcome>
       >({
-        target: { tabId, frameIds: [target.frameId] },
+        target,
         world: 'MAIN',
         func: executeOneShotWrite,
         args: [request],
-      });
+      }), INJECTION_DEADLINE_MS.write);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'verify-failed' };
@@ -261,24 +301,25 @@ const revealer = {
   async reveal(
     request: OneShotRevealArgs,
     tabId?: number,
+    expected?: string,
   ): Promise<OneShotRevealOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'inject-failed' };
     }
-    const target = await findWpsFrameId(tabId);
-    if (!target.ok) {
+    const target = await injectionTarget(tabId, expected);
+    if (target === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     try {
-      const results = await browser.scripting.executeScript<
+      const results = await withDeadline(browser.scripting.executeScript<
         [OneShotRevealArgs],
         Promise<OneShotRevealOutcome>
       >({
-        target: { tabId, frameIds: [target.frameId] },
+        target,
         world: 'MAIN',
         func: executeOneShotReveal,
         args: [request],
-      });
+      }), INJECTION_DEADLINE_MS.reveal);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'inject-failed' };
@@ -305,14 +346,14 @@ const listLabelsReader = {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     try {
-      const results = await browser.scripting.executeScript<
+      const results = await withDeadline(browser.scripting.executeScript<
         [],
         Promise<OneShotListLabelsReadOutcome>
       >({
         target: { tabId, frameIds: [target.frameId] },
         world: 'MAIN',
         func: executeOneShotListLabelsRead,
-      });
+      }), INJECTION_DEADLINE_MS.read);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'inject-failed' };
@@ -334,23 +375,23 @@ const layoutReader = {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     try {
-      const liveResults = await browser.scripting.executeScript({
+      const liveResults = await withDeadline(browser.scripting.executeScript({
         target: { tabId, frameIds: [target.frameId] }, world: 'MAIN', func: executeOneShotLiveLayoutRead,
-      });
+      }), INJECTION_DEADLINE_MS.read);
       const candidates = liveResults[0]?.result?.items;
       const liveItems = Array.isArray(candidates) && candidates.length <= 32
         ? candidates.map(parseLayoutFinding) : [];
       const live = liveItems.length && liveItems.every((i): i is NonNullable<typeof i> => i !== null && i.source === 'live-editor')
         ? { items: liveItems } : undefined;
       if (liveOnly) return { ok: true, values: {}, ...(live ? { live } : {}) };
-      const results = await browser.scripting.executeScript<
+      const results = await withDeadline(browser.scripting.executeScript<
         [],
         Promise<OneShotLayoutReadOutcome>
       >({
         target: { tabId, frameIds: [target.frameId] },
         world: 'MAIN',
         func: executeOneShotLayoutRead,
-      });
+      }), INJECTION_DEADLINE_MS.read);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'inject-failed' };
@@ -362,26 +403,36 @@ const layoutReader = {
   },
 };
 
+/** Current identity of the single WPS editor document in the sender tab. */
+const wpsTarget = {
+  async resolve(tabId?: number): Promise<string | undefined> {
+    if (tabId === undefined) return undefined;
+    const frame = await findWpsFrameId(tabId);
+    return frame.ok ? frame.target : undefined;
+  },
+};
+
 const layoutApplier = {
   async apply(
     tabId?: number,
     tablePrefixes?: readonly string[],
     tableScanComplete?: boolean,
     styleSpacingNames?: readonly string[],
+    expected?: string,
   ): Promise<LayoutApplyOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
-    const target = await findWpsFrameId(tabId);
-    if (!target.ok) {
+    const target = await injectionTarget(tabId, expected);
+    if (target === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     try {
-      const results = await browser.scripting.executeScript<
+      const results = await withDeadline(browser.scripting.executeScript<
         [readonly string[], boolean, readonly string[]],
         Promise<LayoutApplyOutcome>
       >({
-        target: { tabId, frameIds: [target.frameId] },
+        target,
         world: 'MAIN',
         func: executeOneShotLayoutApply,
         args: [
@@ -389,7 +440,7 @@ const layoutApplier = {
           tableScanComplete === true,
           styleSpacingNames ?? [],
         ],
-      });
+      }), INJECTION_DEADLINE_MS.apply);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'inject-failed' };
@@ -471,6 +522,7 @@ const deps = {
   layoutReader,
   listLabelsReader,
   layoutApplier,
+  wpsTarget,
   oauth: {
     getRedirectUrl: () => browser.identity.getRedirectURL(),
     launch: async (url: string) => {

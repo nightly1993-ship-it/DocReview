@@ -307,11 +307,14 @@ export async function executeOneShotLayoutApply(
   const readPrefix = (value: string): string =>
     value.replace(/\r/gu, '').trim().slice(0, 24);
 
-  const isOrdinalPrefix = (value: string): boolean =>
-    /^[一二三四五六七八九十]+、/u.test(value) ||
-    /^（[一二三四五六七八九十]+）/u.test(value) ||
-    /^\d+\./u.test(value) ||
-    /^（\d+）/u.test(value);
+  // 序号标题：与实时检查、已保存检查同一组规则（全角/半角括号与数字，
+  // 含百千零〇；“1.5亿元”这类小数开头不算三级标题）。
+  const headingKindOf = (value: string): 'h1' | 'h2' | 'h3' | 'h4' | undefined =>
+    /^[零〇一二三四五六七八九十百千]+、/u.test(value) ? 'h1'
+      : /^[（(][零〇一二三四五六七八九十百千]+[）)]/u.test(value) ? 'h2'
+        : /^[0-9０-９]+[.．](?![0-9０-９])/u.test(value) ? 'h3'
+          : /^[（(][0-9０-９]+[）)]/u.test(value) ? 'h4' : undefined;
+  const isOrdinalPrefix = (value: string): boolean => headingKindOf(value) !== undefined;
 
   // WPS 在 Range.Text 尾部附加 \u0007 段落标记。用 replaceAll 剥离，
   // 避免控制字符进入正则字面量（no-control-regex）。
@@ -436,10 +439,8 @@ export async function executeOneShotLayoutApply(
     allowFormatTitleFallback = true,
   ): Promise<ParagraphKind> => {
     const trimmed = prefix.trim();
-    if (/^[一二三四五六七八九十]+、/u.test(trimmed)) return 'h1';
-    if (/^（[一二三四五六七八九十]+）/u.test(trimmed)) return 'h2';
-    if (/^\d+\./u.test(trimmed)) return 'h3';
-    if (/^（\d+）/u.test(trimmed)) return 'h4';
+    const heading = headingKindOf(trimmed);
+    if (heading !== undefined) return heading;
     if (!allowFormatTitleFallback) return 'body';
 
     // This is only a fallback for hosts that expose existing read-only format
@@ -895,195 +896,217 @@ export async function executeOneShotLayoutApply(
     applicationCandidates: readonly unknown[],
     flushBeforeTextWrite: () => Promise<void>,
   ): Promise<LeadingSpaceResult> => {
-    // The paragraph mark is not part of the user text to clean.
-    const spaceCharPattern = /[\u3000\u00a0\u2000-\u200A\u202F\u205F \t]/u;
-    const isSpaceChar = (value: string): boolean =>
-      value.length === 1 && spaceCharPattern.test(value);
-    const body = stripBell(paragraphText).replace(/\r+$/u, '');
-    const match = LEADING_SPACE_SPAN.exec(body);
+    // Any exception after a Text write was issued leaves the paragraph in an
+    // unknown state: stop the apply (apply-failed) instead of continuing.
+    let issued = false;
+    const writeText = (holder: unknown, value: string): boolean => {
+      issued = true;
+      return assign(holder, 'Text', value);
+    };
+    const run = async (): Promise<LeadingSpaceResult> => {
+      // The paragraph mark is not part of the user text to clean.
+      const spaceCharPattern = /[\u3000\u00a0\u2000-\u200A\u202F\u205F \t]/u;
+      const isSpaceChar = (value: string): boolean =>
+        value.length === 1 && spaceCharPattern.test(value);
+      const body = stripBell(paragraphText).replace(/\r+$/u, '');
+      const match = LEADING_SPACE_SPAN.exec(body);
 
-    const readFirstCharacterRange = async (): Promise<unknown> => {
-      const live = readLive(paragraphRange, 'Characters');
-      const tryCall = async (work: () => unknown): Promise<unknown> => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const item = await Promise.race([
-            maybeAwait(work()),
-            new Promise<undefined>((resolve) => {
-              timer = setTimeout(() => resolve(undefined), 250);
-            }),
-          ]);
-          return isObjectLike(item) ? item : undefined;
-        } catch {
-          return undefined;
-        } finally {
-          if (timer !== undefined) clearTimeout(timer);
-        }
-      };
-      if (typeof live === 'function') {
-        const item = await tryCall(() =>
-          (live as (value: unknown) => unknown).call(paragraphRange, 1),
-        );
-        if (item !== undefined) return item;
-      }
-      if (isObjectLike(live)) {
-        const itemFn = readLive(live, 'Item');
-        if (typeof itemFn === 'function') {
-          return await tryCall(() =>
-            (itemFn as (value: unknown) => unknown).call(live, 1),
+      // The character range at a 1-based position: Characters(n) or Characters.Item(n).
+      const readCharacterRange = async (position: number): Promise<unknown> => {
+        const live = readLive(paragraphRange, 'Characters');
+        const tryCall = async (work: () => unknown): Promise<unknown> => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            const item = await Promise.race([
+              maybeAwait(work()),
+              new Promise<undefined>((resolve) => {
+                timer = setTimeout(() => resolve(undefined), 250);
+              }),
+            ]);
+            return isObjectLike(item) ? item : undefined;
+          } catch {
+            return undefined;
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+        if (typeof live === 'function') {
+          const item = await tryCall(() =>
+            (live as (value: unknown) => unknown).call(paragraphRange, position),
           );
+          if (item !== undefined) return item;
         }
-      }
-      return undefined;
-    };
-
-    const deleteHiddenLeadingSpaces = async (): Promise<LeadingSpaceResult> => {
-      let deleted = 0;
-      for (let index = 0; index < 8; index += 1) {
-        const first = await readFirstCharacterRange();
-        if (!isObjectLike(first)) break;
-        const raw = stripBell(await readText(first));
-        const visible = raw.replace(/\r/gu, '');
-        if (visible.length === 0) break;
-        const firstChar = visible.charAt(0);
-        if (!isSpaceChar(firstChar)) break;
-        let replacement: string;
-        if (visible.length === 1) {
-          replacement = '';
-        } else if (![...visible].every((char) => isSpaceChar(char))) {
-          break;
-        } else {
-          replacement = raw.includes('\r') ? '\r' : '';
+        if (isObjectLike(live)) {
+          const itemFn = readLive(live, 'Item');
+          if (typeof itemFn === 'function') {
+            return await tryCall(() =>
+              (itemFn as (value: unknown) => unknown).call(live, position),
+            );
+          }
         }
-        // Text 写前屏障：先排空未同步的纯格式批次（只 flush 真正判定要改字
-        // 的段）。屏障 await 期间宿主可能改动文字，之后必须重新取首字符范围
-        // 并严格核对一致才写；不可读或变化一律拒绝，不覆盖宿主改动。
-        await flushBeforeTextWrite();
-        const fresh = await readFirstCharacterRange();
-        if (!isObjectLike(fresh)) break;
-        const freshRaw = await readTextStrict(fresh);
-        if (
-          freshRaw === undefined ||
-          stripBell(freshRaw).replace(/\r/gu, '') !== visible ||
-          freshRaw.includes('\r') !== raw.includes('\r')
-        ) {
-          break;
-        }
-        if (!assign(fresh, 'Text', replacement)) break;
-        deleted += 1;
-      }
-      if (deleted === 0) return 'none';
-      await waitForEngineSettle(applicationCandidates);
-      return 'success';
-    };
+        return undefined;
+      };
+      const characterText = async (position: number): Promise<string | undefined> => {
+        const range = await readCharacterRange(position);
+        if (!isObjectLike(range)) return undefined;
+        const text = await readTextStrict(range);
+        return text === undefined ? undefined : stripBell(text);
+      };
 
-    if (match === null) return await deleteHiddenLeadingSpaces();
-    const spaces = match[1] ?? '';
-    const rest = body.slice(spaces.length);
-    if (spaces.length === 0 || rest.length === 0) return 'failed';
-
-    const textHolders = async (): Promise<unknown[]> => {
-      const holders: unknown[] = [];
-      if (isObjectLike(paragraphRange)) holders.push(paragraphRange);
-      try {
-        const resolved = await maybeAwait(paragraphRange);
-        if (isObjectLike(resolved) && !holders.includes(resolved)) {
-          holders.push(resolved);
-        }
-      } catch {
-        // Keep the live holder.
-      }
-      return holders.filter(
-        (holder) => typeof (holder as { then?: unknown }).then !== 'function',
-      );
-    };
-
-    const verifyCleared = async (): Promise<boolean> => {
-      for (const holder of await textHolders()) {
-        const afterText = await readText(holder);
-        const afterBody = stripBell(afterText).replace(/\r+$/u, '');
-        if (
-          afterBody.length > 0 &&
-          afterBody.startsWith(rest) &&
-          !/^[\u3000\u00a0\u2000-\u200A\u202F\u205F ]/u.test(afterBody)
-        ) {
-          return true;
-        }
-      }
-      return false;
-    };
-
-    // Preferred: delete only the leading span when Range(start,end) works.
-    // The builder walks the document-owner candidates (live ref then resolved
-    // document), so the subrange path stays compatible with both layers.
-    if (buildDocumentRange !== undefined && paragraphStart !== undefined) {
-      try {
-        const leadingRange = await maybeAwait(
-          buildDocumentRange(paragraphStart, paragraphStart + spaces.length),
-        );
-        if (
-          isObjectLike(leadingRange) &&
-          (await readText(leadingRange)) === spaces
-        ) {
-          // Text 写前屏障：先排空未同步的纯格式批次。屏障 await 期间宿主
-          // 可能改动文字，之后必须确认原段仍相等、重读 Start 并重建子
-          // Range 比对，全部通过才允许写；任一步失败落回整段守卫路径。
-          await flushBeforeTextWrite();
-          let confirmedHolder: unknown;
-          for (const holder of await textHolders()) {
-            const reconfirmed = await readTextStrict(holder);
-            if (reconfirmed === undefined) continue;
-            if (reconfirmed === paragraphText) confirmedHolder = holder;
+      // Range.Text may hide leading spaces that Characters still exposes. Each
+      // deletion is confirmed by a marker, the first non-space character, moving
+      // one position left. Nothing is written without that marker; a write the
+      // marker does not confirm stops the apply (no retry, no other channel).
+      const deleteHiddenLeadingSpaces = async (): Promise<LeadingSpaceResult> => {
+        let marker: string | undefined;
+        let markerAt = 0;
+        for (let position = 1; position <= 9; position += 1) {
+          const text = await characterText(position);
+          if (text === undefined || text.length !== 1 || text === '\r') return 'none';
+          if (!isSpaceChar(text)) {
+            marker = text;
+            markerAt = position;
             break;
           }
-          if (confirmedHolder !== undefined) {
-            const freshStartValue = await readNumber(confirmedHolder, 'Start');
-            if (freshStartValue !== undefined && freshStartValue >= 0) {
-              const freshParagraphStart = Math.floor(freshStartValue);
-              const freshLeadingRange = await maybeAwait(
-                buildDocumentRange(
-                  freshParagraphStart,
-                  freshParagraphStart + spaces.length,
-                ),
-              );
-              if (
-                isObjectLike(freshLeadingRange) &&
-                (await readText(freshLeadingRange)) === spaces
-              ) {
-                if (assign(freshLeadingRange, 'Text', '')) {
+        }
+        if (marker === undefined || markerAt <= 1) return 'none';
+        let deleted = 0;
+        for (let remaining = markerAt - 1; remaining > 0; remaining -= 1) {
+          // Text 写前屏障：先排空未同步的纯格式批次。屏障 await 期间宿主可能
+          // 改动文字，之后重新确认首字仍是空格、标记字仍在原位才写。
+          await flushBeforeTextWrite();
+          const fresh = await readCharacterRange(1);
+          const freshText = isObjectLike(fresh) ? await readTextStrict(fresh) : undefined;
+          if (freshText === undefined || freshText.length !== 1 || !isSpaceChar(freshText)
+            || await characterText(remaining + 1) !== marker) break;
+          if (!writeText(fresh, '')) throw GROUP_STRICT_ERROR;
+          await waitForEngineSettle(applicationCandidates);
+          if (await characterText(remaining) !== marker) throw GROUP_STRICT_ERROR;
+          deleted += 1;
+        }
+        return deleted === 0 ? 'failed' : 'success';
+      };
+
+      if (match === null) return await deleteHiddenLeadingSpaces();
+      const spaces = match[1] ?? '';
+      const rest = body.slice(spaces.length);
+      if (spaces.length === 0 || rest.length === 0) return 'failed';
+
+      const textHolders = async (): Promise<unknown[]> => {
+        const holders: unknown[] = [];
+        if (isObjectLike(paragraphRange)) holders.push(paragraphRange);
+        try {
+          const resolved = await maybeAwait(paragraphRange);
+          if (isObjectLike(resolved) && !holders.includes(resolved)) {
+            holders.push(resolved);
+          }
+        } catch {
+          // Keep the live holder.
+        }
+        return holders.filter(
+          (holder) => typeof (holder as { then?: unknown }).then !== 'function',
+        );
+      };
+
+      const verifyCleared = async (): Promise<boolean> => {
+        for (const holder of await textHolders()) {
+          const afterText = await readText(holder);
+          const afterBody = stripBell(afterText).replace(/\r+$/u, '');
+          if (
+            afterBody.length > 0 &&
+            afterBody.startsWith(rest) &&
+            !/^[\u3000\u00a0\u2000-\u200A\u202F\u205F ]/u.test(afterBody)
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      // Preferred: delete only the leading span when Range(start,end) works.
+      // The builder walks the document-owner candidates (live ref then resolved
+      // document), so the subrange path stays compatible with both layers.
+      if (buildDocumentRange !== undefined && paragraphStart !== undefined) {
+        try {
+          const leadingRange = await maybeAwait(
+            buildDocumentRange(paragraphStart, paragraphStart + spaces.length),
+          );
+          if (
+            isObjectLike(leadingRange) &&
+            (await readText(leadingRange)) === spaces
+          ) {
+            // Text 写前屏障：先排空未同步的纯格式批次。屏障 await 期间宿主
+            // 可能改动文字，之后必须确认原段仍相等、重读 Start 并重建子
+            // Range 比对，全部通过才允许写；任一步失败落回整段守卫路径。
+            await flushBeforeTextWrite();
+            let confirmedHolder: unknown;
+            for (const holder of await textHolders()) {
+              const reconfirmed = await readTextStrict(holder);
+              if (reconfirmed === undefined) continue;
+              if (reconfirmed === paragraphText) confirmedHolder = holder;
+              break;
+            }
+            if (confirmedHolder !== undefined) {
+              const freshStartValue = await readNumber(confirmedHolder, 'Start');
+              if (freshStartValue !== undefined && freshStartValue >= 0) {
+                const freshParagraphStart = Math.floor(freshStartValue);
+                const freshLeadingRange = await maybeAwait(
+                  buildDocumentRange(
+                    freshParagraphStart,
+                    freshParagraphStart + spaces.length,
+                  ),
+                );
+                if (
+                  isObjectLike(freshLeadingRange) &&
+                  (await readText(freshLeadingRange)) === spaces
+                ) {
+                  // Once the deletion is issued its effect must be confirmed;
+                  // otherwise stop the apply instead of rewriting the paragraph.
+                  if (!writeText(freshLeadingRange, '')) throw GROUP_STRICT_ERROR;
                   await waitForEngineSettle(applicationCandidates);
                   if (await verifyCleared()) return 'success';
+                  throw GROUP_STRICT_ERROR;
                 }
               }
             }
           }
+        } catch (error) {
+          // After the deletion was issued nothing may fall through to a rewrite.
+          if (error === GROUP_STRICT_ERROR || issued) throw GROUP_STRICT_ERROR;
+          // Fall through to rewriting this paragraph's Text.
         }
-      } catch (error) {
-        if (error === GROUP_STRICT_ERROR) throw error;
-        // Fall through to rewriting this paragraph's Text.
       }
-    }
 
-    // Fallback: this OA bridge often cannot read Start/End, so the subrange
-    // path never runs. Rewrite the already-read paragraph Text only when the
-    // re-read still returns exactly the text this decision was based on; a
-    // failed (unreadable) or changed re-read skips the paragraph fail-closed
-    // instead of overwriting concurrent edits (M8: guarded space deletion).
-    const nextText = /\r$/u.test(paragraphText) ? `${rest}\r` : rest;
-    for (const holder of await textHolders()) {
-      const current = await readTextStrict(holder);
-      if (current === undefined || current !== paragraphText) continue;
-      // Text 写前屏障：整段重写同样必须先排空未同步的纯格式批次。屏障
-      // await 期间宿主可能改动文字，赋值前必须严格复读；变化或不可读一律
-      // 拒绝覆盖，不把读取失败当作允许写入。
-      await flushBeforeTextWrite();
-      const reconfirmed = await readTextStrict(holder);
-      if (reconfirmed === undefined || reconfirmed !== paragraphText) continue;
-      if (!assign(holder, 'Text', nextText)) continue;
-      await waitForEngineSettle(applicationCandidates);
-      if (await verifyCleared()) return 'success';
+      // Fallback: this OA bridge often cannot read Start/End, so the subrange
+      // path never runs. Rewrite the already-read paragraph Text only when the
+      // re-read still returns exactly the text this decision was based on; a
+      // failed (unreadable) or changed re-read skips the paragraph fail-closed
+      // instead of overwriting concurrent edits (M8: guarded space deletion).
+      const nextText = /\r$/u.test(paragraphText) ? `${rest}\r` : rest;
+      for (const holder of await textHolders()) {
+        const current = await readTextStrict(holder);
+        if (current === undefined || current !== paragraphText) continue;
+        // Text 写前屏障：整段重写同样必须先排空未同步的纯格式批次。屏障
+        // await 期间宿主可能改动文字，赋值前必须严格复读；变化或不可读一律
+        // 拒绝覆盖，不把读取失败当作允许写入。
+        await flushBeforeTextWrite();
+        const reconfirmed = await readTextStrict(holder);
+        if (reconfirmed === undefined || reconfirmed !== paragraphText) continue;
+        // A single rewrite: if it cannot be confirmed, stop the apply rather
+        // than trying another holder over a possibly changed paragraph.
+        if (!writeText(holder, nextText)) throw GROUP_STRICT_ERROR;
+        await waitForEngineSettle(applicationCandidates);
+        if (await verifyCleared()) return 'success';
+        throw GROUP_STRICT_ERROR;
+      }
+      return 'failed';
+    };
+    try {
+      return await run();
+    } catch (error) {
+      if (issued || error === GROUP_STRICT_ERROR) throw GROUP_STRICT_ERROR;
+      throw error;
     }
-    return 'failed';
   };
 
   interface StyleWriteResult {

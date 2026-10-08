@@ -54,6 +54,67 @@ describe('dispatched write reply loss', () => {
   });
 });
 
+describe('editor document binding (code review P1) and injection deadlines', () => {
+  const WPS_FRAME = { frameId: 4, url: 'http://192.168.1.7:8089/synthetic', documentId: 'SYNTHETICDOC0001' };
+  const reveal = { type: 'docreview-reveal', request: { rawStart: 0, rawEnd: 1, originalText: '甲' } };
+  const targetOf = async () => (await sendFrom(OA_SENDER, { type: 'docreview-wps-target' })) as { ok: boolean; target?: string };
+
+  it('reports an opaque identity of the editor document without its address', async () => {
+    mocks.frames.mockResolvedValue([WPS_FRAME]);
+    const reply = await targetOf();
+    expect(reply).toEqual({ ok: true, target: expect.stringMatching(/^SYNTHETICDOC0001:[0-9a-f]{8}$/u) });
+    expect(JSON.stringify(reply)).not.toContain('192.168');
+    mocks.frames.mockResolvedValue([{ ...WPS_FRAME, url: `${WPS_FRAME.url}#page=2` }]);
+    expect(await targetOf()).toEqual(reply);
+    mocks.frames.mockResolvedValue([WPS_FRAME, { ...WPS_FRAME, frameId: 5 }]);
+    expect(await targetOf()).toEqual({ ok: false, error: 'target-ambiguous' });
+  });
+
+  it('injects a bound write into that document only', async () => {
+    mocks.frames.mockResolvedValue([WPS_FRAME]);
+    const { target } = await targetOf();
+    mocks.execute.mockResolvedValue([{ result: { ok: true, textAfter: '乙' } }]);
+    expect(await sendFrom(OA_SENDER, { ...message, target })).toEqual({ ok: true, outcome: { ok: true, textAfter: '乙' } });
+    expect(mocks.execute.mock.calls[0]![0].target).toEqual({ tabId: 1, documentIds: ['SYNTHETICDOC0001'] });
+  });
+
+  it.each([
+    ['loaded another document', { ...WPS_FRAME, documentId: 'SYNTHETICDOC0002' }],
+    ['switched files in place', { ...WPS_FRAME, url: 'http://192.168.1.7:8089/another' }],
+  ])('refuses a bound write, locate and apply after the frame %s', async (_name, frame) => {
+    mocks.frames.mockResolvedValue([WPS_FRAME]);
+    const { target } = await targetOf();
+    mocks.frames.mockResolvedValue([frame]);
+    expect(await sendFrom(OA_SENDER, { ...message, target })).toEqual({ ok: true, outcome: { ok: false, errorCode: 'target-ambiguous' } });
+    expect(await sendFrom(OA_SENDER, { ...reveal, target })).toEqual({ ok: true, reveal: { ok: false, errorCode: 'target-ambiguous' } });
+    expect(await sendFrom(OA_SENDER, { type: 'docreview-layout-apply', target })).toEqual({ ok: false, error: 'target-ambiguous' });
+    expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it('treats a write or apply that never settles as unconfirmed and a read as failed, without retrying', async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.frames.mockResolvedValue([WPS_FRAME]);
+      mocks.execute.mockImplementation(() => new Promise(() => undefined));
+      const write = sendFrom(OA_SENDER, message);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await write).toEqual({ ok: true, outcome: { ok: false, errorCode: 'verify-failed' } });
+      let applied: unknown;
+      void sendFrom(OA_SENDER, { type: 'docreview-layout-apply' }).then((reply) => { applied = reply; });
+      await vi.advanceTimersByTimeAsync(269_999);
+      expect(applied).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(applied).toEqual({ ok: false, error: 'inject-failed' });
+      const read = sendFrom(OA_SENDER, { type: 'docreview-layout-read' });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await read).toEqual({ ok: false, error: 'inject-failed' });
+      expect(mocks.execute).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('background sender policy and storage access', () => {
   it('restricts extension storage to trusted contexts on start', () => {
     expect(mocks.setAccessLevel).toHaveBeenCalledWith({ accessLevel: 'TRUSTED_CONTEXTS' });

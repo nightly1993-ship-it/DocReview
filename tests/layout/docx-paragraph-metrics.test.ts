@@ -280,6 +280,30 @@ describe('parseDocxParagraphMetrics', () => {
     expect(merged.items.find(item => item.id === 'page')).toMatchObject({ status: 'match', source: 'saved-docx' });
   });
 
+  it('ignores formats recorded only in tracked-change history', async () => {
+    // Code review P2: pPrChange/rPrChange hold the previous format, not the current one.
+    const xml = '<w:document><w:body><w:p><w:pPr><w:pPrChange w:id="1" w:author="a"><w:pPr><w:jc w:val="center"/>'
+      + '<w:spacing w:line="560" w:lineRule="exact"/></w:pPr></w:pPrChange></w:pPr>'
+      + '<w:r><w:rPr><w:rPrChange w:id="2" w:author="a"><w:rPr><w:rFonts w:ascii="黑体" w:hAnsi="黑体" w:eastAsia="黑体"/>'
+      + '<w:sz w:val="44"/></w:rPr></w:rPrChange></w:rPr><w:t>正文段落</w:t></w:r></w:p></w:body></w:document>';
+    const parsed = await parseDocxParagraphMetrics(buildDocxZip([{ name: 'word/document.xml', content: xml }]));
+    if ('error' in parsed) throw new Error(parsed.error);
+    expect(parsed.paragraphs[0]).toEqual({ prefix: '正文段落' });
+  });
+
+  it('keeps the current format when the history differs, and skips deleted runs', async () => {
+    const xml = '<w:document><w:body><w:p><w:pPr><w:jc w:val="both"/><w:pPrChange w:id="1" w:author="a"><w:pPr>'
+      + '<w:jc w:val="center"/></w:pPr></w:pPrChange></w:pPr>'
+      + '<w:del w:id="3" w:author="a"><w:r><w:rPr><w:rFonts w:eastAsia="黑体"/><w:sz w:val="44"/></w:rPr><w:tab/></w:r></w:del>'
+      + '<w:r><w:rPr><w:rFonts w:ascii="仿宋_GB2312" w:hAnsi="仿宋_GB2312" w:eastAsia="仿宋_GB2312"/><w:sz w:val="32"/>'
+      + '<w:rPrChange w:id="2" w:author="a"><w:rPr><w:sz w:val="44"/></w:rPr></w:rPrChange></w:rPr><w:t>正文段落</w:t></w:r>'
+      + '</w:p></w:body></w:document>';
+    const parsed = await parseDocxParagraphMetrics(buildDocxZip([{ name: 'word/document.xml', content: xml }]));
+    if ('error' in parsed) throw new Error(parsed.error);
+    expect(parsed.paragraphs[0]).toMatchObject({ prefix: '正文段落', alignment: 3, fontName: '仿宋_GB2312', size: 16 });
+    expect(parsed.paragraphs[0]!.mixedFields).toBeUndefined();
+  });
+
   it('prefers the last sectPr when a paragraph also carries one', async () => {
     const xml =
       '<w:document><w:body>' +

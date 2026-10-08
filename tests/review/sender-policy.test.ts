@@ -22,7 +22,7 @@ const oaPage: PolicySender = {
 const SETTINGS = ['docreview-oauth', 'docreview-device-auth', 'docreview-list-models'];
 const PAGE = [
   'docreview-has-key', 'docreview-review', 'docreview-chat', 'docreview-cancel-model',
-  'docreview-model-heartbeat', 'docreview-write', 'docreview-reveal', 'docreview-layout-read',
+  'docreview-model-heartbeat', 'docreview-write', 'docreview-reveal', 'docreview-wps-target', 'docreview-layout-read',
   'docreview-layout-live-read', 'docreview-list-labels-read', 'docreview-layout-apply',
 ];
 

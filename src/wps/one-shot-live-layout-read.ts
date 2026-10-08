@@ -102,10 +102,11 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       indent: `${short(pp.first_line_indent_chars,100,'字')} / ${short(pp.first_line_indent_abs,20,'磅')}`,
       alignment: ({1:'左对齐',2:'居中',3:'右对齐',4:'两端对齐'} as Record<string,string>)[String(pp.horizontal_align_mode)] ?? '未知',
     });
+    // Same ordinal rules as the apply path and the saved check.
     const heading = (label: string): Kind | undefined => {
-      if (/^[一二三四五六七八九十百千]+、/u.test(label)) return 'h1';
-      if (/^[（(][一二三四五六七八九十百千]+[）)]/u.test(label)) return 'h2';
-      if (/^[0-9０-９]+[.．]/u.test(label)) return 'h3';
+      if (/^[零〇一二三四五六七八九十百千]+、/u.test(label)) return 'h1';
+      if (/^[（(][零〇一二三四五六七八九十百千]+[）)]/u.test(label)) return 'h2';
+      if (/^[0-9０-９]+[.．](?![0-9０-９])/u.test(label)) return 'h3';
       if (/^[（(][0-9０-９]+[）)]/u.test(label)) return 'h4';
       return undefined;
     };
@@ -238,7 +239,10 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
           if (text(candidate)) {
             label = candidate;
             const trimmed = candidate.trim();
-            if (/^(?:[零〇一二三四五六七八九十百千]+、|[（(][零〇一二三四五六七八九十百千]+[）)]|[0-9０-９]+[.．]|[（(][0-9０-９]+[）)])$/u.test(trimmed)) kind = heading(trimmed);
+            // Same full-label rule as the apply path and the saved check
+            // (automatic-heading.ts): matched brackets, no nested label.
+            if (candidate.length <= 64 && !/[\r\n]/u.test(candidate)
+              && /^(?:[零〇一二三四五六七八九十百千]+、|（[零〇一二三四五六七八九十百千]+）|\([零〇一二三四五六七八九十百千]+\)|[0-9０-９]+[.．]|（[0-9０-９]+）|\([0-9０-９]+\))$/u.test(trimmed)) kind = heading(trimmed);
           }
           const level = get(node, 'level'), index = get(node, 'index');
           if (integer(level) && integer(index) && integer(pp.list_id)) {

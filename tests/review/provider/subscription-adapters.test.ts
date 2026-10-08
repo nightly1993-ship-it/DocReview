@@ -474,6 +474,7 @@ describe('subscription/API adapter fixtures', () => {
     expect(await reviewer.review(request)).toEqual({
       ok: true,
       value: { schemaVersion: 1, requestId: request.requestId, issues: [] },
+      requestedModel: plan.model,
     });
     const call = fake.calls()[0]!;
     expect(call.url).toBe(

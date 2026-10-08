@@ -52,11 +52,11 @@ export type DeepSeekError =
   | 'request-id-mismatch';
 
 export type DeepSeekReviewResult =
-  | { ok: true; value: ValidatedGatewayResponse; servedModel?: string }
+  | { ok: true; value: ValidatedGatewayResponse; requestedModel?: string; servedModel?: string }
   | { ok: false; error: DeepSeekError; detail?: string };
 
 export type DeepSeekChatResult =
-  | { ok: true; text: string; servedModel?: string }
+  | { ok: true; text: string; requestedModel?: string; servedModel?: string }
   | { ok: false; error: DeepSeekError; detail?: string };
 
 export interface ReviewThinkingListener {
@@ -290,9 +290,10 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
       }
       // The optional echoed model id rides beside the validated schema value;
       // it never widens the M1 Gateway schema itself.
-      return extracted.servedModel === undefined
-        ? { ok: true, value: validated.value }
-        : { ok: true, value: validated.value, servedModel: extracted.servedModel };
+      // The model this request was sent with travels beside the upstream echo,
+      // so diagnostics never pair a later selection with an older answer.
+      return { ok: true, value: validated.value, requestedModel: profile.model,
+        ...(extracted.servedModel === undefined ? {} : { servedModel: extracted.servedModel }) };
     },
 
     async chat(messages, extras) {
@@ -343,9 +344,8 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
       if (extracted === undefined) {
         return { ok: false, error: 'bad-model-output', detail: 'empty-content' };
       }
-      return extracted.servedModel === undefined
-        ? { ok: true, text: extracted.text }
-        : { ok: true, text: extracted.text, servedModel: extracted.servedModel };
+      return { ok: true, text: extracted.text, requestedModel: profile.model,
+        ...(extracted.servedModel === undefined ? {} : { servedModel: extracted.servedModel }) };
     },
   };
 }

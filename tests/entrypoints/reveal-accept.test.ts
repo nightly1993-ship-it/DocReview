@@ -61,6 +61,8 @@ describe('content coordinator reveal/accept serialization', () => {
   let pauseReads: boolean;
   let readError: boolean;
   let reveal: ReturnType<typeof deferred<unknown>>;
+  // Identity the background reports for the WPS editor document (synthetic).
+  let wpsTarget: unknown;
 
   const props = (): ComponentProps<typeof Sidebar> =>
     (mocks.render.mock.lastCall![0] as { props: ComponentProps<typeof Sidebar> }).props;
@@ -83,6 +85,7 @@ describe('content coordinator reveal/accept serialization', () => {
     pauseReads = false;
     readError = false;
     reveal = deferred();
+    wpsTarget = { ok: true, target: 'SYNTHETICDOC0001:0123abcd' };
     const fakeWindow = {
       location: { origin: 'http://192.168.1.2:8089' },
       top: null as unknown,
@@ -113,6 +116,7 @@ describe('content coordinator reveal/accept serialization', () => {
       if (message.type === 'docreview-has-key') {
         return { ok: true, hasKey: true, modelId: 'test-model', modelLabel: 'Test' };
       }
+      if (message.type === 'docreview-wps-target') return wpsTarget;
       if (message.type === 'docreview-review') {
         return { ok: true, value: { schemaVersion: 1, requestId: message.request!.requestId, issues } };
       }
@@ -402,6 +406,79 @@ describe('content coordinator reveal/accept serialization', () => {
     await applying;
     expect(count('docreview-layout-apply')).toBe(0);
     expect(props().review?.writeLocked).not.toBe(true);
+  });
+
+  describe('editor document identity', () => {
+    // Code review P1: Chrome keeps a frame's id when it loads another document,
+    // so every write, locate and apply is bound to the document the session read.
+    const lastMessage = (type: string) => mocks.sendMessage.mock.calls
+      .filter(([message]) => (message as { type: string }).type === type).at(-1)?.[0] as Record<string, unknown> | undefined;
+    const allowApply = (): void => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      mocks.sendMessage.mockImplementation(async message => {
+        if (message.type === 'docreview-layout-apply') return { ok: true, applied: 2 };
+        if (message.type === 'docreview-layout-live-read') return { ok: false, error: 'api-unsupported' };
+        return original(message);
+      });
+    };
+
+    it('binds writes, locates and applies to the editor document the session read', async () => {
+      await props().onToggleAccept!(0, true);
+      expect(lastMessage('docreview-write')).toMatchObject({ target: 'SYNTHETICDOC0001:0123abcd' });
+      reveal.resolve({ ok: true, reveal: { ok: true } });
+      await props().onRevealIssue!(1, true);
+      expect(lastMessage('docreview-reveal')).toMatchObject({ target: 'SYNTHETICDOC0001:0123abcd' });
+      allowApply();
+      await props().onApplyLayout!(true);
+      expect(lastMessage('docreview-layout-apply')).toMatchObject({ target: 'SYNTHETICDOC0001:0123abcd' });
+    });
+
+    it('does not write into another document loaded in the editor frame and asks for a re-read', async () => {
+      wpsTarget = { ok: true, target: 'SYNTHETICDOC0002:0123abcd' };
+      await props().onToggleAccept!(0, true);
+      expect(count('docreview-write')).toBe(0);
+      expect(props().snapshot).toMatchObject({ status: 'failed', errorCode: 'document-changed' });
+      expect(props().review?.writeLocked).not.toBe(true);
+      // A re-read records the new document, after which writes go to it.
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      await props().onStartReview!();
+      await props().onToggleAccept!(0, true);
+      expect(lastMessage('docreview-write')).toMatchObject({ target: 'SYNTHETICDOC0002:0123abcd' });
+    });
+
+    it('refuses writes, locates and applies while the editor document cannot be identified', async () => {
+      wpsTarget = { ok: false, error: 'target-ambiguous' };
+      await props().onToggleAccept!(0, true);
+      expect(count('docreview-write')).toBe(0);
+      expect(props().review?.writeMessage).toContain('无法确认当前公文编辑器');
+      reveal.resolve({ ok: true, reveal: { ok: true } });
+      await props().onRevealIssue!(1, true);
+      expect(count('docreview-reveal')).toBe(0);
+      expect(props().review?.revealMessage).toContain('无法确认当前公文编辑器');
+      allowApply();
+      await props().onApplyLayout!(true);
+      expect(count('docreview-layout-apply')).toBe(0);
+      expect(props().layoutApplyError).toContain('无法确认当前公文编辑器');
+      expect(props().snapshot.status).toBe('ready');
+      expect(props().review?.writeLocked).not.toBe(true);
+    });
+
+    it('does not locate or apply in another document loaded in the editor frame', async () => {
+      wpsTarget = { ok: true, target: 'SYNTHETICDOC0002:0123abcd' };
+      reveal.resolve({ ok: true, reveal: { ok: true } });
+      await props().onRevealIssue!(0, true);
+      expect(count('docreview-reveal')).toBe(0);
+      expect(props().snapshot.errorCode).toBe('document-changed');
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      wpsTarget = { ok: true, target: 'SYNTHETICDOC0003:0123abcd' };
+      allowApply();
+      await props().onApplyLayout!(true);
+      expect(count('docreview-layout-apply')).toBe(0);
+      expect(props().snapshot.errorCode).toBe('document-changed');
+      expect(props().review?.writeLocked).not.toBe(true);
+    });
   });
 
   it('times out a lost fresh-read reply and ignores it after the next operation starts', async () => {

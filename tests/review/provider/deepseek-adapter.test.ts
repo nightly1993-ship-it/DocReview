@@ -383,7 +383,8 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     });
     const reviewer = createDeepSeekReviewer({ transport: fake.transport, getCredentialContext: ctx() });
     const result = await reviewer.chat([{ role: 'user', content: '要不要改？' }]);
-    expect(result).toEqual({ ok: true, text: '建议保留原句。' });
+    // The model the request was sent with comes back for per-request diagnostics.
+    expect(result).toEqual({ ok: true, text: '建议保留原句。', requestedModel: createDeepSeekPreset().model });
   });
 
   it('propagates an upstream echo model as servedModel on chat', async () => {
@@ -395,7 +396,7 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     });
     const reviewer = createDeepSeekReviewer({ transport: fake.transport, getCredentialContext: ctx() });
     const result = await reviewer.chat([{ role: 'user', content: '要不要改？' }]);
-    expect(result).toEqual({ ok: true, text: '建议保留原句。', servedModel: 'grok-4.5' });
+    expect(result).toEqual({ ok: true, text: '建议保留原句。', requestedModel: createDeepSeekPreset().model, servedModel: 'grok-4.5' });
   });
 
   it('carries an upstream echo model beside the validated review value', async () => {
@@ -413,6 +414,7 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     expect(result).toEqual({
       ok: true,
       value: { schemaVersion: 1, requestId, issues: [] },
+      requestedModel: createDeepSeekPreset().model,
       servedModel: 'grok-4.5',
     });
   });

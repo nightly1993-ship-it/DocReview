@@ -24,6 +24,19 @@ export interface DiagnosticExtras {
 const MODEL_ID = /^[A-Za-z0-9._:@/+-]{1,128}$/u;
 const modelId = (value: unknown) => typeof value === 'string' && MODEL_ID.test(value) ? value : null;
 
+/** Models of one completed request: the one it was sent with and the upstream echo. */
+export interface ModelRequestPair { requested: string | null; served: string | null }
+/** Latest review and chat requests, kept apart (they share no model state). */
+export interface ModelRequests { review: ModelRequestPair | null; chat: ModelRequestPair | null }
+
+/** Reads the per-request model ids from a background success response. */
+export function modelPairOf(response: object): ModelRequestPair {
+  const record = response as { requestedModel?: unknown; servedModel?: unknown };
+  return { requested: modelId(record.requestedModel), served: modelId(record.servedModel) };
+}
+const modelPair = (pair: ModelRequestPair | null | undefined) =>
+  pair == null ? null : { requested: modelId(pair.requested), served: modelId(pair.served) };
+
 function applyCounts(counts: OneShotLayoutApplyCounts | undefined): Record<string, unknown> | null {
   if (counts === undefined) return null;
   const pick = (record: object): Record<string, number | null> =>
@@ -77,18 +90,20 @@ export function formatDiagnostics(input: {
   layoutBusy?: boolean; layoutApplyBusy?: boolean; layoutFailed?: boolean;
   layoutReport?: LayoutReport | null;
   currentModel?: { id: string } | null;
-  servedModel?: string | null;
+  modelRequests?: ModelRequests | null;
   extras?: DiagnosticExtras;
 }): string {
   const { snapshot, review } = input;
   const timing = review.timing;
   const extras = input.extras ?? {};
   return JSON.stringify({
-    diagnosticSchema: 3,
+    diagnosticSchema: 4,
     version: /^\d{1,4}\.\d{1,4}\.\d{1,4}$/u.test(input.version) ? input.version : 'unknown',
     read: { status: state(snapshot.status, ['reading', 'ready', 'failed']),
       chars: count(snapshot.charCount), rawChars: count(snapshot.rawText?.length), error: code(snapshot.errorCode) },
-    model: { requested: modelId(input.currentModel?.id), served: modelId(input.servedModel) },
+    // The current selection is not a request: each request keeps its own models.
+    model: { current: modelId(input.currentModel?.id), review: modelPair(input.modelRequests?.review),
+      chat: modelPair(input.modelRequests?.chat) },
     numbering: extras.numbering == null ? null : {
       state: state(extras.numbering.state, NUMBERING_STATES), paragraphs: count(extras.numbering.paragraphs),
       labels: count(extras.numbering.labels), failure: state(extras.numbering.failure, NUMBERING_FAILURES),

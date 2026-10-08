@@ -43,6 +43,7 @@ import {
   copyDiagnosticText,
   formatDiagnostics,
   type DiagnosticExtras,
+  type ModelRequests,
   type NumericRevealDiagnostic,
 } from './diagnostics';
 import type { LayoutReport } from '../layout/report';
@@ -197,7 +198,8 @@ export interface SidebarProps {
    * Optional model id echoed by the last successful chat/review (page memory
    * only). Copied into diagnostics; not shown as text.
    */
-  servedModel?: string | null;
+  /** Models of the latest review and chat requests, for diagnostics only. */
+  modelRequests?: ModelRequests | null;
   onSendChat?: (text: string) => void;
   /** M7 read-only GB/T 9704 layout report (page memory only). */
   layoutReport?: LayoutReport | null;
@@ -266,7 +268,7 @@ export function Sidebar({
   chat = [],
   chatBusy = false,
   chatError = null,
-  servedModel = null,
+  modelRequests = null,
   onSendChat = () => undefined,
   layoutReport = null,
   layoutLocateMessage = null,
@@ -567,7 +569,7 @@ export function Sidebar({
             writeStage: diagnosticErrors?.writeStage,
             reveal: diagnosticErrors?.reveal,
             layoutPerformance, layoutBusy, layoutApplyBusy, layoutFailed: layoutError !== null || layoutApplyError !== null,
-            layoutReport, currentModel, servedModel, extras: diagnosticExtras });
+            layoutReport, currentModel, modelRequests, extras: diagnosticExtras });
           void copyDiagnosticText(text, container).then((copied) => setCopyStatus(copied ? 'copied' : 'failed'));
         }}>一键复制诊断信息</button>
         <span className="docreview-copy-status" role="status">

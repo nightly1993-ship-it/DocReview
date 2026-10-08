@@ -36,6 +36,7 @@ import type {
   LayoutReport,
 } from '../layout/report';
 import { LAYOUT_PARAGRAPH_SAFETY_CAP } from '../layout/values';
+import { isWpsTarget } from '../wps/wps-target';
 import type { WriteErrorCode } from './core/write-transaction';
 import {
   MAX_DISCOVERED_MODELS,
@@ -76,6 +77,8 @@ export interface WriteRequestMessage {
     originalText: string;
     suggestedText: string;
   };
+  /** Identity of the editor document the write was prepared on (wps-target.ts). */
+  target?: string;
 }
 
 export type BackgroundRequestMessage =
@@ -94,6 +97,7 @@ export type BackgroundRequestMessage =
   | { type: 'docreview-layout-read' }
   | { type: 'docreview-layout-live-read' }
   | { type: 'docreview-list-labels-read' }
+  | { type: 'docreview-wps-target' }
   | {
       type: 'docreview-layout-apply';
       tablePrefixes?: readonly string[];
@@ -103,6 +107,7 @@ export type BackgroundRequestMessage =
       // 需清零段距的样式名（内容脚本从已保存 docx 检出，≤8 个、每个
       // ≤24 字符、无 CR/LF）。缺省不写样式。
       styleSpacingNames?: readonly string[];
+      target?: string;
     }
   | WriteRequestMessage
   | {
@@ -112,16 +117,18 @@ export type BackgroundRequestMessage =
         rawEnd: number;
         originalText: string;
       };
+      target?: string;
     };
 
 export type BackgroundResponse =
   | { ok: true; modelRequestActive: boolean }
   | { ok: true; hasKey: true; modelId: string; modelLabel: string }
   | { ok: true; hasKey: false }
-  | { ok: true; value: ValidatedGatewayResponse; servedModel?: string }
-  | { ok: true; text: string; servedModel?: string }
+  | { ok: true; value: ValidatedGatewayResponse; requestedModel?: string; servedModel?: string }
+  | { ok: true; text: string; requestedModel?: string; servedModel?: string }
   | { ok: true; outcome: OneShotWriteOutcome }
   | { ok: true; reveal: OneShotRevealOutcome }
+  | { ok: true; target: string }
   | { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean }
   | { ok: true; layout: LayoutReport }
   | {
@@ -1174,11 +1181,11 @@ export function parseHasKeyResponse(value: unknown): HasKeyResponse | null {
  */
 export function parseChatResponse(
   value: unknown,
-): { ok: true; text: string; servedModel?: string } | null {
+): { ok: true; text: string; requestedModel?: string; servedModel?: string } | null {
   if (!isPlainObject(value)) return null;
   const record = value;
   if (record.ok !== true) return null;
-  if (!hasOnlyOwnDataKeys(record, ['ok', 'text', 'servedModel'])) return null;
+  if (!hasOnlyOwnDataKeys(record, ['ok', 'text', 'requestedModel', 'servedModel'])) return null;
   const text = record.text;
   if (
     typeof text !== 'string' ||
@@ -1187,10 +1194,8 @@ export function parseChatResponse(
   ) {
     return null;
   }
-  const servedModel = record.servedModel;
-  if (servedModel === undefined) return { ok: true, text };
-  if (!isBoundedModelString(servedModel)) return null;
-  return { ok: true, text, servedModel };
+  const models = parseModelPair(record);
+  return models === null ? null : { ok: true, text, ...models };
 }
 
 /**
@@ -1200,16 +1205,26 @@ export function parseChatResponse(
  */
 export function parseReviewResponse(
   value: unknown,
-): { ok: true; value: Record<string, unknown>; servedModel?: string } | null {
+): { ok: true; value: Record<string, unknown>; requestedModel?: string; servedModel?: string } | null {
   if (!isPlainObject(value)) return null;
   const record = value;
   if (record.ok !== true) return null;
-  if (!hasOnlyOwnDataKeys(record, ['ok', 'value', 'servedModel'])) return null;
+  if (!hasOnlyOwnDataKeys(record, ['ok', 'value', 'requestedModel', 'servedModel'])) return null;
   if (!isPlainObject(record.value)) return null;
-  const servedModel = record.servedModel;
-  if (servedModel === undefined) return { ok: true, value: record.value };
-  if (!isBoundedModelString(servedModel)) return null;
-  return { ok: true, value: record.value, servedModel };
+  const models = parseModelPair(record);
+  return models === null ? null : { ok: true, value: record.value, ...models };
+}
+
+/** Optional per-request model ids; a malformed one rejects the whole response. */
+function parseModelPair(record: Record<string, unknown>): { requestedModel?: string; servedModel?: string } | null {
+  const pair: { requestedModel?: string; servedModel?: string } = {};
+  for (const key of ['requestedModel', 'servedModel'] as const) {
+    const value = record[key];
+    if (value === undefined) continue;
+    if (!isBoundedModelString(value)) return null;
+    pair[key] = value;
+  }
+  return pair;
 }
 
 /** Bounded, non-empty, CR/LF-free model-id string (shared cap with discovery). */
@@ -1417,6 +1432,10 @@ export function isBackgroundResponse(value: unknown): value is BackgroundRespons
   // Read-only jump envelope: exact { ok:true, reveal } only.
   if (record.ok === true && record.reveal !== undefined) {
     return parseRevealOutcomeResponse(record) !== null;
+  }
+  // Editor document identity: exact { ok:true, target } with an opaque id.
+  if (record.ok === true && Object.hasOwn(record, 'target')) {
+    return isWpsTarget(record.target) && hasExactOwnDataKeys(record, ['ok', 'target']);
   }
   if (record.ok === true && typeof record.hasKey === 'boolean') {
     return parseHasKeyResponse(record) !== null;

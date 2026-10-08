@@ -1324,15 +1324,16 @@ describe('executeOneShotLayoutApply', () => {
 
   it('deletes hidden leading spaces via Characters when Range.Text is trimmed', async () => {
     let stored = '　为积极响应号召\r';
-    const first = {
+    // Characters.Item(n): a live one-character range; deleting it removes that character.
+    const character = (index: number) => ({
       get Text() {
-        const char = stored.charAt(0);
+        const char = stored.charAt(index - 1);
         return char === '\r' ? '' : char;
       },
       set Text(value: string) {
-        if (value === '') stored = stored.slice(1);
+        if (value === '') stored = stored.slice(0, index - 1) + stored.slice(index);
       },
-    };
+    });
     const font: Record<string, unknown> = {};
     const paragraphFormat: Record<string, unknown> = {};
     const range = {
@@ -1344,7 +1345,7 @@ describe('executeOneShotLayoutApply', () => {
       Font: font,
       ParagraphFormat: paragraphFormat,
       Characters: {
-        Item: (index: number) => (index === 1 ? first : undefined),
+        Item: (index: number) => (index >= 1 && index <= stored.length ? character(index) : undefined),
       },
     };
     const result = await runWith({
@@ -1750,20 +1751,41 @@ describe('executeOneShotLayoutApply', () => {
     expect(tabbed.text).toBe('正文\r');
   });
 
-  it('counts a guarded leading-space write as failed when read-back remains unchanged', async () => {
+  it('stops the apply when a leading-space write is accepted but cannot be confirmed', async () => {
+    // Once a Text write is issued, an unchanged read-back is an unknown result:
+    // no whole-paragraph rewrite and no further formatting (code review P1).
     const paragraph = {
       text: '  正文\r',
       textWriteNoop: true,
     };
+    const next = { text: '下一段。\r', fontName: '宋体', nameFarEast: '宋体' };
     const result = await runWith(
-      createFakeWpsApi({ paragraphs: [paragraph], formatOnDocRange: true }),
+      createFakeWpsApi({ paragraphs: [paragraph, next], formatOnDocRange: true }),
     );
 
-    expect(result).toMatchObject({
-      ok: true,
-      counts: { leadingSpaces: { matched: 1, success: 0, failed: 1 } },
-    });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
     expect(paragraph.text).toBe('  正文\r');
+    expect(next.nameFarEast).toBe('宋体');
+  });
+
+  it('does not repeat a hidden leading space deletion that cannot be confirmed', async () => {
+    const stored = '　为积极响应号召\r';
+    let writes = 0;
+    const character = (index: number) => ({
+      get Text() { return stored.charAt(index - 1); },
+      set Text(_value: string) { writes += 1; },
+    });
+    const range = {
+      get Text() { return stored.replace(/^[\u3000 ]+/u, ''); },
+      set Text(_value: string) { writes += 1; },
+      Start: 0, End: 8, Font: {}, ParagraphFormat: {},
+      Characters: { Item: (index: number) => (index >= 1 && index <= stored.length ? character(index) : undefined) },
+    };
+    const result = await runWith({ Application: { ActiveDocument: {
+      Content: { Paragraphs: { Count: 1, Item: () => ({ Range: range }) } },
+    } } });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(writes).toBe(1);
   });
 
   it('skips the whole-paragraph rewrite when the guard re-read throws', async () => {

@@ -37,7 +37,7 @@
 3. 对该条 `originalText`/`suggestedText`/`ruleId` 在**新鲜**归一化文本上跑 `resolveIssues`：必须恰好一条 `resolved`，且 `originalText` 仍等于命中处。
 4. `suggestedText !== originalText`；两者均为纯文本；长度不超过 Schema 上限。
 5. raw Range 来自本地边界映射，不是模型 offset。请求保留该条完整 `originalText`/`suggestedText` 上下文，不能在 Content Script 缩成空格、标点等短差异后丢掉定位依据。
-6. 目标 WPS frame 恰好一个：`http://192.168.1.7:8089`；0 或多个 → 失败。
+6. 目标 WPS frame 恰好一个：`http://192.168.1.7:8089`；0 或多个 → 失败。2.1.54 起还必须是本会话读取时的那份文档：Chrome 的 frameId 跨导航不变，每次读取成功后页面记录编辑器文档身份（frame 当前 `documentId` 与去掉片段的地址摘要，不透明，只做相等比较，不进模型、诊断、日志或存储）。接受前重新查询比对：换了文档则不派发并使会话失效（侧栏提示重新读取），无法确认则拒写；写入与恢复请求都带该身份，Background 再核对一次。
 
 纯空白原文（空格、制表符、换行等）只作为手动处理提示，不允许接受或跳转；侧栏显示空白种类/数量及缺少上下文的原因，保留忽略功能。两入口在发出复读/MAIN 请求前再次保护。模型提示只在明显误断段、重复空行影响语义时允许提出有两侧文字上下文的跨段修改；本地保护不依赖模型遵循提示。
 
@@ -67,7 +67,7 @@ Background 内存 ledger 只用于去重/失败关闭，不恢复执行。Worker
 
 ## 4. One-shot MAIN
 
-- 由 Background `scripting.executeScript({ world:'MAIN', frameIds:[id] })` 注入，执行完即结束。
+- 由 Background `scripting.executeScript({ world:'MAIN', frameIds:[id] })` 注入，执行完即结束。请求带文档身份时（2.1.54）先核对身份再改用 `documentIds:[id]` 注入，核对后 frame 载入新文档则注入失败，不会落到新文档。单次注入最长等待 60 秒，超时按 `verify-failed` 进入 `uncertain`，不重试。
 - 常驻 `wps-reader-main` **不得**增加写命令。
 - 注入函数只允许：读 `ActiveDocument.Content.Text`；`Range(start,end)` 读/写 `.Text`，以及§4.1列明的跨段只读门禁。禁止 Undo、Save、任意方法名转发。
 - 写前：在 MAIN 全文复核完整原文唯一性并校准完整上下文 Range，`Range.Text` 必须与 `originalText` EOL 归一化相等；提示偏移本身不能授权重复原文。
@@ -139,7 +139,7 @@ Background 内存 ledger 只用于去重/失败关闭，不恢复执行。Worker
 
 - 侧栏点击建议卡片正文（非「接受」）启动；`event.isTrusted === true`。
 - 新鲜复读；核稿 session 仍须一致。按 `originalText` 在新鲜 raw 正文中定位（换行归一化）。全文 raw fingerprint 不一致不单独阻止只读跳转。有多处时跳到第 1 处并提示；找不到则不跳。接受写入仍要求新鲜复读 + session 一致，并在新鲜全文上唯一匹配；不因整篇读数差异单独拒写。
-- Background 注入独立 one-shot MAIN（`docreview-reveal`），唯一 WPS frame。核对应 Range.Text 后只调用 `Select`/`SetRange`。禁止赋值 Text、Font、ParagraphFormat、Highlight，禁止 Save/Undo。
+- Background 注入独立 one-shot MAIN（`docreview-reveal`），唯一 WPS frame。核对应 Range.Text 后只调用 `Select`/`SetRange`。禁止赋值 Text、Font、ParagraphFormat、Highlight，禁止 Save/Undo。2.1.54 起核稿卡片与格式检查的定位同样绑定会话读取时的文档身份（规则同第 2 节第 6 条），最长等待 30 秒，超时按定位失败处理。
 - 失败不进入 `uncertain`、不锁写入。无跳转能力返回 `api-unsupported`。
 - 不持久化位置；每次点击重新定位。
 - 隐藏修订（2.1.53）：四个已核对构建上文档含隐藏的删除修订时，先用与写入相同的稳定可见正文把原文定位到可见坐标，再按隐藏区间映射为原生坐标；只有该坐标的 `Range.Text` 恰好等于宿主投影才选中，否则回到下述 Range 校准。核稿卡片与格式检查段落定位共用此路径，仍只调用 `Select`/`SetRange`。

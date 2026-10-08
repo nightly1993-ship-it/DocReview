@@ -35,7 +35,7 @@ import { describeReadCapacity } from '../src/wps/read-capacity-message';
 import { DocumentSession } from '../src/document/document-session';
 import { normalizeLineEndings } from '../src/document/normalizer';
 import { observeSource, parseReviewPhaseProgress, parseReviewUsageProgress, type ReviewTiming } from '../src/review/core/review-diagnostics';
-import type { DiagnosticExtras, NumericRevealDiagnostic } from '../src/ui/diagnostics';
+import { modelPairOf, type DiagnosticExtras, type ModelRequests, type NumericRevealDiagnostic } from '../src/ui/diagnostics';
 import type { BoundaryReason, WriteMismatchStage } from '../src/wps/one-shot-write';
 import { refreshAfterVerifiedWrite } from '../src/review/core/refresh-context';
 import { describeSourceLocationFailure } from '../src/review/core/source-diagnostic';
@@ -49,6 +49,7 @@ import {
   type ReadOutcomeErrorCode,
 } from '../src/wps/read-protocol';
 import { createSecureRandomId } from '../src/wps/secure-id';
+import { compareWpsTargets, isWpsTarget } from '../src/wps/wps-target';
 import {
   PRE_WRITE_LAYOUT_APPLY_ERRORS,
   shouldLockAfterLayoutApply,
@@ -85,6 +86,7 @@ import { parseDocxNumbering } from '../src/layout/docx-numbering';
 import { matchSavedNumbering, numberingWriteReason, protectNumberingSuggestions, type ReviewNumbering } from '../src/review/core/numbering-context';
 import { LAYOUT_PARAGRAPH_SAFETY_CAP } from '../src/layout/values';
 import { isUsableTablePrefix } from '../src/layout/table-prefixes';
+import { describeLayoutApplyResult } from '../src/layout/apply-message';
 import { createOfficialRuleCatalog } from '../src/review/core/official-rule-catalog';
 import {
   reviewResponseWatchdogMs,
@@ -204,6 +206,9 @@ export default defineContentScript({
     const ownOrigin = window.location.origin;
     let session = new DocumentSession();
     let activeRequestId: string | null = null;
+    // Identity of the WPS editor document each session was read from (page
+    // memory only; opaque, never shown, logged, stored or sent to a model).
+    const sessionTargets = new WeakMap<DocumentSession, Promise<string | null>>();
     let readGeneration = 0;
     let mainWorldReady =
       document.documentElement.getAttribute('data-docreview-wps-ready') === '1';
@@ -229,7 +234,8 @@ export default defineContentScript({
     let chatErrorCode: string | null = null;
     // Optional model id echoed by the last successful chat/review (page memory
     // only); never the model's own self-description.
-    let servedModel: string | null = null;
+    // Models of the latest review and chat requests (each its own snapshot).
+    let requestModels: ModelRequests = { review: null, chat: null };
 
     // M4 write transaction state (page memory only).
     let writeStatus: WriteStatus = 'idle';
@@ -300,7 +306,7 @@ export default defineContentScript({
           chat={chatTurns}
           chatBusy={chatBusy}
           chatError={chatError}
-          servedModel={servedModel}
+          modelRequests={requestModels}
           onSendChat={sendChat}
           layoutReport={layoutReport}
           layoutLocateMessage={layoutLocateMessage}
@@ -359,7 +365,7 @@ export default defineContentScript({
       chatBusy = false;
       chatError = null;
       chatErrorCode = null;
-      servedModel = null;
+      requestModels = { review: null, chat: null };
       // Uncertain lock is sticky for the page lifetime; keep the banner.
       if (!writeLocked) {
         writeStatus = 'idle';
@@ -503,6 +509,35 @@ export default defineContentScript({
       activeRequestId = null;
       session.invalidate(errorCode);
       render();
+    }
+
+    /** Current identity of the WPS editor document, or null when it cannot be determined. */
+    async function requestWpsTarget(): Promise<string | null> {
+      try {
+        const raw = (await browser.runtime.sendMessage({ type: 'docreview-wps-target' })) as unknown;
+        return isBackgroundResponse(raw) && raw.ok && 'target' in raw && isWpsTarget(raw.target) ? raw.target : null;
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * Before a write, locate or apply the editor frame must still hold the
+     * document this session read: Chrome keeps a frame's id when it loads
+     * another document. The caller sends nothing unless this returns ok, and
+     * binds the request to the returned identity so the background checks it
+     * again and injects into that document only.
+     */
+    async function confirmWpsTarget(
+      documentSession: DocumentSession,
+    ): Promise<{ ok: true; target: string } | { ok: false; reason: 'changed' | 'unknown' }> {
+      const [recorded, current] = await Promise.all([
+        sessionTargets.get(documentSession) ?? Promise.resolve(null),
+        requestWpsTarget(),
+      ]);
+      const verdict = compareWpsTargets(recorded, current);
+      if (verdict === 'same' && current !== null) return { ok: true, target: current };
+      return { ok: false, reason: verdict === 'same' ? 'unknown' : verdict };
     }
 
     async function loadReviewNumbering(
@@ -771,6 +806,14 @@ export default defineContentScript({
           // Best-effort: fall back to bridge-only table detection.
         }
         if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        // 编辑器必须仍是本次读取的那份公文；换了文档则会话失效、要求重新读取。
+        const bound = await confirmWpsTarget(documentSession);
+        if (!isCurrentDocument(documentGeneration, documentSession)) return;
+        if (!bound.ok) {
+          if (bound.reason === 'changed') invalidateSession('document-changed');
+          else layoutApplyError = '无法确认当前公文编辑器，未套用格式。请点击「重新读取」后重试。';
+          return;
+        }
         // 从这里开始请求可能已经写入文档（页边先于段落遍历）。请求一旦发出，
         // 任何无法证明“有界结果”的返回都必须置共享 writeLocked（M8 §6 失败关闭）。
         applyDispatched = true;
@@ -781,6 +824,7 @@ export default defineContentScript({
             type: 'docreview-layout-apply',
             ...(tablePrefixes.length > 0 ? { tablePrefixes } : {}),
             ...(tableScanComplete ? { tableScanComplete: true } : {}),
+            target: bound.target,
           })) as unknown;
         } catch {
           dispatchThrew = true;
@@ -830,27 +874,14 @@ export default defineContentScript({
           }
           return;
         }
-        // Counts, the technical summary and timings go to diagnostics; the
-        // message keeps only what the user may need to act on.
+        // Counts, the technical summary and timings go to diagnostics.
         layoutPerformance = applied.performance ?? null;
         layoutApplyDiagnostic = {
           applied: applied.applied,
           ...(applied.counts === undefined ? {} : { counts: applied.counts }),
           ...(applied.summary === undefined ? {} : { summary: applied.summary }),
         };
-        const tablesLeft = applied.counts === undefined
-          ? 0 : Math.max(0, applied.counts.tables.detected - applied.counts.tables.autofit);
-        const numberingSkipped = Number(/自动编号:识别\d+段\/未能确认(\d+)段/u.exec(applied.summary ?? '')?.[1] ?? 0);
-        const signatureSpacing = /落款空行:(已调整|未调整)/u.exec(applied.summary ?? '')?.[1];
-        layoutApplyBase = `已套用标准格式（${applied.applied} 段）。${
-          signatureSpacing === '已调整' ? '落款前后的空行已调整：与正文之间空 3 行，落款各行之间不空行。' : ''
-        }${
-          signatureSpacing === '未调整' ? '落款前后的空行未能自动调整，请手动处理：落款单位与正文之间空 3 行，落款单位、日期、联系人之间不空行。' : ''
-        }${
-          tablesLeft > 0 ? `${tablesLeft} 个表格未能自动调整宽度，请在 WPS 中手动调整。` : ''
-        }${
-          numberingSkipped > 0 ? `${numberingSkipped} 段自动编号无法确认层级，已跳过，请手动核对。` : ''
-        }`;
+        layoutApplyBase = describeLayoutApplyResult(applied);
         layoutApplyMessage = `${layoutApplyBase}正在重新检查…`;
       } catch {
         if (
@@ -1068,10 +1099,8 @@ export default defineContentScript({
         render(); return;
       }
       const localStarted = performance.now();
-      // Surface the model id the upstream echoed for this review, in memory.
-      if ('servedModel' in response && typeof response.servedModel === 'string') {
-        servedModel = response.servedModel;
-      }
+      // This review's own models (sent with / echoed), in memory only.
+      requestModels = { ...requestModels, review: modelPairOf(response) };
 
       review = onResponseArrived(review, requestId);
       review = onValidationSucceeded(review, validated, session.snapshot());
@@ -1166,9 +1195,16 @@ export default defineContentScript({
         if (!located || located.occurrenceCount !== 1) {
           layoutLocateMessage = '这一段已变化或有重复内容，无法定位，请重新检查或手动查找。'; return;
         }
+        const bound = await confirmWpsTarget(owner);
+        if (!isCurrentDocument(generation, owner)) return;
+        if (!bound.ok) {
+          if (bound.reason === 'changed') invalidateSession('document-changed');
+          else layoutLocateMessage = '无法确认当前公文编辑器，未能定位。请点击「重新读取」后重试。';
+          return;
+        }
         const response = await browser.runtime.sendMessage({ type: 'docreview-reveal', request: {
           rawStart: located.start, rawEnd: located.end, originalText: fresh.text.slice(located.start, located.end),
-        } });
+        }, target: bound.target });
         if (!isCurrentDocument(generation, owner)) return;
         const parsed = parseRevealOutcomeResponse(response);
         layoutLocateMessage = parsed?.reveal.ok ? '已选中对应段落或空段落的相邻文字。' : '当前编辑器无法确认定位范围，请手动查找。';
@@ -1242,6 +1278,18 @@ export default defineContentScript({
           render();
           return;
         }
+        const bound = await confirmWpsTarget(documentSession);
+        if (!isCurrentReveal()) return;
+        if (!bound.ok) {
+          if (bound.reason === 'changed') {
+            invalidateSession('document-changed');
+            return;
+          }
+          revealDiagnostic = { errorCode: 'target-ambiguous' };
+          revealMessage = '无法确认当前公文编辑器，未能定位。请点击「重新读取」后重试。';
+          render();
+          return;
+        }
         const rawResponse = (await browser.runtime.sendMessage({
           type: 'docreview-reveal',
           request: {
@@ -1249,6 +1297,7 @@ export default defineContentScript({
             rawEnd: located.end,
             originalText: raw.slice(located.start, located.end),
           },
+          target: bound.target,
         })) as unknown;
         if (!isCurrentReveal()) return;
         const parsed = parseRevealOutcomeResponse(rawResponse);
@@ -1522,7 +1571,20 @@ export default defineContentScript({
         resolved.suggestedText,
       );
 
-      // 4. Send the one-shot write to the Background.
+      // 4. The editor frame must still hold the document this session read;
+      //    the write and any restore are bound to that identity.
+      const bound = await confirmWpsTarget(documentSession);
+      if (!isCurrentDocument(documentGeneration, documentSession)) return;
+      if (!bound.ok) {
+        if (bound.reason === 'changed') {
+          invalidateSession('document-changed');
+          return;
+        }
+        setWrite('failed', 'target-ambiguous', '无法确认当前公文编辑器，本次未写入。请点击「重新读取」后重试。');
+        return;
+      }
+
+      // 5. Send the one-shot write to the Background.
       let outcome:
         | { ok: true; textAfter: string; restoreRange?: { start: number; end: number } }
         | {
@@ -1550,6 +1612,7 @@ export default defineContentScript({
             originalText: raw.slice(rawRange.start, rawRange.end),
             suggestedText: writeSuggested,
           },
+          target: bound.target,
         })) as unknown;
         if (
           staleWriteDisposition(
@@ -1614,7 +1677,7 @@ export default defineContentScript({
         return;
       }
 
-      // 5. Verify in the BRIDGE world. The MAIN one-shot's Content.Text view
+      // 6. Verify in the BRIDGE world. The MAIN one-shot's Content.Text view
       //    and this page's bridge reads disagree on this OA (coordinate
       //    drift), so a MAIN-side comparison against the bridge-computed
       //    expectation misfires and would restore good writes. The bridge
@@ -1692,6 +1755,7 @@ export default defineContentScript({
             originalText: raw.slice(rawRange.start, rawRange.end),
             suggestedText: writeSuggested,
           },
+          target: bound.target,
         })) as unknown;
         if (
           staleWriteDisposition(
@@ -1783,10 +1847,8 @@ export default defineContentScript({
           return;
         }
         chatTurns = [...chatTurns, { role: 'assistant', text: raw.text }];
-        // Surface the model id the upstream echoed for this chat, in memory.
-        if ('servedModel' in raw && typeof raw.servedModel === 'string') {
-          servedModel = raw.servedModel;
-        }
+        // This chat turn's own models (sent with / echoed), in memory only.
+        requestModels = { ...requestModels, chat: modelPairOf(raw) };
       } catch {
         if (isCurrentDocument(documentGeneration, documentSession)) {
           chatError = '对话失败，请检查网络后重试。';
@@ -1889,6 +1951,8 @@ export default defineContentScript({
       }
       activeRequestId = null;
       if (finalResult.ok) {
+        // Later writes, locates and applies must find this same editor document.
+        sessionTargets.set(session, requestWpsTarget());
         // acceptRawText is generation-guarded: a retry, close, or invalidation
         // that happened while the fingerprint was pending makes this commit a
         // no-op, so an older read can never overwrite a newer one.

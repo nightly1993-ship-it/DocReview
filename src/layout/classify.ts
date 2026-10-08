@@ -10,10 +10,12 @@
 
 import type { ParagraphKind } from './values';
 
-const H1_PREFIX = /^[一二三四五六七八九十]+、/u;
-const H2_PREFIX = /^（[一二三四五六七八九十]+）/u;
-const H3_PREFIX = /^\d+\./u;
-const H4_PREFIX = /^（\d+）/u;
+// Same ordinal rules as the live check and the apply path: full- or
+// half-width brackets and digits, 百千零〇, and no decimal such as 1.5亿元.
+const H1_PREFIX = /^[零〇一二三四五六七八九十百千]+、/u;
+const H2_PREFIX = /^[（(][零〇一二三四五六七八九十百千]+[）)]/u;
+const H3_PREFIX = /^[0-9０-９]+[.．](?![0-9０-９])/u;
+const H4_PREFIX = /^[（(][0-9０-９]+[）)]/u;
 
 const TITLE_SIZE_PT = 22;
 const TITLE_SIZE_TOLERANCE = 0.6;
@@ -52,13 +54,14 @@ export type DocumentRole = 'title' | 'recipient' | 'date' | 'signature' | 'note'
 const PREFIX_BOUND = 24;
 const DOCUMENT_TYPE_END =
   /(?:通知|通报|报告|请示|批复|复函|函|意见|决定|决议|公告|通告|公报|公示|命令|议案|纪要|办法|规定|规则|细则|方案|计划|规划|要点|总结|讲话|说明|章程|制度|条例|准则|标准|指引|指南|预案|清单|名单|简报|建议|提案|协议|合同|倡议书|声明|启事)$/u;
-const ORDINAL = /^(?:[一二三四五六七八九十百千]+、|[（(][一二三四五六七八九十百千]+[）)]|[0-9０-９]+[.．]|[（(][0-9０-９]+[）)])/u;
+const isOrdinal = (line: string): boolean =>
+  H1_PREFIX.test(line) || H2_PREFIX.test(line) || H3_PREFIX.test(line) || H4_PREFIX.test(line);
 
 export const isDateLine = (line: string): boolean => line.length <= 24 &&
   /^(?:[0-9０-９]{4}|[〇零一二三四五六七八九]{4})\s*年\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*月\s*(?:[0-9０-９]{1,2}|[一二三四五六七八九十]{1,3})?\s*日\s*。?$/u.test(line);
 export const isNoteLine = (line: string): boolean => line.length <= 80 && /^[（(]?\s*(?:联系人|联系电话|联系方式)/u.test(line);
 export const isSignatureCandidate = (line: string): boolean => line.length >= 2 && line.length <= 30 &&
-  !/[。！？；：:，,]/u.test(line) && !ORDINAL.test(line) && !isDateLine(line) && !isNoteLine(line) &&
+  !/[。！？；：:，,]/u.test(line) && !isOrdinal(line) && !isDateLine(line) && !isNoteLine(line) &&
   !/^(?:特此|此复|此致|专此|谨此|妥否|当否|以上|附件|附：|抄送|印发)/u.test(line);
 const isRecipientText = (line: string): boolean =>
   line.length <= 120 && /[:：]$/u.test(line) && !/[。！？；]|(?:如下|下列)[:：]$/u.test(line);
@@ -66,7 +69,7 @@ export const endsWithDocumentType = (line: string): boolean => DOCUMENT_TYPE_END
 export const isTitleContinuation = (previous: string, line: string): boolean => previous.length <= 40 &&
   !/[。！？；：:，,、]$/u.test(previous) && !endsWithDocumentType(previous) &&
   line.length >= 2 && line.length <= 25 && !/[。！？；：:，,]/u.test(line) && !/^[（(—–-]/u.test(line) &&
-  !ORDINAL.test(line) && !isDateLine(line) && !isNoteLine(line) && !isRecipientText(line);
+  !isOrdinal(line) && !isDateLine(line) && !isNoteLine(line) && !isRecipientText(line);
 
 /** Full-width characters count 1, half-width 0.5. */
 export const lineWidth = (line: string): number => Array.from(line).reduce((total, char) => {

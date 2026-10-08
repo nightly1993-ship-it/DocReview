@@ -199,9 +199,11 @@ export function discoverSavedDocxUrl(doc: Document): string | undefined {
   };
   visit(doc, 0);
   if (candidates.length === 0) return undefined;
-  // 页面上可能同时存在附件等其他文件的下载链接：优先取 fileid 与编辑器
-  // iframe 一致的候选；无匹配且候选不唯一时回退旧通道（读旧版本比读错文件
-  // 安全）。fileid 一致性仅为优选信号：保存换号时退化为单候选规则。
+  // 页面上可能同时存在附件等其他文件的下载链接：取 fileid 与编辑器 iframe
+  // 一致的候选。已知编辑器 fileid 却没有一致的候选时一律回退旧通道（读旧
+  // 版本比读错文件安全），唯一候选也不例外——它可能是附件；A29 记录只证实
+  // 页面链接带鉴权参数能取到当前版本，没有“保存后换号”的证据。只有取不到
+  // 编辑器 fileid 时才沿用唯一候选。
   const editorFileId = discoverFileId(doc);
   if (editorFileId !== undefined) {
     for (const candidate of candidates) {
@@ -215,6 +217,7 @@ export function discoverSavedDocxUrl(doc: Document): string | undefined {
         continue;
       }
     }
+    return undefined;
   }
   if (candidates.length === 1) return candidates[0];
   return undefined;

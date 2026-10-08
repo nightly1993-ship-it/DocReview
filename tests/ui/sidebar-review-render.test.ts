@@ -383,7 +383,7 @@ describe('Sidebar review section (expanded)', () => {
           initialPaneState: 'expanded',
         keyPresent: true,
         currentModel: { id: 'grok-4.5', label: 'Grok 4.5' },
-        servedModel: 'grok-4.5',
+        modelRequests: { review: null, chat: { requested: 'grok-4.5', served: 'grok-4.5' } },
         review: { status: 'idle', issues: [], rejectedCount: 0, accepted: [], ignored: [], message: null },
       }),
     );

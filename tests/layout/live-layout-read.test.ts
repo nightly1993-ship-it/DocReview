@@ -3,6 +3,7 @@ import { executeOneShotLiveLayoutRead } from '../../src/wps/one-shot-live-layout
 import { parseLayoutReportResponse } from '../../src/review/messages';
 import { buildLayoutReport, mergeDocxParagraphMetrics } from '../../src/layout/report';
 import { buildLayoutView, layoutDiagnostics } from '../../src/ui/layout-view';
+import { automaticHeading } from '../../src/layout/automatic-heading';
 
 const buildFiles = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
   'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
@@ -171,6 +172,18 @@ describe('numbering and pagination diagnostics', () => {
     expect((await finding('numbering'))?.observed).toContain('疑似跳号1');
     expect((await finding('number-font'))?.observed).toContain('独立字体可读2段');
     expect((await finding('number-font'))?.status).toBe('match');
+  });
+  it.each(['（一）', '(一)', '1.', '（1）', '（一)', '1.1', '一'])('reads automatic label %s by the same rule as apply and the saved check', async (label) => {
+    const { ps, app, doc, logic } = setup(['工作安排\r']);
+    Object.assign(ps[0]!.prop, { list_id: 3992850220, list_level: 0 });
+    Object.assign(app.data, { autonum: { doc, dataLogic: logic,
+      getAutoNumNodeByPos: () => ({ pos: 0, end: ps[0]!.len, isVirtual: false, rawListId: 3992850220, level: 0, index: 1 }),
+      formatAutoNumNode: () => label } });
+    const expected = (await finding('font'))?.details?.find(d => d.paragraph === 1)?.expected;
+    const fonts = { h1: '黑体', h2: '楷体_GB2312', h3: '仿宋_GB2312', h4: '仿宋_GB2312' } as const;
+    const kind = automaticHeading(label);
+    if (kind === undefined) expect(expected).not.toBe('楷体_GB2312');
+    else expect(expected).toBe(fonts[kind]);
   });
   it('does not substitute paragraph font for missing automatic-number font', async () => {
     const { ps, app, doc, logic } = setup(['标题甲\r']);

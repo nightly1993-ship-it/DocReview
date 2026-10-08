@@ -18,6 +18,13 @@ describe('diagnostic privacy allowlist', () => {
       settleMs: 500, settleCalls: 2, settleTimeouts: 0, stylePasses: 3, fallbackPasses: 0 });
     expect(JSON.parse(formatDiagnostics({ ...input, layoutPerformance: null })).layout.performance).toBeNull();
   });
+  it('keeps each request\'s own models instead of the current selection', () => {
+    // Code review P3: switching to model B after a review with A must not read as "requested B, served A".
+    const result = JSON.parse(formatDiagnostics({ version: '2.1.54', snapshot: { status: 'ready' } as DocumentSessionSnapshot,
+      review: IDLE_SIDEBAR_REVIEW, currentModel: { id: 'model-b' },
+      modelRequests: { review: { requested: 'model-a', served: 'model-a-0601' }, chat: null } }));
+    expect(result.model).toEqual({ current: 'model-b', review: { requested: 'model-a', served: 'model-a-0601' }, chat: null });
+  });
   it('records how the signature blank lines were handled as an enum only', () => {
     const base = { version: '2.1.52', snapshot: { status: 'ready' } as DocumentSessionSnapshot, review: IDLE_SIDEBAR_REVIEW };
     const apply = (summary: string) => JSON.parse(formatDiagnostics({ ...base,
@@ -45,8 +52,8 @@ describe('diagnostic privacy allowlist', () => {
     });
     expect(result).not.toContain(secret);
     expect(result).not.toMatch(/sk-private|oa.private|fingerprint|originalText|suggestedText|thinkingPreview/u);
-    expect(JSON.parse(result)).toMatchObject({ diagnosticSchema: 3, version: '2.1.14', read: { chars: 3790 },
-      model: { requested: null, served: null }, chat: { error: null }, numbering: null,
+    expect(JSON.parse(result)).toMatchObject({ diagnosticSchema: 4, version: '2.1.14', read: { chars: 3790 },
+      model: { current: null, review: null, chat: null }, chat: { error: null }, numbering: null,
       write: { error: 'range-mismatch', stage: 'context' }, review: { error: null, suggestions: 1 },
       reveal: { error: 'range-mismatch', stage: 'range', contentLength: 3790, rangeLength: 3825, divergenceIndex: 3790 },
       sources: [{ item: 1, state: 'pending', observationStage: 'accept', initialMatches: 1, currentMatches: 0 }], timing: { totalMs: 60000 } });

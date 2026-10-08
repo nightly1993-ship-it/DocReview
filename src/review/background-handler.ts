@@ -1,3 +1,4 @@
+import { isWpsTarget } from '../wps/wps-target';
 import type { ModelTasks } from './model-tasks';
 /**
  * M6 Background message router, kept dependency-injected and side-effect free
@@ -78,6 +79,7 @@ export interface BackgroundHandlerDeps {
         suggestedText: string;
       },
       tabId?: number,
+      expected?: string,
     ): Promise<OneShotWriteOutcome>;
   };
   /** Read-only one-shot PageSetup probe for the single approved WPS frame. */
@@ -94,6 +96,7 @@ export interface BackgroundHandlerDeps {
       tablePrefixes?: readonly string[],
       tableScanComplete?: boolean,
       styleSpacingNames?: readonly string[],
+      expected?: string,
     ): Promise<LayoutApplyOutcome>;
   };
   revealer?: {
@@ -104,7 +107,12 @@ export interface BackgroundHandlerDeps {
         originalText: string;
       },
       tabId?: number,
+      expected?: string,
     ): Promise<OneShotRevealOutcome>;
+  };
+  /** Opaque identity of the WPS editor document now loaded in the sender tab. */
+  wpsTarget?: {
+    resolve(tabId?: number): Promise<string | undefined>;
   };
   oauth?: OAuthRuntime;
   deviceAuth?: DeviceAuthRuntime;
@@ -168,19 +176,26 @@ function parseStyleSpacingNames(value: unknown): string[] | null {
   }
   if (
     record.type === 'docreview-write' &&
-    hasExactDataKeys(record, ['type', 'request'])
+    (hasExactDataKeys(record, ['type', 'request']) ||
+      (hasExactDataKeys(record, ['type', 'request', 'target']) && isWpsTarget(record.target)))
   ) {
     const parsed = parseWriteRequest(record.request);
     if (!parsed.ok) return null;
-    return { type: 'docreview-write', request: parsed.value };
+    return { type: 'docreview-write', request: parsed.value,
+      ...(record.target === undefined ? {} : { target: record.target as string }) };
   }
   if (
     record.type === 'docreview-reveal' &&
-    hasExactDataKeys(record, ['type', 'request'])
+    (hasExactDataKeys(record, ['type', 'request']) ||
+      (hasExactDataKeys(record, ['type', 'request', 'target']) && isWpsTarget(record.target)))
   ) {
     const parsed = parseRevealRequest(record.request);
     if (!parsed.ok) return null;
-    return { type: 'docreview-reveal', request: parsed.value };
+    return { type: 'docreview-reveal', request: parsed.value,
+      ...(record.target === undefined ? {} : { target: record.target as string }) };
+  }
+  if (record.type === 'docreview-wps-target' && hasExactDataKeys(record, ['type'])) {
+    return { type: 'docreview-wps-target' };
   }
   if (
     record.type === 'docreview-chat' &&
@@ -237,12 +252,14 @@ function parseStyleSpacingNames(value: unknown): string[] | null {
       ['type', 'tableScanComplete'],
       ['type', 'tablePrefixes', 'tableScanComplete'],
     ];
+    const withTarget = (keys: string[]) => 'target' in record ? [...keys, 'target'] : keys;
     const keysOk =
-      baseKeySets.some((keys) => hasExactDataKeys(record, keys)) ||
+      baseKeySets.some((keys) => hasExactDataKeys(record, withTarget(keys))) ||
       baseKeySets.some((keys) =>
-        hasExactDataKeys(record, [...keys, 'styleSpacingNames']),
+        hasExactDataKeys(record, withTarget([...keys, 'styleSpacingNames'])),
       );
     if (!keysOk) return null;
+    if ('target' in record && !isWpsTarget(record.target)) return null;
     const prefixes =
       'tablePrefixes' in record
         ? parseTablePrefixes(record.tablePrefixes)
@@ -263,6 +280,7 @@ function parseStyleSpacingNames(value: unknown): string[] | null {
         ? { tableScanComplete: true }
         : {}),
       ...(styleNames.length > 0 ? { styleSpacingNames: styleNames } : {}),
+      ...(record.target === undefined ? {} : { target: record.target as string }),
     };
   }
   if (
@@ -324,7 +342,9 @@ export async function handleBackgroundMessage(
   }
 
   if (parsed.type === 'docreview-write') {
-    const outcome = await deps.writer.write(parsed.request, senderTabId);
+    const outcome = parsed.target === undefined
+      ? await deps.writer.write(parsed.request, senderTabId)
+      : await deps.writer.write(parsed.request, senderTabId, parsed.target);
     return { ok: true, outcome };
   }
 
@@ -332,8 +352,15 @@ export async function handleBackgroundMessage(
     if (deps.revealer === undefined) {
       return { ok: false, error: 'internal-error' };
     }
-    const reveal = await deps.revealer.reveal(parsed.request, senderTabId);
+    const reveal = parsed.target === undefined
+      ? await deps.revealer.reveal(parsed.request, senderTabId)
+      : await deps.revealer.reveal(parsed.request, senderTabId, parsed.target);
     return { ok: true, reveal };
+  }
+
+  if (parsed.type === 'docreview-wps-target') {
+    const target = await deps.wpsTarget?.resolve(senderTabId);
+    return isWpsTarget(target) ? { ok: true, target } : { ok: false, error: 'target-ambiguous' };
   }
 
   if (parsed.type === 'docreview-layout-read' || parsed.type === 'docreview-layout-live-read') {
@@ -377,7 +404,10 @@ export async function handleBackgroundMessage(
     // 保持既有调用形状：无样式目标时沿用两参/三参调用（不改变既有 mock
     // 断言）；带样式目标才作为第四参传入。
     const outcome =
-      styleNames.length === 0
+      parsed.target !== undefined
+        ? await deps.layoutApplier.apply(senderTabId, parsed.tablePrefixes, parsed.tableScanComplete,
+          styleNames, parsed.target)
+        : styleNames.length === 0
         ? parsed.tableScanComplete === undefined
           ? await deps.layoutApplier.apply(senderTabId, parsed.tablePrefixes)
           : await deps.layoutApplier.apply(
