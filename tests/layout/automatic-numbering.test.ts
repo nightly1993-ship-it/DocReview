@@ -136,7 +136,7 @@ describe('saved automatic numbering in format checks', () => {
   });
   it('keeps paragraph correlation across moved-from and deleted text, without relaxing AI text projection', async () => {
     // Saved paragraphs drop tracked history; the numbering side must project the same text.
-    const moved = '<w:p><w:moveFrom w:id="1" w:author="a"><w:r><w:t>移走</w:t></w:r></w:moveFrom><w:r><w:t>正文段落</w:t></w:r></w:p>';
+    const moved = '<w:p><w:moveFrom w:id="1" w:author="a"><w:r><w:t>移走</w:t><w:softHyphen/></w:r></w:moveFrom><w:r><w:t>正文段落</w:t></w:r></w:p>';
     const deleted = '<w:p><w:del w:id="2" w:author="a"><w:r><w:noBreakHyphen/><w:delText>删去</w:delText></w:r></w:del><w:r><w:t>另一段</w:t></w:r></w:p>';
     const bytes = numberingDocx(numberedP('工作要求') + moved + deleted);
     const parsed = await parseDocxParagraphMetrics(bytes);
@@ -150,6 +150,35 @@ describe('saved automatic numbering in format checks', () => {
     const bytes = numberingDocx('<w:p/>' + numberedP('工作要求') + '<w:tbl><w:tr><w:tc>' + numberedP('表内编号') + '</w:tc></w:tr></w:tbl>');
     const parsed = await parseDocxParagraphMetrics(bytes);
     expect(parsed).toMatchObject({ paragraphs: [{ prefix: '' }, { prefix: '工作要求', numberingKind: 'h2' }, { prefix: '表内编号', numberingKind: 'h2', inTable: true }] });
+  });
+  it.each([
+    ['noBreakHyphen', '\u2011', true],
+    ['noBreakHyphen', '\u2011', false],
+    ['softHyphen', '\u00ad', true],
+    ['softHyphen', '\u00ad', false],
+  ] as const)('keeps numbering correlation for %s (%s, self-closing: %s)', async (element, character, selfClosing) => {
+    const token = selfClosing ? `<w:${element}/>` : `<w:${element}></w:${element}>`;
+    const withHyphen = (properties?: string) => numberedP('占位', properties)
+      .replace('<w:t>占位</w:t>', `<w:t>前&amp;文</w:t>${token}<w:t>后文</w:t>`);
+    const bytes = numberingDocx(withHyphen() + withHyphen('') + numberedP('下一标题'));
+    const parsed = await parseDocxParagraphMetrics(bytes);
+    if ('error' in parsed) throw new Error(parsed.error);
+    expect(parsed.paragraphs.map(p => [p.prefix, p.numberingKind])).toEqual([
+      [`前&文${character}后文`, 'h2'], [`前&文${character}后文`, undefined], ['下一标题', 'h2'],
+    ]);
+    expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: true, paragraphs: [
+      { text: `前&文${character}后文` }, { text: `前&文${character}后文` }, { text: '下一标题' },
+    ] });
+  });
+  it.each([
+    ['noBreakHyphen', '\u2011'], ['softHyphen', '\u00ad'],
+  ])('counts %s toward the 24-character prefix without losing numbering', async (element, character) => {
+    const before = '甲'.repeat(23);
+    const body = numberedP('占位').replace('<w:t>占位</w:t>',
+      `<w:t>${before}</w:t><w:${element}/><w:t>后文</w:t>`);
+    expect(await parseDocxParagraphMetrics(numberingDocx(body))).toMatchObject({
+      paragraphs: [{ prefix: `${before}${character}`, numberingKind: 'h2' }],
+    });
   });
   it('inherits a numbering style and honors numId=0 cancellation', async () => {
     const styles = `<w:styles xmlns:w="${WORD_NS}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="List"/></w:style></w:styles>`;

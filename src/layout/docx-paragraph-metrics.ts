@@ -437,11 +437,14 @@ function bodyMarkup(documentXml: string): string | undefined {
 }
 
 function paragraphText(paragraph: string): string {
-  const textPattern = /<(?:[A-Za-z_][\w.-]*:)?t\b[^>]*>([^<]*)/giu;
+  // OOXML can encode these characters as elements between text runs. Keep
+  // their order and code points aligned with the numbering text projection.
+  const textPattern = /<(?:[A-Za-z_][\w.-]*:)?(?:t\b[^>]*>([^<]*)|(noBreakHyphen|softHyphen)(?=[\s/>])[^>]*>)/giu;
   let text = '';
   let match: RegExpExecArray | null;
   while ((match = textPattern.exec(paragraph)) !== null) {
-    text += decodeEntities(match[1] ?? '');
+    text += match[2] === undefined ? decodeEntities(match[1] ?? '')
+      : match[2].toLowerCase() === 'nobreakhyphen' ? '\u2011' : '\u00ad';
     if (text.length >= PREFIX_LENGTH) break;
   }
   return text.replace(/[\r\n]/gu, '').trim().slice(0, PREFIX_LENGTH);
