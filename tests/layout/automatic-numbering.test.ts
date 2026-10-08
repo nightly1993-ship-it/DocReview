@@ -134,6 +134,18 @@ describe('saved automatic numbering in format checks', () => {
     expect(await parseDocxParagraphMetrics(bytes)).toMatchObject({ paragraphs: [{ numberingKind: 'h2' }] });
     expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: false, detail: 'complex-content' });
   });
+  it('keeps paragraph correlation across moved-from and deleted text, without relaxing AI text projection', async () => {
+    // Saved paragraphs drop tracked history; the numbering side must project the same text.
+    const moved = '<w:p><w:moveFrom w:id="1" w:author="a"><w:r><w:t>移走</w:t></w:r></w:moveFrom><w:r><w:t>正文段落</w:t></w:r></w:p>';
+    const deleted = '<w:p><w:del w:id="2" w:author="a"><w:r><w:noBreakHyphen/><w:delText>删去</w:delText></w:r></w:del><w:r><w:t>另一段</w:t></w:r></w:p>';
+    const bytes = numberingDocx(numberedP('工作要求') + moved + deleted);
+    const parsed = await parseDocxParagraphMetrics(bytes);
+    if ('error' in parsed) throw new Error('fixture');
+    expect(parsed.paragraphs.map(p => [p.prefix, p.numberingKind])).toEqual([
+      ['工作要求', 'h2'], ['正文段落', undefined], ['另一段', undefined],
+    ]);
+    expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: false, detail: 'complex-content' });
+  });
   it('keeps paragraph correlation across empty, self-closing and table paragraphs', async () => {
     const bytes = numberingDocx('<w:p/>' + numberedP('工作要求') + '<w:tbl><w:tr><w:tc>' + numberedP('表内编号') + '</w:tc></w:tr></w:tbl>');
     const parsed = await parseDocxParagraphMetrics(bytes);

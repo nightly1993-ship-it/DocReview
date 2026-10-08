@@ -24,7 +24,9 @@ export type OneShotRevealOutcome =
         | 'no-wps-api'
         | 'api-unsupported'
         | 'inject-failed'
-        | 'target-ambiguous';
+        | 'target-ambiguous'
+        // Background only: the editor now holds another document; nothing was injected.
+        | 'target-changed';
       /** Which guard failed; a bounded stage marker for diagnostics. */
       stage?: 'content' | 'range';
       /** Bounded diagnostics for the range stage; numbers only. */

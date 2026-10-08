@@ -48,7 +48,9 @@ export type OneShotWriteOutcome =
         | 'write-failed'
         | 'verify-failed'
         | 'inject-failed'
-        | 'target-ambiguous';
+        | 'target-ambiguous'
+        // Background only: the editor now holds another document; nothing was injected.
+        | 'target-changed';
       stage?: WriteMismatchStage;
       /** Only with `boundary-unsupported`. */
       reason?: BoundaryReason;

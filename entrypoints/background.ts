@@ -223,19 +223,22 @@ async function findWpsFrameId(
 }
 
 /**
- * Where to inject. With an expected identity the frame must still hold that
- * very document, and the injection is pinned to its documentId: a navigation
- * after this check makes executeScript fail instead of reaching a new document.
+ * Where to inject a write, restore, locate or apply. The frame must still hold
+ * the document the request was prepared on, and the injection is pinned to its
+ * documentId: a navigation after this check makes executeScript fail instead
+ * of reaching a new document. `target-changed` (another document is loaded)
+ * and `target-ambiguous` (no unique, identifiable frame) both inject nothing.
  */
 async function injectionTarget(
   tabId: number,
-  expected?: string,
-): Promise<{ tabId: number; frameIds: number[] } | { tabId: number; documentIds: string[] } | undefined> {
+  expected: string,
+): Promise<{ ok: true; target: { tabId: number; documentIds: string[] } } | { ok: false; errorCode: 'target-ambiguous' | 'target-changed' }> {
   const frame = await findWpsFrameId(tabId);
-  if (!frame.ok) return undefined;
-  if (expected === undefined) return { tabId, frameIds: [frame.frameId] };
-  if (frame.target !== expected || frame.documentId === undefined) return undefined;
-  return { tabId, documentIds: [frame.documentId] };
+  if (!frame.ok || frame.target === undefined || frame.documentId === undefined) {
+    return { ok: false, errorCode: 'target-ambiguous' };
+  }
+  if (frame.target !== expected) return { ok: false, errorCode: 'target-changed' };
+  return { ok: true, target: { tabId, documentIds: [frame.documentId] } };
 }
 
 /**
@@ -257,22 +260,20 @@ function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
 const writer = {
   async write(
     request: OneShotWriteArgs,
-    tabId?: number,
-    expected?: string,
+    tabId: number | undefined,
+    expected: string,
   ): Promise<OneShotWriteOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'write-failed' };
     }
-    const target = await injectionTarget(tabId, expected);
-    if (target === undefined) {
-      return { ok: false, errorCode: 'target-ambiguous' };
-    }
+    const resolved = await injectionTarget(tabId, expected);
+    if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
     try {
       const results = await withDeadline(browser.scripting.executeScript<
         [OneShotWriteArgs],
         Promise<OneShotWriteOutcome>
       >({
-        target,
+        target: resolved.target,
         world: 'MAIN',
         func: executeOneShotWrite,
         args: [request],
@@ -300,22 +301,20 @@ const writer = {
 const revealer = {
   async reveal(
     request: OneShotRevealArgs,
-    tabId?: number,
-    expected?: string,
+    tabId: number | undefined,
+    expected: string,
   ): Promise<OneShotRevealOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'inject-failed' };
     }
-    const target = await injectionTarget(tabId, expected);
-    if (target === undefined) {
-      return { ok: false, errorCode: 'target-ambiguous' };
-    }
+    const resolved = await injectionTarget(tabId, expected);
+    if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
     try {
       const results = await withDeadline(browser.scripting.executeScript<
         [OneShotRevealArgs],
         Promise<OneShotRevealOutcome>
       >({
-        target,
+        target: resolved.target,
         world: 'MAIN',
         func: executeOneShotReveal,
         args: [request],
@@ -414,31 +413,29 @@ const wpsTarget = {
 
 const layoutApplier = {
   async apply(
-    tabId?: number,
-    tablePrefixes?: readonly string[],
-    tableScanComplete?: boolean,
-    styleSpacingNames?: readonly string[],
-    expected?: string,
+    tabId: number | undefined,
+    tablePrefixes: readonly string[] | undefined,
+    tableScanComplete: boolean | undefined,
+    styleSpacingNames: readonly string[],
+    expected: string,
   ): Promise<LayoutApplyOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
-    const target = await injectionTarget(tabId, expected);
-    if (target === undefined) {
-      return { ok: false, errorCode: 'target-ambiguous' };
-    }
+    const resolved = await injectionTarget(tabId, expected);
+    if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
     try {
       const results = await withDeadline(browser.scripting.executeScript<
         [readonly string[], boolean, readonly string[]],
         Promise<LayoutApplyOutcome>
       >({
-        target,
+        target: resolved.target,
         world: 'MAIN',
         func: executeOneShotLayoutApply,
         args: [
           tablePrefixes ?? [],
           tableScanComplete === true,
-          styleSpacingNames ?? [],
+          styleSpacingNames,
         ],
       }), INJECTION_DEADLINE_MS.apply);
       const outcome = results[0]?.result;

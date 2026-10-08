@@ -25,6 +25,7 @@ describe('shouldLockAfterLayoutApply', () => {
     }
     expect(PRE_WRITE_LAYOUT_APPLY_ERRORS).toEqual([
       'target-ambiguous',
+      'target-changed',
       'no-wps-api',
       'payload-invalid',
     ]);

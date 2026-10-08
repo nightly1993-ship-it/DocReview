@@ -304,6 +304,31 @@ describe('parseDocxParagraphMetrics', () => {
     expect(parsed.paragraphs[0]!.mixedFields).toBeUndefined();
   });
 
+  it('reads the current page setup when the last sectPr carries a tracked change', async () => {
+    // The previous setup sits in a nested sectPr inside sectPrChange.
+    const xml =
+      '<w:document><w:body>' +
+      '<w:p><w:r><w:t>普通正文</w:t></w:r></w:p>' +
+      '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>' +
+      '<w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587"/>' +
+      '<w:sectPrChange w:id="1" w:author="a"><w:sectPr><w:pgSz w:w="12240" w:h="15840"/>' +
+      '<w:pgMar w:top="1440" w:right="1800" w:bottom="1440" w:left="1800"/></w:sectPr></w:sectPrChange>' +
+      '</w:sectPr></w:body></w:document>';
+    const result = await parseDocxParagraphMetrics(
+      buildDocxZip([{ name: 'word/document.xml', content: xml }]),
+    );
+    expect(result).toMatchObject({
+      page: {
+        pageWidth: 11906,
+        pageHeight: 16838,
+        topMargin: 2098,
+        rightMargin: 1474,
+        bottomMargin: 1984,
+        leftMargin: 1587,
+      },
+    });
+  });
+
   it('prefers the last sectPr when a paragraph also carries one', async () => {
     const xml =
       '<w:document><w:body>' +

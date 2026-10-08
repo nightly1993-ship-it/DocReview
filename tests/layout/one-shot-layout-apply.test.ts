@@ -1768,6 +1768,52 @@ describe('executeOneShotLayoutApply', () => {
     expect(next.nameFarEast).toBe('宋体');
   });
 
+  it('counts a partly deleted hidden lead as not cleaned but still relocates before formatting', async () => {
+    // Two hidden spaces: the first deletion is confirmed, then the bridge stops
+    // answering for the first character, so the second pre-write check fails.
+    let stored = '　　为积极响应号召\r';
+    let version = 0;
+    let deletions = 0;
+    const character = (index: number) => ({
+      get Text() {
+        const char = stored.charAt(index - 1);
+        return char === '\r' ? '' : char;
+      },
+      set Text(value: string) {
+        if (value !== '') return;
+        stored = stored.slice(0, index - 1) + stored.slice(index);
+        deletions += 1;
+        version += 1;
+      },
+    });
+    // Each Range remembers the text version it was taken at; one taken before
+    // the deletion must not receive the paragraph's style writes.
+    const ranges: { version: number; font: Record<string, unknown> }[] = [];
+    const makeRange = () => {
+      const font: Record<string, unknown> = {};
+      ranges.push({ version, font });
+      return {
+        get Text() { return stored.replace(/^[\u3000 ]+/u, ''); },
+        Start: 0, End: 9, Font: font, ParagraphFormat: {},
+        Characters: {
+          Item: (index: number) => (index < 1 || index > stored.length || (index === 1 && deletions > 0)
+            ? undefined : character(index)),
+        },
+      };
+    };
+    const result = await runWith({ Application: { ActiveDocument: {
+      Content: { Paragraphs: { Count: 1, Item: () => ({ Range: makeRange() }) } },
+    } } });
+    expect(result).toMatchObject({
+      ok: true,
+      counts: { leadingSpaces: { matched: 1, success: 0, failed: 1 } },
+    });
+    expect(stored).toBe('　为积极响应号召\r');
+    const styled = ranges.filter(range => Object.keys(range.font).length > 0);
+    expect(styled.length).toBeGreaterThan(0);
+    expect(styled.every(range => range.version === version)).toBe(true);
+  });
+
   it('does not repeat a hidden leading space deletion that cannot be confirmed', async () => {
     const stored = '　为积极响应号召\r';
     let writes = 0;

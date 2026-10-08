@@ -46,7 +46,7 @@
 - 正文首行缩进 2 字，固定行距 28 磅；成文日期右对齐、首行不缩进、右空 4 字；发文机关署名右对齐、首行不缩进、右缩进 4+(日期宽−署名宽)/2 字（全角 1、半角 0.5，下限 0，即以成文日期为准居中）；联系人左对齐、首行缩进 2 字；标题续行与标题相同（2.1.51）；
 - 已套用段落段前、段后目标为 0 磅；仅对宿主已暴露的成员尝试写入，缺失不新增属性或计成功：依次置 `SpaceBeforeAuto`/`SpaceAfterAuto`、`LineUnitBefore`/`LineUnitAfter`，磅值优先 `SetSpaceBefore`/`SetSpaceAfter`（或同名函数 `SpaceBefore`/`SpaceAfter`）命令调用 0，缺方法或明确失败时属性赋值 `SpaceBefore`/`SpaceAfter`=0；
 - 页边：上 3.7cm、下 3.5cm、左 2.8cm、右 2.6cm，写后读回误差 ≤1px 才计成功；
-- 段首手工空格只在子范围复读确认后删除；整段重写回退前必须复读原段文本且与删除前一致——复读失败（不可读或非字符串）或文本已变化时不得重写，不得把读取失败当作允许写入。2.1.54 起：尚未发出 Text 写入时的失败只跳过该段空格；一旦发出写入而写后核对未通过（含赋值被拒、写后抛错），立即按 apply-failed 锁定，不再整段重写、不写该段后续格式、不重放。整段重写只尝试一次。隐藏空格（`Range.Text` 看不到、`Characters` 可见）逐字删除时，先在前 9 个字符内找到第一个非空格字符作标记，每删一个都核对标记字前移一位，找不到标记不写，核对不符即锁定；
+- 段首手工空格只在子范围复读确认后删除；整段重写回退前必须复读原段文本且与删除前一致——复读失败（不可读或非字符串）或文本已变化时不得重写，不得把读取失败当作允许写入。2.1.54 起：尚未发出 Text 写入时的失败只跳过该段空格；一旦发出写入而写后核对未通过（含赋值被拒、写后抛错），立即按 apply-failed 锁定，不再整段重写、不写该段后续格式、不重放。整段重写只尝试一次。隐藏空格（`Range.Text` 看不到、`Characters` 可见）逐字删除时，先在前 9 个字符内找到第一个非空格字符作标记，每删一个都核对标记字前移一位，找不到标记不写，核对不符即锁定。2.1.55：逐字删除中途写前复核未通过而停止时（已发出的删除都已核对），计为未清理，但该段文字已变，先重新定位再写格式，重新定位失败则跳过该段格式，不锁；
 
 WPS WebOffice JSAPI 字典：<https://solution.wps.cn/docs/client/api/summary.html>。字典是候选清单，最终能力只以真实 OA 保存后的 docx 为准。
 
@@ -99,11 +99,11 @@ WPS WebOffice JSAPI 字典：<https://solution.wps.cn/docs/client/api/summary.ht
 
 ## 6. UI 与失败语义
 
-2.1.54：套用前页面重新查询编辑器文档身份，与会话读取时记录的比对；换了文档则不派发并使会话失效，无法确认则提示后不派发（均未写入，不锁）。请求带该身份，Background 再核对一次并按 `documentIds` 注入，不符返回 `target-ambiguous`（发出前失败，不锁）。单次套用注入最长等待 270 秒（低于 Chrome 对单个扩展事件的 5 分钟限制），超时返回 `inject-failed`，按结果不明锁定，不重试。
+2.1.54：套用前页面重新查询编辑器文档身份，与会话读取时记录的比对；换了文档则不派发并使会话失效，无法确认则提示后不派发（均未写入，不锁）。请求带该身份，Background 再核对一次并按 `documentIds` 注入，不符返回 `target-ambiguous`（发出前失败，不锁）。2.1.55 起套用请求必须带身份；Background 区分身份不一致（`target-changed`，页面使会话失效并提示重新读取）与无法确认唯一可识别编辑器（`target-ambiguous`），均在注入前，不锁。单次套用注入最长等待 270 秒（低于 Chrome 对单个扩展事件的 5 分钟限制），超时返回 `inject-failed`，按结果不明锁定，不重试。
 
 成功文案只表示“已尝试套用”，必须提示用户手动保存后重新检查。单段失败跳过并计数；frame 不唯一、文档变化、关键 API 缺失或结果不确定时失败关闭。表格前缀是 best-effort：空串/CR-LF/超长前缀在发送端与 Background 均被丢弃，消毒后为空则按无前缀继续套用，不因空表单元格整单失败；信封类型未知或携带额外键仍按 `payload-invalid` 失败。
 
-套用请求一旦发出，任何无法证明有界结果的结果都按结果不明处理并置页面共享 `writeLocked`：响应丢失、非协议信封、`ok:true` 信封解析失败、请求后文档切换，以及 `inject-failed`/`apply-failed`/`api-unsupported`/`internal-error` 等可能已写页边的 `ok:false` 错误。有效 `{ok:true,applied:N}` 信封（含单段跳过计数）是“已尝试套用”的有界结果，不锁；发出前已知失败（`target-ambiguous`、`no-wps-api`、`payload-invalid`，均发生在任何 WPS 写入之前）不锁，保留重试文案。
+套用请求一旦发出，任何无法证明有界结果的结果都按结果不明处理并置页面共享 `writeLocked`：响应丢失、非协议信封、`ok:true` 信封解析失败、请求后文档切换，以及 `inject-failed`/`apply-failed`/`api-unsupported`/`internal-error` 等可能已写页边的 `ok:false` 错误。有效 `{ok:true,applied:N}` 信封（含单段跳过计数）是“已尝试套用”的有界结果，不锁；发出前已知失败（`target-ambiguous`、`target-changed`、`no-wps-api`、`payload-invalid`，均发生在任何 WPS 写入之前）不锁，保留重试文案。
 
 页面内文本 Accept 与版式 Apply 共享一个 mutation guard；任一方在途时另一方在协调器和 UI 同时禁用。`uncertain` 写锁不得被版式套用绕过；版式结果不明同样锁死文本写入。套用请求捕获当前 document session/read generation，迟到结果在重新读取、失效或关闭后丢弃，丢弃时同样置写锁。
 

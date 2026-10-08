@@ -78,7 +78,7 @@ export interface WriteRequestMessage {
     suggestedText: string;
   };
   /** Identity of the editor document the write was prepared on (wps-target.ts). */
-  target?: string;
+  target: string;
 }
 
 export type BackgroundRequestMessage =
@@ -107,7 +107,8 @@ export type BackgroundRequestMessage =
       // 需清零段距的样式名（内容脚本从已保存 docx 检出，≤8 个、每个
       // ≤24 字符、无 CR/LF）。缺省不写样式。
       styleSpacingNames?: readonly string[];
-      target?: string;
+      // Writes, restores, locates and applies are always bound to a document.
+      target: string;
     }
   | WriteRequestMessage
   | {
@@ -117,7 +118,7 @@ export type BackgroundRequestMessage =
         rawEnd: number;
         originalText: string;
       };
-      target?: string;
+      target: string;
     };
 
 export type BackgroundResponse =
@@ -1245,6 +1246,7 @@ const WRITE_OUTCOME_ERROR_CODES = [
   'verify-failed',
   'inject-failed',
   'target-ambiguous',
+  'target-changed',
 ] as const;
 
 /** Strict parser for the untrusted result returned by injected MAIN code. */
@@ -1321,6 +1323,7 @@ const REVEAL_OUTCOME_ERROR_CODES = [
   'api-unsupported',
   'inject-failed',
   'target-ambiguous',
+  'target-changed',
 ] as const;
 
 export function parseOneShotRevealOutcome(

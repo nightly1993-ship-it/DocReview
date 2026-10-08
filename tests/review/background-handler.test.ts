@@ -18,6 +18,8 @@ import type { LayoutReadOutcome } from '../../src/wps/one-shot-layout-read';
 import type { LayoutApplyOutcome } from '../../src/wps/one-shot-layout-apply';
 
 const requestId = 'req-123' as RequestId;
+// Identity of the editor document every write, locate and apply names.
+const TARGET = 'SYNTHETICDOC0001:0123abcd';
 
 function fakeProviders(
   preset: ProviderProfile = createDeepSeekPreset(),
@@ -280,12 +282,14 @@ describe('handleBackgroundMessage', () => {
           originalText: '事项',
           suggestedText: '事项（修正）',
         },
+        target: TARGET,
       },
       42,
     );
     expect(write).toHaveBeenCalledWith(
       expect.objectContaining({ transactionId: 'tx-1' }),
       42,
+      TARGET,
     );
     expect(response).toEqual({ ok: true, outcome: { ok: true, textAfter: 'x' } });
   });
@@ -297,6 +301,7 @@ describe('handleBackgroundMessage', () => {
       {
         type: 'docreview-write',
         request: { transactionId: 'tx-1', phase: 'write', rawStart: 0, rawEnd: 4 },
+        target: TARGET,
       },
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -317,6 +322,7 @@ describe('handleBackgroundMessage', () => {
       {
         type: 'docreview-reveal',
         request: { rawStart: 0, rawEnd: 2, originalText: '事项' },
+        target: TARGET,
       },
       7,
     );
@@ -324,6 +330,7 @@ describe('handleBackgroundMessage', () => {
     expect(reveal).toHaveBeenCalledWith(
       { rawStart: 0, rawEnd: 2, originalText: '事项' },
       7,
+      TARGET,
     );
     expect(response).toEqual({ ok: true, reveal: { ok: true } });
   });
@@ -346,6 +353,7 @@ describe('handleBackgroundMessage', () => {
           originalText: '事项',
           suggestedText: '改',
         },
+        target: TARGET,
       },
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -353,7 +361,6 @@ describe('handleBackgroundMessage', () => {
   });
 
   describe('editor document identity (code review P1)', () => {
-    const TARGET = 'SYNTHETICDOC0001:0123abcd';
     const writeRequest = { transactionId: 'tx-1', phase: 'write', rawStart: 0, rawEnd: 2, originalText: '事项', suggestedText: '事宜' };
     const revealRequest = { rawStart: 0, rawEnd: 2, originalText: '事项' };
 
@@ -385,6 +392,25 @@ describe('handleBackgroundMessage', () => {
         { type: 'docreview-write', request: writeRequest, target },
         { type: 'docreview-reveal', request: revealRequest, target },
         { type: 'docreview-layout-apply', target },
+      ]) {
+        expect(await handleBackgroundMessage(d, message, 42)).toEqual({ ok: false, error: 'payload-invalid' });
+      }
+      expect(write).not.toHaveBeenCalled();
+      expect(reveal).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+    });
+
+    it('rejects a write, restore, locate or apply that does not name a document', async () => {
+      const write = vi.fn();
+      const reveal = vi.fn();
+      const apply = vi.fn();
+      const d = { ...deps(fakeWriter({ write }), fakeLayoutReader(), fakeLayoutApplier({ apply })), revealer: { reveal } };
+      for (const message of [
+        { type: 'docreview-write', request: writeRequest },
+        { type: 'docreview-write', request: { ...writeRequest, phase: 'restore' } },
+        { type: 'docreview-reveal', request: revealRequest },
+        { type: 'docreview-layout-apply' },
+        { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格'], tableScanComplete: true },
       ]) {
         expect(await handleBackgroundMessage(d, message, 42)).toEqual({ ok: false, error: 'payload-invalid' });
       }
@@ -742,10 +768,10 @@ describe('handleBackgroundMessage', () => {
     }));
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply' },
+      { type: 'docreview-layout-apply', target: TARGET },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, undefined);
+    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
     expect(response).toEqual({ ok: true, applied: 2 });
   });
 
@@ -772,7 +798,7 @@ describe('handleBackgroundMessage', () => {
     }));;
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply' },
+      { type: 'docreview-layout-apply', target: TARGET },
       42,
     );
     expect(response).toEqual({
@@ -816,7 +842,7 @@ describe('handleBackgroundMessage', () => {
     }));
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply' },
+      { type: 'docreview-layout-apply', target: TARGET },
       42,
     );
     expect(response).toEqual({
@@ -831,7 +857,7 @@ describe('handleBackgroundMessage', () => {
     }));
     const legacyResponse = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply: legacyApply } },
-      { type: 'docreview-layout-apply' },
+      { type: 'docreview-layout-apply', target: TARGET },
       42,
     );
     expect(legacyResponse).toEqual({ ok: true, applied: 1 });
@@ -844,10 +870,10 @@ describe('handleBackgroundMessage', () => {
     }));
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', '', '表格单元格乙'] },
+      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', '', '表格单元格乙'], target: TARGET },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格', '表格单元格乙']);
+    expect(apply).toHaveBeenCalledWith(42, ['表格单元格', '表格单元格乙'], undefined, [], TARGET);
     expect(response).toEqual({ ok: true, applied: 2 });
   });
 
@@ -861,10 +887,11 @@ describe('handleBackgroundMessage', () => {
       {
         type: 'docreview-layout-apply',
         tablePrefixes: ['表格单元格', '第一行\n第二行', 'a'.repeat(25)],
+        target: TARGET,
       },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格']);
+    expect(apply).toHaveBeenCalledWith(42, ['表格单元格'], undefined, [], TARGET);
     expect(response).toEqual({ ok: true, applied: 1 });
   });
 
@@ -875,10 +902,10 @@ describe('handleBackgroundMessage', () => {
     }));
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['', '', ''] },
+      { type: 'docreview-layout-apply', tablePrefixes: ['', '', ''], target: TARGET },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, undefined);
+    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
     expect(response).toEqual({ ok: true, applied: 0 });
   });
 
@@ -886,7 +913,7 @@ describe('handleBackgroundMessage', () => {
     const apply = vi.fn();
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', 42] },
+      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', 42], target: TARGET },
       42,
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -897,7 +924,7 @@ describe('handleBackgroundMessage', () => {
     const apply = vi.fn();
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: '表格单元格' },
+      { type: 'docreview-layout-apply', tablePrefixes: '表格单元格', target: TARGET },
       42,
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -909,7 +936,7 @@ describe('handleBackgroundMessage', () => {
     const tooMany = Array.from({ length: 10001 }, (_, index) => `表格${index}`);
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: tooMany },
+      { type: 'docreview-layout-apply', tablePrefixes: tooMany, target: TARGET },
       42,
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -920,7 +947,7 @@ describe('handleBackgroundMessage', () => {
     const apply = vi.fn();
     const response = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', documentId: 'd' },
+      { type: 'docreview-layout-apply', documentId: 'd', target: TARGET },
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
     expect(apply).not.toHaveBeenCalled();
@@ -937,10 +964,11 @@ describe('handleBackgroundMessage', () => {
         type: 'docreview-layout-apply',
         tablePrefixes: ['表格单元格'],
         tableScanComplete: true,
+        target: TARGET,
       },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格'], true);
+    expect(apply).toHaveBeenCalledWith(42, ['表格单元格'], true, [], TARGET);
     expect(response).toEqual({ ok: true, applied: 2 });
   });
 
@@ -955,36 +983,38 @@ describe('handleBackgroundMessage', () => {
         type: 'docreview-layout-apply',
         tableScanComplete: true,
         styleSpacingNames: ['heading 2', '标题 3'],
+        target: TARGET,
       },
       42,
     );
     expect(apply).toHaveBeenCalledWith(42, undefined, true, [
       'heading 2',
       '标题 3',
-    ]);
+    ], TARGET);
     expect(response).toEqual({ ok: true, applied: 2 });
     const rejected = await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
       {
         type: 'docreview-layout-apply',
         styleSpacingNames: ['x'.repeat(25)],
+        target: TARGET,
       },
       42,
     );
     expect(rejected).toEqual({ ok: false, error: 'payload-invalid' });
   });
 
-  it('keeps the legacy two-argument apply call when tableScanComplete is absent or false', async () => {
+  it('passes no table-scan evidence when tableScanComplete is absent or false', async () => {
     const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
       ok: true,
       applied: 1,
     }));
     await handleBackgroundMessage(
       { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tableScanComplete: false },
+      { type: 'docreview-layout-apply', tableScanComplete: false, target: TARGET },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, undefined);
+    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
   });
 
   it('rejects a non-boolean tableScanComplete and never calls the applier', async () => {
@@ -992,7 +1022,7 @@ describe('handleBackgroundMessage', () => {
     for (const bad of ['true', 1, null]) {
       const response = await handleBackgroundMessage(
         { ...deps(), layoutApplier: { apply } },
-        { type: 'docreview-layout-apply', tableScanComplete: bad as unknown as boolean },
+        { type: 'docreview-layout-apply', tableScanComplete: bad as unknown as boolean, target: TARGET },
         42,
       );
       expect(response).toEqual({ ok: false, error: 'payload-invalid' });
@@ -1008,6 +1038,7 @@ describe('handleBackgroundMessage', () => {
         type: 'docreview-layout-apply',
         tableScanComplete: true,
         tablePrefixList: [],
+        target: TARGET,
       },
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });

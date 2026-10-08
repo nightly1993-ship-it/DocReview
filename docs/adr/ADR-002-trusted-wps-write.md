@@ -9,7 +9,7 @@
 - Accept 必须来自扩展 Shadow UI 的可信用户事件；合成 click 拒绝；
 - 常驻 MAIN reader 不包含写命令或任意 WPS 方法转发；
 - 写入使用 one-shot MAIN，只定向一个重新验证的 WPS frame，禁止 `allFrames`；
-- frameId 跨导航不变，因此写入、恢复、只读定位与版式套用还绑定会话读取时的编辑器文档身份（`documentId` 与地址摘要，2.1.54），身份不一致在派发前拒绝，并按 `documentIds` 注入。
+- frameId 跨导航不变，因此写入、恢复、只读定位与版式套用还绑定会话读取时的编辑器文档身份（`documentId` 与地址摘要，2.1.54），身份不一致在派发前拒绝，并按 `documentIds` 注入；2.1.55 起读取前后各核对一次身份，修改类请求必须带身份，Background 区分 `target-changed`（换了文档）与 `target-ambiguous`（无法确认）。
 
 ## 文本 Transaction
 

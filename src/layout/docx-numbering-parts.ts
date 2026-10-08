@@ -155,7 +155,10 @@ export function parseNumberingParts(
       }
       let text = '';
       const walk = (node: WordXmlNode): void => {
-        if (node.name === 'pPr') return;
+        // Layout matching compares with saved paragraphs whose deleted and
+        // moved-from text is history (withoutRevisionHistory), so it projects
+        // the same text. The review path rejects these elements above.
+        if (node.name === 'pPr' || (layoutOnly && (node.name === 'del' || node.name === 'moveFrom'))) return;
         if (node.name === 't') { text += node.text; return; }
         if (node.name === 'tab') { text += '\t'; return; }
         if (node.name === 'br' || node.name === 'cr') { text += '\n'; return; }

@@ -110,6 +110,8 @@ export type OneShotLayoutApplyErrorCode =
   | 'api-unsupported'
   | 'apply-failed'
   | 'target-ambiguous'
+  // Background only: the editor now holds another document; nothing was injected.
+  | 'target-changed'
   | 'inject-failed'
   | 'unknown';
 
@@ -886,7 +888,10 @@ export async function executeOneShotLayoutApply(
     return { success, mismatch, skipped: 0 };
   };
 
-  type LeadingSpaceResult = 'none' | 'success' | 'failed';
+  // 'success' removed every leading space; 'partial' removed some (each
+  // removal confirmed) before a pre-write check stopped the rest, so the text
+  // changed but the paragraph is not clean; 'failed' wrote nothing.
+  type LeadingSpaceResult = 'none' | 'success' | 'partial' | 'failed';
 
   const clearLeadingSpaces = async (
     paragraphRange: unknown,
@@ -984,7 +989,8 @@ export async function executeOneShotLayoutApply(
           if (await characterText(remaining) !== marker) throw GROUP_STRICT_ERROR;
           deleted += 1;
         }
-        return deleted === 0 ? 'failed' : 'success';
+        // A check that stops the loop leaves the remaining spaces in place.
+        return deleted === 0 ? 'failed' : deleted === markerAt - 1 ? 'success' : 'partial';
       };
 
       if (match === null) return await deleteHiddenLeadingSpaces();
@@ -3605,6 +3611,8 @@ export async function executeOneShotLayoutApply(
                 applicationCandidates,
                 flushBeforeTextWrite,
               );
+        // 只删掉部分空格仍算未清理，但文字已经变了，与全部删除一样要重新定位。
+        const leadingTextChanged = leadingSpaceResult === 'success' || leadingSpaceResult === 'partial';
         if (leadingSpaceResult !== 'none') {
           counts.leadingSpaces.matched += 1;
           if (leadingSpaceResult === 'success') {
@@ -3614,11 +3622,11 @@ export async function executeOneShotLayoutApply(
           }
         }
 
-        // M8：段落文本变化后旧 Range 不得复用——空格删除成功后沉降并重新定位；
-        // 重新定位失败则本段跳过样式写入（不向失效 Range 写）。备用 Range 同步
-        // 失效，改为从重定位后的当前范围延迟重建。
+        // M8：段落文本变化后旧 Range 不得复用——空格删除（含只删掉一部分）后
+        // 沉降并重新定位；重新定位失败则本段跳过样式写入（不向失效 Range 写）。
+        // 备用 Range 同步失效，改为从重定位后的当前范围延迟重建。
         let styleTarget: unknown = liveRange;
-        if (leadingSpaceResult === 'success') {
+        if (leadingTextChanged) {
           const relocated = await liveRangeForParagraph(index);
           if (relocated === undefined) {
             // 重新定位失败：本段样式目标与全部回退来源一并彻底失效。
@@ -3637,7 +3645,7 @@ export async function executeOneShotLayoutApply(
         const writeCoverage = async (target: unknown): Promise<StyleWriteResult> => {
           // Recheck after flushing earlier paragraphs: numbering can change
           // without changing the text or its coordinates.
-          const expected = leadingSpaceResult === 'success' || (kind === 'recipient' && missingBlankBefore)
+          const expected = leadingTextChanged || (kind === 'recipient' && missingBlankBefore)
             ? await readTextStrict(target) : rangeText;
           const fresh = expected === undefined ? { state: 'unknown' as const }
             : await readAutomaticNumbering(target, expected);

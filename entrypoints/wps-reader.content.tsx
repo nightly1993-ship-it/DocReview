@@ -140,6 +140,12 @@ const MAIN_READY_TIMEOUT_MS = 1500;
 const INVALIDATION_CHECK_MS = 3_000;
 // MAIN normally finishes within 3 seconds; also bound a lost final message.
 const FRESH_READ_TIMEOUT_MS = 10_000;
+// Callers waiting for the single fresh-read channel (a review re-read while a
+// layout locate reads, for example); more than this fails closed at once.
+const MAX_QUEUED_FRESH_READS = 4;
+// A format check's own live reading stands in for an immediate re-read only
+// while it is this fresh (the first backoff step); an older one is re-read.
+const LIVE_READING_FRESH_MS = 3_000;
 /**
  * M8 §6: shown when a dispatched layout apply cannot prove a bounded result;
  * the shared sticky writeLocked is set at the same time (no “请重试” copy).
@@ -206,9 +212,12 @@ export default defineContentScript({
     const ownOrigin = window.location.origin;
     let session = new DocumentSession();
     let activeRequestId: string | null = null;
+    // Identity of the WPS editor document taken before the active session
+    // read; the read is kept only if the editor holds it afterwards too.
+    let activeReadTarget: Promise<string | null> = Promise.resolve(null);
     // Identity of the WPS editor document each session was read from (page
     // memory only; opaque, never shown, logged, stored or sent to a model).
-    const sessionTargets = new WeakMap<DocumentSession, Promise<string | null>>();
+    const sessionTargets = new WeakMap<DocumentSession, string | null>();
     let readGeneration = 0;
     let mainWorldReady =
       document.documentElement.getAttribute('data-docreview-wps-ready') === '1';
@@ -256,9 +265,9 @@ export default defineContentScript({
     let mutationOwner: 'text' | 'layout' | 'reveal' | null = null;
     let activeBatch: { cancelled: boolean } | null = null;
     let batchProgress: SidebarReviewState['batch'] = null;
-    let pendingFreshRead:
-      | { requestId: string; resolve: (r: FreshReadResult) => void }
-      | null = null;
+    type FreshReadWaiter = { requestId: string; resolve: (r: FreshReadResult) => void };
+    let pendingFreshRead: FreshReadWaiter | null = null;
+    const queuedFreshReads: FreshReadWaiter[] = [];
 
     // M7 read-only layout state (page memory only).
     let layoutReport: LayoutReport | null = null;
@@ -456,10 +465,12 @@ export default defineContentScript({
     }
 
     function cancelPendingFreshRead(): void {
-      if (pendingFreshRead === null) return;
+      // Waiting reads belong to the session being dropped: none may start.
+      const queued = queuedFreshReads.splice(0);
       const pending = pendingFreshRead;
       pendingFreshRead = null;
-      pending.resolve({ ok: false, errorCode: 'document-changed' });
+      pending?.resolve({ ok: false, errorCode: 'document-changed' });
+      for (const waiter of queued) waiter.resolve({ ok: false, errorCode: 'document-changed' });
     }
 
     function postReadRequest(requestId: string, generation: number): void {
@@ -477,26 +488,64 @@ export default defineContentScript({
       listLabelsMessage = null;
       numberingDiagnostic = null;
       const generation = readGeneration;
-      activeRequestId = createSecureRandomId();
+      const requestId = createSecureRandomId();
+      activeRequestId = requestId;
       // A fresh DocumentSession (new id) per read; old sessions are discarded.
       session = new DocumentSession();
       render();
 
-      if (mainWorldReady) {
-        postReadRequest(activeRequestId, generation);
+      // Identify the editor document before the read starts; the result is
+      // checked against it once the read is done.
+      const targetBefore = requestWpsTarget();
+      activeReadTarget = targetBefore;
+      void targetBefore.then(() => {
+        if (disposed || ctx.isInvalid || generation !== readGeneration) return;
+        if (mainWorldReady) {
+          postReadRequest(requestId, generation);
+          return;
+        }
+
+        let posted = false;
+        const sendWhenReady = (): void => {
+          if (posted || generation !== readGeneration) return;
+          posted = true;
+          postReadRequest(requestId, generation);
+        };
+        ctx.addEventListener(window, WPS_READ_READY_EVENT, sendWhenReady, {
+          once: true,
+        });
+        ctx.setTimeout(sendWhenReady, MAIN_READY_TIMEOUT_MS);
+      });
+    }
+
+    /**
+     * Keeps a finished session read only when the editor held the same
+     * document before and after it. An editor that cannot be identified still
+     * allows reading and review, but the session gets no identity, so every
+     * write, locate and apply is refused until a later read.
+     */
+    async function commitSessionRead(text: string): Promise<void> {
+      const readSession = session;
+      const generation = readGeneration;
+      const [before, after] = await Promise.all([activeReadTarget, requestWpsTarget()]);
+      if (disposed || ctx.isInvalid || generation !== readGeneration || readSession !== session) return;
+      const verdict = compareWpsTargets(before, after);
+      if (verdict === 'changed') {
+        // The editor loaded another document while this read ran.
+        readSession.markFailed('document-changed');
+        render();
         return;
       }
-
-      let posted = false;
-      const sendWhenReady = (): void => {
-        if (posted || generation !== readGeneration) return;
-        posted = true;
-        postReadRequest(activeRequestId as string, generation);
-      };
-      ctx.addEventListener(window, WPS_READ_READY_EVENT, sendWhenReady, {
-        once: true,
-      });
-      ctx.setTimeout(sendWhenReady, MAIN_READY_TIMEOUT_MS);
+      sessionTargets.set(readSession, verdict === 'same' ? after : null);
+      // acceptRawText is generation-guarded: a retry, close, or invalidation
+      // that happened while the fingerprint was pending makes this commit a
+      // no-op, so an older read can never overwrite a newer one.
+      try {
+        await readSession.acceptRawText(text);
+      } catch {
+        readSession.markFailed('unknown');
+      }
+      render();
     }
 
     function invalidateSession(errorCode: 'document-changed' | 'unknown'): void {
@@ -531,10 +580,8 @@ export default defineContentScript({
     async function confirmWpsTarget(
       documentSession: DocumentSession,
     ): Promise<{ ok: true; target: string } | { ok: false; reason: 'changed' | 'unknown' }> {
-      const [recorded, current] = await Promise.all([
-        sessionTargets.get(documentSession) ?? Promise.resolve(null),
-        requestWpsTarget(),
-      ]);
+      const recorded = sessionTargets.get(documentSession) ?? null;
+      const current = await requestWpsTarget();
       const verdict = compareWpsTargets(recorded, current);
       if (verdict === 'same' && current !== null) return { ok: true, target: current };
       return { ok: false, reason: verdict === 'same' ? 'unknown' : verdict };
@@ -671,6 +718,8 @@ export default defineContentScript({
       layoutErrorCode = null;
       layoutReport = null;
       render();
+      // The check's live reading is taken at the start of this request.
+      const checkStartedAt = performance.now();
       try {
         const raw = (await browser.runtime.sendMessage({
           type: 'docreview-layout-read',
@@ -725,9 +774,17 @@ export default defineContentScript({
         if (isCurrentDocument(documentGeneration, documentSession)) {
           layoutBusy = false;
           render();
-          // Read the current editor right away so the merged result does not
-          // switch from the saved view a few seconds later; backoff follows.
-          void refreshLiveLayout();
+          if (layoutReport !== null && buildLayoutView(layoutReport).source === 'live'
+            && performance.now() - checkStartedAt <= LIVE_READING_FRESH_MS) {
+            // The check already holds a usable, fresh live reading: a second
+            // full read now would repeat it, so only the backoff re-reads.
+            layoutSchedule.observe(layoutReport.items.filter(item => item.source === 'live-editor'));
+            scheduleLiveRefresh();
+          } else {
+            // Read the current editor right away so the merged result does not
+            // switch from the saved view a few seconds later; backoff follows.
+            void refreshLiveLayout();
+          }
         }
       }
     }
@@ -849,6 +906,12 @@ export default defineContentScript({
             writeLocked = true;
             layoutApplyError = LAYOUT_APPLY_UNKNOWN_MESSAGE;
           }
+          return;
+        }
+        if (!raw.ok && raw.error === 'target-changed') {
+          // Refused before injection, so nothing was applied: the editor now
+          // holds another document and this session must be read again.
+          invalidateSession('document-changed');
           return;
         }
         if (!raw.ok) {
@@ -1134,34 +1197,47 @@ export default defineContentScript({
       });
     }
 
-    /** Posts a fresh read-request and resolves on its final read-result. */
+    /**
+     * Posts a fresh read-request and resolves on its final read-result. MAIN
+     * serves one read at a time and a review does not hold the page slot, so a
+     * caller arriving while another read is in flight waits its turn and then
+     * posts its own request: it never receives an earlier caller's result.
+     * Waiting callers are cancelled with the session.
+     */
     function requestFreshRead(): Promise<FreshReadResult> {
       if (disposed || ctx.isInvalid) return Promise.resolve({ ok: false, errorCode: 'unknown' });
-      // Never orphan the earlier waiter, even if a future caller forgets
-      // to acquire the page operation slot.
-      if (pendingFreshRead !== null) {
-        return Promise.resolve({ ok: false, errorCode: 'unknown' });
-      }
       return new Promise((resolve) => {
-        const requestId = createSecureRandomId();
-        const timer = window.setTimeout(() => {
-          if (pendingFreshRead?.requestId !== requestId) return;
-          const pending = pendingFreshRead;
-          pendingFreshRead = null;
-          pending.resolve({ ok: false, errorCode: 'timeout' });
-        }, FRESH_READ_TIMEOUT_MS);
-        pendingFreshRead = { requestId, resolve: (result) => {
-          window.clearTimeout(timer);
-          resolve(result);
-        } };
-        try {
-          window.postMessage(createReadRequest(requestId, MAX_TEXT_LENGTH), ownOrigin);
-        } catch {
-          const pending = pendingFreshRead;
-          pendingFreshRead = null;
-          pending.resolve({ ok: false, errorCode: 'unknown' });
-        }
+        const waiter = { requestId: createSecureRandomId(), resolve };
+        if (pendingFreshRead === null) postFreshRead(waiter);
+        else if (queuedFreshReads.length < MAX_QUEUED_FRESH_READS) queuedFreshReads.push(waiter);
+        else resolve({ ok: false, errorCode: 'unknown' });
       });
+    }
+
+    /** Starts one waiter's read with its own timeout. */
+    function postFreshRead(waiter: FreshReadWaiter): void {
+      const timer = window.setTimeout(() => {
+        if (pendingFreshRead?.requestId === waiter.requestId) settleFreshRead({ ok: false, errorCode: 'timeout' });
+      }, FRESH_READ_TIMEOUT_MS);
+      pendingFreshRead = { requestId: waiter.requestId, resolve: (result) => {
+        window.clearTimeout(timer);
+        waiter.resolve(result);
+      } };
+      try {
+        window.postMessage(createReadRequest(waiter.requestId, MAX_TEXT_LENGTH), ownOrigin);
+      } catch {
+        settleFreshRead({ ok: false, errorCode: 'unknown' });
+      }
+    }
+
+    /** Settles the read in flight, then lets the next waiting caller post its own. */
+    function settleFreshRead(result: FreshReadResult): void {
+      const pending = pendingFreshRead;
+      if (pending === null) return;
+      pendingFreshRead = null;
+      pending.resolve(result);
+      const next = queuedFreshReads.shift();
+      if (next !== undefined) postFreshRead(next);
     }
 
     function setWrite(
@@ -1207,6 +1283,10 @@ export default defineContentScript({
         }, target: bound.target });
         if (!isCurrentDocument(generation, owner)) return;
         const parsed = parseRevealOutcomeResponse(response);
+        if (parsed?.reveal.ok === false && parsed.reveal.errorCode === 'target-changed') {
+          invalidateSession('document-changed');
+          return;
+        }
         layoutLocateMessage = parsed?.reveal.ok ? '已选中对应段落或空段落的相邻文字。' : '当前编辑器无法确认定位范围，请手动查找。';
       } catch {
         if (isCurrentDocument(generation, owner)) layoutLocateMessage = '定位失败，请重新检查或手动查找。';
@@ -1305,6 +1385,10 @@ export default defineContentScript({
           revealDiagnostic = { errorCode: 'unknown' };
           revealMessage = '定位未完成，请在公文中手动查找。';
           render();
+          return;
+        }
+        if (!parsed.reveal.ok && parsed.reveal.errorCode === 'target-changed') {
+          invalidateSession('document-changed');
           return;
         }
         if (!parsed.reveal.ok) {
@@ -1596,7 +1680,8 @@ export default defineContentScript({
               | 'write-failed'
               | 'verify-failed'
               | 'inject-failed'
-              | 'target-ambiguous';
+              | 'target-ambiguous'
+              | 'target-changed';
             stage?: WriteMismatchStage;
             reason?: BoundaryReason;
           };
@@ -1642,6 +1727,13 @@ export default defineContentScript({
       }
 
       if (!outcome.ok) {
+        if (outcome.errorCode === 'target-changed') {
+          // Refused before injection, so nothing was written: the editor now
+          // holds another document and this session must be read again.
+          mutationState.dispatched = false;
+          invalidateSession('document-changed');
+          return;
+        }
         if (outcome.errorCode === 'boundary-unsupported') {
           // Refused before any assignment: the card becomes a manual item with
           // the specific reason; the document is unchanged.
@@ -1937,13 +2029,9 @@ export default defineContentScript({
         pendingFreshRead !== null &&
         finalResult.requestId === pendingFreshRead.requestId
       ) {
-        const pending = pendingFreshRead;
-        pendingFreshRead = null;
-        if (finalResult.ok) {
-          pending.resolve({ ok: true, text: finalResult.text });
-        } else {
-          pending.resolve({ ok: false, errorCode: finalResult.errorCode });
-        }
+        settleFreshRead(finalResult.ok
+          ? { ok: true, text: finalResult.text }
+          : { ok: false, errorCode: finalResult.errorCode });
         return;
       }
       if (activeRequestId === null || finalResult.requestId !== activeRequestId) {
@@ -1952,19 +2040,7 @@ export default defineContentScript({
       activeRequestId = null;
       if (finalResult.ok) {
         // Later writes, locates and applies must find this same editor document.
-        sessionTargets.set(session, requestWpsTarget());
-        // acceptRawText is generation-guarded: a retry, close, or invalidation
-        // that happened while the fingerprint was pending makes this commit a
-        // no-op, so an older read can never overwrite a newer one.
-        void session.acceptRawText(finalResult.text).then(
-          () => {
-            render();
-          },
-          () => {
-            session.markFailed('unknown');
-            render();
-          },
-        );
+        void commitSessionRead(finalResult.text);
       } else {
         session.markFailed(finalResult.errorCode);
         render();

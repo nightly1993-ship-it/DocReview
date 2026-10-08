@@ -375,6 +375,135 @@ describe('content coordinator reveal/accept serialization', () => {
     expect(count('docreview-reveal')).toBe(1);
   });
 
+  describe('live reading after a format check', () => {
+    const liveLayout = { templateVersion: 'GBT-9704-2012', unit: 'unknown', items: [{
+      id: 'live-before', label: '实时段前', expected: '0磅', observed: '符合2段', status: 'match', source: 'live-editor',
+    }] };
+    const unavailableLayout = { templateVersion: 'GBT-9704-2012', unit: 'unknown', items: [{
+      id: 'live-state', label: '当前编辑器格式', expected: '读取当前有效格式', observed: '当前格式读取失败，请使用已保存文件检查',
+      status: 'unchecked', source: 'live-editor', reason: 'api-unsupported',
+    }] };
+
+    /** Runs a format check whose own reply arrives after `delayMs`. */
+    const check = async (checkLayout: unknown, delayMs = 0): Promise<void> => {
+      // No saved file on this synthetic page: the check reports it unavailable.
+      Object.assign(document, { querySelectorAll: () => [] });
+      const original = mocks.sendMessage.getMockImplementation()!;
+      mocks.sendMessage.mockImplementation(async message => {
+        if (message.type === 'docreview-layout-read') {
+          await new Promise(resolve => setTimeout(resolve, delayMs));
+          return { ok: true, layout: checkLayout };
+        }
+        if (message.type === 'docreview-layout-live-read') return { ok: true, layout: liveLayout };
+        return original(message);
+      });
+      props().onLayoutVisibilityChange!(true);
+      const checking = props().onStartLayout!();
+      await vi.advanceTimersByTimeAsync(delayMs);
+      await checking;
+      expect(props().layoutBusy).toBe(false);
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      Object.assign(window, { setTimeout, clearTimeout });
+    });
+    afterEach(() => {
+      props().onLayoutVisibilityChange!(false);
+      vi.useRealTimers();
+    });
+
+    it('uses the check’s own fresh live reading and re-reads on the backoff schedule', async () => {
+      await check(liveLayout);
+      expect(props().layoutReport?.items.some(item => item.id === 'live-before')).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(count('docreview-layout-live-read')).toBe(0);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(count('docreview-layout-live-read')).toBe(1);
+    });
+
+    it('reads the editor right away when the check had no usable live reading', async () => {
+      await check(unavailableLayout);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(count('docreview-layout-live-read')).toBe(1);
+      expect(props().layoutReport?.items.some(item => item.id === 'live-before')).toBe(true);
+    });
+
+    it('reads the editor right away when the check’s live reading is no longer fresh', async () => {
+      await check(liveLayout, 3_500);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(count('docreview-layout-live-read')).toBe(1);
+    });
+  });
+
+  describe('review re-read while a layout locate holds the read channel', () => {
+    const anchor = '现将有关事顶通知如下。';
+    let modelReply: ReturnType<typeof deferred<unknown>>;
+
+    /** Layout report with a locatable anchor, then a review waiting on the model. */
+    const startReviewBehindLocate = async () => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      modelReply = deferred();
+      mocks.sendMessage.mockImplementation(async message => {
+        if (message.type === 'docreview-review') return modelReply.promise;
+        if (message.type === 'docreview-layout-apply') return { ok: true, applied: 2 };
+        if (message.type === 'docreview-layout-live-read') return { ok: true, layout: { templateVersion: 'GBT-9704-2012', unit: 'unknown', items: [{
+          id: 'live-before', label: '段前', expected: '0磅', observed: '8磅', status: 'mismatch', source: 'live-editor',
+          details: [{ paragraph: 1, observed: '8磅', expected: '0磅', status: 'mismatch', anchor }],
+        }] } };
+        return original(message);
+      });
+      await props().onApplyLayout!(true);
+      await vi.waitFor(() => expect(props().layoutReport?.items[0]?.details?.length).toBe(1));
+      const sent = count('docreview-review');
+      const reviewing = props().onStartReview!();
+      await vi.waitFor(() => expect(count('docreview-review')).toBe(sent + 1));
+      const requestId = (mocks.sendMessage.mock.calls.filter(([message]) => message.type === 'docreview-review')
+        .at(-1)![0] as { request: { requestId: string } }).request.requestId;
+      // The locate's read is in flight when the model answers.
+      pauseReads = true;
+      const locating = props().onLocateLayout!(anchor, true);
+      const locateRead = posted.at(-1)!;
+      expect(props().mutationOwner).toBe('reveal');
+      const readsBefore = posted.length;
+      modelReply.resolve({ ok: true, value: { schemaVersion: 1, requestId, issues } });
+      for (let tick = 0; tick < 5; tick += 1) await Promise.resolve();
+      // The review's re-read waits for the channel instead of failing.
+      expect(posted).toHaveLength(readsBefore);
+      expect(props().review?.status).toBe('requesting');
+      return { reviewing, locating, locateRead, readsBefore };
+    };
+
+    it('lets the review re-read after the locate instead of failing the finished review', async () => {
+      const { reviewing, locating, locateRead, readsBefore } = await startReviewBehindLocate();
+      pauseReads = false;
+      emit(createFinalReadResultOk(locateRead.requestId, text));
+      await reviewing;
+      // Its own request, never the locate's result.
+      expect(posted).toHaveLength(readsBefore + 1);
+      expect(posted.at(-1)!.requestId).not.toBe(locateRead.requestId);
+      expect(props().review?.status).toBe('ready');
+      expect(props().diagnosticErrors?.review).toBeNull();
+      expect(props().review?.issues.length).toBeGreaterThan(0);
+      reveal.resolve({ ok: true, reveal: { ok: true } });
+      await locating;
+      expect(props().layoutLocateMessage).toContain('已选中');
+      expect(props().mutationOwner).toBeNull();
+    });
+
+    it('cancels the waiting re-read with the session and starts no read afterwards', async () => {
+      const { reviewing, locating, readsBefore } = await startReviewBehindLocate();
+      emit(createDocumentInvalidated());
+      await reviewing;
+      await locating;
+      expect(posted).toHaveLength(readsBefore);
+      expect(count('docreview-reveal')).toBe(0);
+      expect(props().snapshot).toMatchObject({ status: 'failed', errorCode: 'document-changed' });
+      expect(props().review?.status).not.toBe('ready');
+      expect(props().diagnosticErrors?.review).toBeNull();
+    });
+  });
+
   it('discards a late post-apply verification after the document changes', async () => {
     const original = mocks.sendMessage.getMockImplementation()!;
     const pending = deferred<unknown>();
@@ -462,6 +591,79 @@ describe('content coordinator reveal/accept serialization', () => {
       expect(props().layoutApplyError).toContain('无法确认当前公文编辑器');
       expect(props().snapshot.status).toBe('ready');
       expect(props().review?.writeLocked).not.toBe(true);
+    });
+
+    it('identifies the editor document before the session read and checks it again after', async () => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      const order: string[] = [];
+      const post = window.postMessage;
+      Object.assign(window, { postMessage: (message: { requestId: string }) => { order.push('read'); post(message); } });
+      mocks.sendMessage.mockImplementation(async message => {
+        if (message.type === 'docreview-wps-target') order.push('identity');
+        return original(message);
+      });
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      expect(order).toEqual(['identity', 'read', 'identity']);
+    });
+
+    it('drops a session read during which the editor loaded another document', async () => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      const identities = [{ ok: true, target: 'SYNTHETICDOC0001:0123abcd' }, { ok: true, target: 'SYNTHETICDOC0002:0123abcd' }];
+      mocks.sendMessage.mockImplementation(async message => message.type === 'docreview-wps-target'
+        ? identities.shift() ?? { ok: true, target: 'SYNTHETICDOC0002:0123abcd' } : original(message));
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('failed'));
+      expect(props().snapshot).toMatchObject({ errorCode: 'document-changed', normalizedText: null });
+      // Reading the document now loaded works and binds to it.
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      await props().onStartReview!();
+      await props().onToggleAccept!(0, true);
+      expect(lastMessage('docreview-write')).toMatchObject({ target: 'SYNTHETICDOC0002:0123abcd' });
+    });
+
+    it('keeps a read whose editor cannot be identified, but refuses writes until a later read', async () => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      const identities: unknown[] = [{ ok: false, error: 'target-ambiguous' }, { ok: true, target: 'SYNTHETICDOC0001:0123abcd' }];
+      mocks.sendMessage.mockImplementation(async message => message.type === 'docreview-wps-target'
+        ? identities.shift() ?? wpsTarget : original(message));
+      props().onRetry();
+      await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      await props().onStartReview!();
+      await props().onToggleAccept!(0, true);
+      expect(count('docreview-write')).toBe(0);
+      expect(props().review?.writeMessage).toContain('无法确认当前公文编辑器');
+      expect(props().review?.writeLocked).not.toBe(true);
+    });
+
+    it('asks for a re-read when the background finds another document, without locking', async () => {
+      const original = mocks.sendMessage.getMockImplementation()!;
+      let refusals = 0;
+      mocks.sendMessage.mockImplementation(async message => {
+        // The page's own check still passed; the background's later check did not.
+        if (message.type === 'docreview-write') { refusals += 1; return { ok: true, outcome: { ok: false, errorCode: 'target-changed' } }; }
+        if (message.type === 'docreview-layout-apply') { refusals += 1; return { ok: false, error: 'target-changed' }; }
+        return original(message);
+      });
+      const reread = async (): Promise<void> => {
+        expect(props().snapshot).toMatchObject({ status: 'failed', errorCode: 'document-changed' });
+        expect(props().review?.writeLocked).not.toBe(true);
+        props().onRetry();
+        await vi.waitFor(() => expect(props().snapshot.status).toBe('ready'));
+      };
+      await props().onToggleAccept!(0, true);
+      expect(text).toBe(ORIGINAL);
+      await reread();
+      await props().onStartReview!();
+      reveal.resolve({ ok: true, reveal: { ok: false, errorCode: 'target-changed' } });
+      await props().onRevealIssue!(1, true);
+      expect(count('docreview-reveal')).toBe(1);
+      await reread();
+      await props().onApplyLayout!(true);
+      expect(refusals).toBe(2);
+      await reread();
+      expect(props().mutationOwner).toBeNull();
     });
 
     it('does not locate or apply in another document loaded in the editor frame', async () => {

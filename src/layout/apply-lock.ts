@@ -15,7 +15,8 @@
 /**
  * Error codes the Background can only produce before the one-shot MAIN script
  * has touched the document:
- * - `target-ambiguous`: no unique WPS frame was found (nothing injected);
+ * - `target-ambiguous`: no unique, identifiable WPS frame (nothing injected);
+ * - `target-changed`: the frame holds another document (nothing injected);
  * - `no-wps-api`: the injected script could not read `Application` (first
  *   check, before page margins);
  * - `payload-invalid`: the request never reached the layout applier.
@@ -24,6 +25,7 @@
  */
 export const PRE_WRITE_LAYOUT_APPLY_ERRORS: readonly string[] = [
   'target-ambiguous',
+  'target-changed',
   'no-wps-api',
   'payload-invalid',
 ] as const;

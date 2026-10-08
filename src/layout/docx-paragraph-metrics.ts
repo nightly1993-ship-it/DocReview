@@ -689,7 +689,9 @@ function parseParagraphs(
       ...fields,
     });
   }
-  const page = parseSectionPage(body);
+  // A tracked page-setup change nests the previous sectPr inside the current
+  // one; drop the history first so the last section is the current setup.
+  const page = parseSectionPage(withoutRevisionHistory(body));
   return {
     paragraphs,
     truncated,

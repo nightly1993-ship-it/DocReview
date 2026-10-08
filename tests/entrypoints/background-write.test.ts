@@ -21,9 +21,13 @@ vi.mock('wxt/browser', () => ({ browser: {
 } }));
 import background from '../../entrypoints/background';
 import { getProviderPreset } from '../../src/review/provider/model-catalog';
+import { wpsTargetOf } from '../../src/wps/wps-target';
 const EXTENSION_ID = mocks.extensionId;
+const WPS_URL = 'http://192.168.1.7:8089/synthetic';
+// Identity of the synthetic editor document every mutation is bound to.
+const TARGET = wpsTargetOf('SYNTHETICDOC0001', WPS_URL)!;
 const message = { type: 'docreview-write', request: { transactionId: 'tx-a', phase: 'write',
-  rawStart: 0, rawEnd: 1, originalText: '甲', suggestedText: '乙' } };
+  rawStart: 0, rawEnd: 1, originalText: '甲', suggestedText: '乙' }, target: TARGET };
 const OA_SENDER = { id: EXTENSION_ID, tab: { id: 1 }, frameId: 0, origin: 'http://192.168.1.2:8089',
   url: 'http://192.168.1.2:8089/spa/document/index.html', documentId: 'doc-1' };
 const POPUP_SENDER = { id: EXTENSION_ID, url: `chrome-extension://${EXTENSION_ID}/popup.html`, origin: `chrome-extension://${EXTENSION_ID}` };
@@ -32,7 +36,7 @@ const sendFrom = (sender: unknown, body: unknown = message) =>
 const send = () => sendFrom(OA_SENDER);
 beforeEach(() => {
   vi.clearAllMocks();
-  mocks.frames.mockResolvedValue([{ frameId: 4, url: 'http://192.168.1.7:8089/synthetic' }]);
+  mocks.frames.mockResolvedValue([{ frameId: 4, url: WPS_URL, documentId: 'SYNTHETICDOC0001' }]);
   (background as unknown as () => void)();
 });
 describe('dispatched write reply loss', () => {
@@ -47,8 +51,11 @@ describe('dispatched write reply loss', () => {
     expect(await send()).toEqual({ ok: true, outcome: { ok: false, errorCode: 'verify-failed' } });
     expect(changed).toBe(true);
   });
-  it('keeps an unambiguous pre-dispatch refusal separate', async () => {
-    mocks.frames.mockResolvedValue([]);
+  it.each([
+    ['no editor frame', []],
+    ['an editor frame without a document id', [{ frameId: 4, url: WPS_URL }]],
+  ])('keeps an unambiguous pre-dispatch refusal separate: %s', async (_name, frames) => {
+    mocks.frames.mockResolvedValue(frames);
     expect(await send()).toEqual({ ok: true, outcome: { ok: false, errorCode: 'target-ambiguous' } });
     expect(mocks.execute).not.toHaveBeenCalled();
   });
@@ -85,9 +92,21 @@ describe('editor document binding (code review P1) and injection deadlines', () 
     mocks.frames.mockResolvedValue([WPS_FRAME]);
     const { target } = await targetOf();
     mocks.frames.mockResolvedValue([frame]);
-    expect(await sendFrom(OA_SENDER, { ...message, target })).toEqual({ ok: true, outcome: { ok: false, errorCode: 'target-ambiguous' } });
-    expect(await sendFrom(OA_SENDER, { ...reveal, target })).toEqual({ ok: true, reveal: { ok: false, errorCode: 'target-ambiguous' } });
-    expect(await sendFrom(OA_SENDER, { type: 'docreview-layout-apply', target })).toEqual({ ok: false, error: 'target-ambiguous' });
+    // "Another document" is told apart from "cannot tell", so the page re-reads.
+    expect(await sendFrom(OA_SENDER, { ...message, target })).toEqual({ ok: true, outcome: { ok: false, errorCode: 'target-changed' } });
+    expect(await sendFrom(OA_SENDER, { ...reveal, target })).toEqual({ ok: true, reveal: { ok: false, errorCode: 'target-changed' } });
+    expect(await sendFrom(OA_SENDER, { type: 'docreview-layout-apply', target })).toEqual({ ok: false, error: 'target-changed' });
+    expect(mocks.execute).not.toHaveBeenCalled();
+  });
+
+  it('refuses a write, restore, locate or apply that does not name the editor document', async () => {
+    const unbound = { type: message.type, request: message.request };
+    expect(await sendFrom(OA_SENDER, unbound)).toEqual({ ok: false, error: 'payload-invalid' });
+    expect(await sendFrom(OA_SENDER, { ...unbound, request: { ...unbound.request, phase: 'restore' } }))
+      .toEqual({ ok: false, error: 'payload-invalid' });
+    expect(await sendFrom(OA_SENDER, reveal)).toEqual({ ok: false, error: 'payload-invalid' });
+    expect(await sendFrom(OA_SENDER, { type: 'docreview-layout-apply' })).toEqual({ ok: false, error: 'payload-invalid' });
+    expect(mocks.frames).not.toHaveBeenCalled();
     expect(mocks.execute).not.toHaveBeenCalled();
   });
 
@@ -100,7 +119,7 @@ describe('editor document binding (code review P1) and injection deadlines', () 
       await vi.advanceTimersByTimeAsync(60_000);
       expect(await write).toEqual({ ok: true, outcome: { ok: false, errorCode: 'verify-failed' } });
       let applied: unknown;
-      void sendFrom(OA_SENDER, { type: 'docreview-layout-apply' }).then((reply) => { applied = reply; });
+      void sendFrom(OA_SENDER, { type: 'docreview-layout-apply', target: TARGET }).then((reply) => { applied = reply; });
       await vi.advanceTimersByTimeAsync(269_999);
       expect(applied).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
