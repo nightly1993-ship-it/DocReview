@@ -1,0 +1,11 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+  <ribbon startFromScratch="false">
+    <tabs>
+      <tab id="docReviewTab" label="DocReview">
+        <group id="docReviewGroup" label="公文助手">
+          <button id="btnShowTaskPane" label="打开侧栏" size="large" onAction="OnAction" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

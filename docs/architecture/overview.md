@@ -48,6 +48,16 @@ MV3 Background
 
 实验目录只由定向测试或人工诊断使用，正式产品不得依赖。Review 根目录不再放置单一子域的实现；跨域依赖应指向明确子域，不新增 barrel 或兼容转发。
 
+## WPS 桌面版（筹备）
+
+`wps-desktop/` 是本机 WPS JS 加载项，与 Chrome 扩展同仓库、分开构建（`.output/wps-desktop`）。依赖规则：
+
+- 桌面版只能引用不含扩展 API 的共享模块（如 `src/document/`、`src/review/core/`），不得引用 `src/wps/`、`entrypoints/`、WXT，也不得间接用到 `browser`/`chrome`；
+- 扩展代码不得引用 `wps-desktop/`；
+- 由 `eslint.config.js` 的引用限制与 `tests/wps-desktop/boundary.test.ts`（追踪完整引用链）检查。共享模块需要宿主能力时拆出纯逻辑、两边分别注入，不复制代码。
+
+移植阶段与模块映射见 `wps-desktop/PLAN.md`。
+
 ## 稳定依赖方向
 
 - UI/入口负责用户意图和展示，不直接授权模型位置或 WPS Range；

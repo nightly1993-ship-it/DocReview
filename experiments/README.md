@@ -5,6 +5,7 @@
 | 路径 | 用途 |
 |---|---|
 | `local-gateway/` | M3a 本机 Gateway Spike；默认 mock，live 会发起真实网络请求 |
+| `wps-desktop-addin/` | 本机 WPS 桌面版 JS 加载项 PoC（侧栏、读写、DeepSeek 跨域）；只在合成文档上运行 |
 | `wps-probe/unpacked/` | Chrome 唯一可选的探针加载目录；含宽泛权限和历史写测试 |
 | `wps-probe/.private/` | 与 `unpacked/` 同级的本地打包/签名资产；不得加载、读取、提交或分发 |
 

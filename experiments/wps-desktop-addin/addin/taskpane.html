@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DocReview PoC 侧栏</title>
+  <style>
+    body { font: 13px/1.5 -apple-system, "PingFang SC", sans-serif; margin: 12px; color: #1f2328; background: #fff; }
+    h1 { font-size: 15px; margin: 0 0 8px; }
+    section { border-top: 1px solid #d0d7de; padding: 8px 0; }
+    label { display: block; margin: 4px 0 2px; color: #57606a; }
+    input { width: 100%; box-sizing: border-box; padding: 4px 6px; }
+    button { margin: 6px 6px 0 0; padding: 4px 10px; }
+    pre { white-space: pre-wrap; word-break: break-all; background: #f6f8fa; padding: 6px; max-height: 260px; overflow: auto; }
+    .ok { color: #1a7f37; } .fail { color: #cf222e; }
+  </style>
+</head>
+<body>
+  <h1>DocReview 桌面版 PoC</h1>
+  <div id="env"></div>
+
+  <section>
+    <button id="btnRead">1. 读取正文</button>
+    <pre id="readOut"></pre>
+  </section>
+
+  <section>
+    <label for="findText">原文（须在文档中唯一）</label>
+    <input id="findText" value="PoC原文甲">
+    <label for="replaceText">改为</label>
+    <input id="replaceText" value="PoC改文乙">
+    <button id="btnWrite">2. 改一处文字并复读</button>
+    <pre id="writeOut"></pre>
+  </section>
+
+  <section>
+    <label for="apiKey">DeepSeek Key（可留空；只在内存，关闭侧栏即丢弃）</label>
+    <input id="apiKey" type="password" autocomplete="off">
+    <button id="btnFetch">3. 调用 DeepSeek</button>
+    <pre id="fetchOut"></pre>
+  </section>
+
+  <script src="taskpane.js"></script>
+</body>
+</html>

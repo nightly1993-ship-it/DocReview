@@ -79,6 +79,7 @@ Model Catalog → Provider Profile → API Adapter → Auth Driver
 | V1.4 | M7R：OA 已保存 docx 版式检测 | 2026-08-29 验收 |
 | V2.0 | M8R：版式套用重做 | 被 M9/官方对齐枚举方案收口 |
 | V2.1 | M9：页边、结构、空格、日期、两端对齐 | 2026-09-01 真 OA 验收 |
+| 桌面版 D0 | WPS 本机 JS 加载项工程骨架（`wps-desktop/`，计划见 `wps-desktop/PLAN.md`） | 2026-10-19 筹备；不属于扩展版本范围 |
 
 ## 3. 当前非目标
 
