@@ -38,6 +38,7 @@ describe('ribbon handlers', () => {
 
     expect(handlers.OnAction(show)).toBe(true);
     expect(created).toEqual([URL_]);
+    expect(panes.get('pane-1')?.Width).toBe(380);
     expect(storage.get(TASK_PANE_STORAGE_KEY)).toBe('pane-1');
     expect(panes.get('pane-1')).toMatchObject({ Visible: true, DockPosition: 2 });
 
@@ -64,3 +65,16 @@ describe('ribbon handlers', () => {
     expect(created).toEqual([]);
   });
 });
+
+describe('task pane storage key', () => {
+  it('is namespaced by build mode so dev and release panes stay apart', () => {
+    expect(TASK_PANE_STORAGE_KEY).toBe('docreview_desktop_taskpane_id_test');
+  });
+
+  it('gives the open button its icon and nothing else', () => {
+    const handlers = createRibbonHandlers(fakeRuntime().runtime, URL_);
+    expect(handlers.GetImage(show)).toBe('images/assistant.svg');
+    expect(handlers.GetImage({ Id: 'other' })).toBe('');
+  });
+});
+

@@ -1,0 +1,12 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+  <ribbon startFromScratch="false">
+    <tabs>
+      <tab id="docReviewTab{{ID_SUFFIX}}" label="{{TAB_LABEL}}">
+        <group id="docReviewGroup{{ID_SUFFIX}}" label="AI 核稿与格式">
+          <button id="btnShowTaskPane" label="打开助手" size="large" getImage="GetImage" onAction="OnAction"
+            supertip="打开公文助手：AI 核稿、格式检查与一键规范" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

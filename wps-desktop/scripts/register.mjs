@@ -1,49 +1,36 @@
-// 在 Mac 版 WPS 的 jsaddons/publish.xml 中登记或移除 DocReview 桌面加载项（在线模式，本机 HTTP）。
-// 用法：node wps-desktop/scripts/register.mjs install | uninstall
-// 只增删本加载项那一行，其他加载项保持不动；首次改动前备份原文件。
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+// 在 Mac 版 WPS 的 jsaddons 中安装/登记或移除 DocReview 桌面加载项。
+// 用法：node wps-desktop/scripts/register.mjs install | uninstall [--dev]
+//   默认：发布版 DocReviewDesktop，离线安装外壳到 jsaddons/DocReviewDesktop_1、侧栏到 DocReviewDesktop-app（不需要本机服务；desktop:release 会自动做）
+//   --dev：调试版 DocReviewDesktopDev → 127.0.0.1:3891（在线，配合 desktop:dev）
+// 只增删本加载项那一行，其他加载项保持不动；改动前备份原文件。改完需完全退出并重开 WPS。
+import { existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-const NAME = 'DocReviewDesktop';
-const ADDIN_URL = 'http://127.0.0.1:3890/';
-const DIR = join(homedir(), 'Library/Containers/com.kingsoft.wpsoffice.mac/Data/.kingsoft/wps/jsaddons');
-const FILE = join(DIR, 'publish.xml');
-const ENTRY = `  <jspluginonline name="${NAME}" type="wps" url="${ADDIN_URL}" debug="" enable="enable_dev" install="null" customDomain=""/>`;
-const EMPTY = '<?xml version="1.0" encoding="UTF-8"?>\n<jsplugins>\n</jsplugins>\n';
+import { ADDINS, INSTALL_APP_DIR, INSTALL_DIR, RELEASE_APP_DIR, installRelease, removePublishEntry, writePublishEntry } from './shared.mjs';
 
-async function readExisting() {
-  try {
-    return await readFile(FILE, 'utf8');
-  } catch {
-    return null;
+const args = process.argv.slice(2);
+const kind = args.includes('--dev') ? 'dev' : 'release';
+const { name } = ADDINS[kind];
+
+if (args[0] === 'install') {
+  if (kind === 'release') {
+    if (!existsSync(join(RELEASE_APP_DIR, 'build-info.json'))) {
+      console.error('还没有发布版产物，请先运行 desktop:release（它会自动安装）。');
+      process.exit(1);
+    }
+    installRelease();
   }
-}
-
-function withoutEntry(xml) {
-  return xml
-    .split('\n')
-    .filter((line) => !line.includes(`name="${NAME}"`))
-    .join('\n');
-}
-
-const action = process.argv[2];
-const existing = await readExisting();
-
-if (action === 'install') {
-  await mkdir(DIR, { recursive: true });
-  if (existing != null) await copyFile(FILE, `${FILE}.docreview-desktop-backup`);
-  const base = existing != null && existing.includes('</jsplugins>') ? withoutEntry(existing) : EMPTY;
-  await writeFile(FILE, base.replace('</jsplugins>', `${ENTRY}\n</jsplugins>`));
-  console.log(`已登记 ${NAME}（${ADDIN_URL}）。请完全退出并重新打开 WPS。`);
-} else if (action === 'uninstall') {
-  if (existing == null) {
-    console.log('publish.xml 不存在，无需移除。');
-  } else {
-    await writeFile(FILE, withoutEntry(existing));
-    console.log(`已移除 ${NAME}。请完全退出并重新打开 WPS。`);
+  const changed = writePublishEntry(kind);
+  console.log(kind === 'release' ? `已安装 ${name} 到 ${INSTALL_DIR}。` : `已登记 ${name}（${ADDINS.dev.url}）。`);
+  if (changed) console.log('登记有变化：请完全退出并重新打开 WPS。');
+} else if (args[0] === 'uninstall') {
+  const removed = removePublishEntry(kind);
+  if (kind === 'release') {
+    rmSync(INSTALL_DIR, { recursive: true, force: true });
+    rmSync(INSTALL_APP_DIR, { recursive: true, force: true });
   }
+  console.log(removed ? `已移除 ${name}。请完全退出并重新打开 WPS。` : `${name} 没有登记，无需移除。`);
 } else {
-  console.log('用法：node wps-desktop/scripts/register.mjs install | uninstall');
+  console.log('用法：node wps-desktop/scripts/register.mjs install | uninstall [--dev]');
   process.exitCode = 1;
 }

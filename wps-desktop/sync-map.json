@@ -1,0 +1,103 @@
+{
+  "$comment": "网页扩展宿主层（不能直接共用的部分）与桌面版实现的对应关系。status：ported=桌面版已实现，网页版这些文件变化时需同步移植；planned=桌面版尚未实现，变化仅供参考。共享模块不在此列，由引用链自动判断。说明见 SYNC.md。",
+  "capabilities": [
+    {
+      "id": "document-read",
+      "name": "读取当前文档正文",
+      "status": "ported",
+      "phase": "D0",
+      "extension": [
+        "src/wps/wps-read.ts",
+        "src/wps/one-shot-weboffice-read.ts",
+        "src/wps/revision-stable-read.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/host/document-host.ts"
+      ]
+    },
+    {
+      "id": "review-orchestration",
+      "name": "核稿流程编排（读取→请求→复读→建议卡→接受门禁）",
+      "status": "ported",
+      "phase": "D1",
+      "extension": [
+        "entrypoints/wps-reader.content.tsx",
+        "src/review/background-handler.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/review/review-controller.ts",
+        "wps-desktop/src/model/desktop-reviewer.ts"
+      ]
+    },
+    {
+      "id": "text-write",
+      "name": "文本写入（单条与一键接受；跨段写入未移植）",
+      "status": "ported",
+      "phase": "D1",
+      "extension": [
+        "src/wps/one-shot-write.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/host/text-write.ts",
+        "wps-desktop/src/review/review-controller.ts"
+      ]
+    },
+    {
+      "id": "reveal",
+      "name": "在正文中定位建议（桌面版另有按段号定位版式问题段落）",
+      "status": "ported",
+      "phase": "D3",
+      "extension": [
+        "src/wps/one-shot-reveal.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/host/reveal.ts",
+        "wps-desktop/src/review/review-controller.ts"
+      ]
+    },
+    {
+      "id": "numbering",
+      "name": "自动编号读取与转换（桌面版：ListFormat 逐段映射到正文行；改自动编号时同组后续条目从后往前转为文字编号，RemoveNumbers 后恢复缩进）",
+      "status": "ported",
+      "phase": "D3",
+      "extension": [
+        "src/wps/one-shot-numbering-read.ts",
+        "src/wps/one-shot-numbering-convert.ts",
+        "src/layout/docx-format-source.ts",
+        "src/layout/docx-numbering.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/host/numbering-read.ts",
+        "wps-desktop/src/host/numbering-convert.ts",
+        "wps-desktop/src/review/review-controller.ts"
+      ]
+    },
+    {
+      "id": "layout-read",
+      "name": "版式实时读取与检查规则（规则以 one-shot-live-layout-read.ts 为准，移植到 live-rules.ts；序号字体按级别字体与段落标记判定（WPS 未设级别字体时返回默认值）；桌面版先行：titleExtent 与“标题下方空行”检查，重新移植时保留）",
+      "status": "ported",
+      "phase": "D2",
+      "extension": [
+        "src/wps/one-shot-live-layout-read.ts",
+        "src/wps/one-shot-layout-read.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/layout/live-rules.ts",
+        "wps-desktop/src/layout/layout-reader.ts"
+      ]
+    },
+    {
+      "id": "layout-apply",
+      "name": "版式套用（格式白名单 + 标题上方空行、落款空行、结束语前空行、首尾空格；桌面版先行：标题与正文之间空 1 行、标题层级编号的序号字体（写编号级别字体），重新移植时保留；表格适应宽度未移植）",
+      "status": "ported",
+      "phase": "D3",
+      "extension": [
+        "src/wps/one-shot-layout-apply.ts"
+      ],
+      "desktop": [
+        "wps-desktop/src/layout/layout-apply.ts",
+        "wps-desktop/src/layout/text-plan.ts"
+      ]
+    }
+  ]
+}
