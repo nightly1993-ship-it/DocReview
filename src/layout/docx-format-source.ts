@@ -299,7 +299,6 @@ export async function fetchSavedDocx(
     return { error: 'network' };
   }
 
-  const controller = new AbortController();
   // 页面提供的鉴权链接可能被同 URL 代理/服务端缓存命中旧版本：首次请求附
   // 一个惰性参数改变缓存键（服务端通常忽略未知参数）；仅当该请求失败
   // （网络/HTTP/非 docx）时才用原始链接重试一次。裸 fileid 回退路径不变。
@@ -315,106 +314,108 @@ export async function fetchSavedDocx(
   const requestOnce = async (
     target: string,
   ): Promise<Uint8Array | { error: SavedDocxFetchError }> => {
-    let response: Response;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const waitFor = <T>(promise: Promise<T>): Promise<T> =>
+      new Promise<T>((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          controller.abort();
+          reject(timeoutError());
+        }, FETCH_TIMEOUT_MS);
+        timer = timeout;
+        promise.then(
+          (value) => {
+            clearTimeout(timeout);
+            if (timer === timeout) timer = undefined;
+            resolve(value);
+          },
+          (error: unknown) => {
+            clearTimeout(timeout);
+            if (timer === timeout) timer = undefined;
+            reject(error);
+          },
+        );
+      });
     try {
-      response = await waitFor(
-        Promise.resolve(
-          fetchImpl(target, {
-            credentials: 'include',
-            redirect: 'error',
-            signal: controller.signal,
-            // 同一 fileid 的 URL 固定不变：不禁用缓存时浏览器可能按启发式
-            // 缓存返回旧文件，检查/表格前缀就会读到保存前的副本
-            // （2026-09-15 用户清除格式后检查结果不变的真实反馈）。
-            // no-store 不改变 URL 与参数面。
-            cache: 'no-store',
-          }),
-        ),
-      );
-    } catch (error) {
-      if (error instanceof Error && error.name === 'DocReviewTimeout') {
-        return { error: 'timeout' };
+      let response: Response;
+      try {
+        response = await waitFor(
+          Promise.resolve(
+            fetchImpl(target, {
+              credentials: 'include',
+              redirect: 'error',
+              signal: controller.signal,
+              // 同一 fileid 的 URL 固定不变：不禁用缓存时浏览器可能按启发式
+              // 缓存返回旧文件，编号回退就会读到保存前的副本
+              // （2026-09-15 用户清除格式后检查结果不变的真实反馈）。
+              // no-store 不改变 URL 与参数面。
+              cache: 'no-store',
+            }),
+          ),
+        );
+      } catch (error) {
+        if (error instanceof Error && error.name === 'DocReviewTimeout') {
+          return { error: 'timeout' };
+        }
+        return { error: 'network' };
       }
-      return { error: 'network' };
-    }
-    if (
-      !Number.isInteger(response.status) ||
-      response.status < 100 ||
-      response.status >= 600
-    ) {
-      return { error: 'network' };
-    }
-    if (response.status < 200 || response.status >= 300) {
-      return { error: `http-${response.status}` };
-    }
-    let declaredLength: string | null;
-    try {
-      declaredLength = response.headers?.get('content-length') ?? null;
-    } catch {
-      return { error: 'network' };
-    }
-    if (declaredLength !== null) {
-      const parsedLength = Number(declaredLength);
-      if (Number.isFinite(parsedLength) && parsedLength > MAX_ARCHIVE_BYTES) {
-        return { error: 'too-large' };
+      if (
+        !Number.isInteger(response.status) ||
+        response.status < 100 ||
+        response.status >= 600
+      ) {
+        return { error: 'network' };
       }
-    }
-    // 流式读取，越界立即中止：不在内存里先完整缓冲再检查。
-    let capped: CappedBodyRead;
-    try {
-      capped = await waitFor(readBodyUpToCap(response, MAX_ARCHIVE_BYTES));
-    } catch (error) {
-      if (error instanceof Error && error.name === 'DocReviewTimeout') {
-        return { error: 'timeout' };
+      if (response.status < 200 || response.status >= 300) {
+        return { error: `http-${response.status}` };
       }
-      return { error: 'network' };
+      let declaredLength: string | null;
+      try {
+        declaredLength = response.headers?.get('content-length') ?? null;
+      } catch {
+        return { error: 'network' };
+      }
+      if (declaredLength !== null) {
+        const parsedLength = Number(declaredLength);
+        if (Number.isFinite(parsedLength) && parsedLength > MAX_ARCHIVE_BYTES) {
+          return { error: 'too-large' };
+        }
+      }
+      // 流式读取，越界立即中止：不在内存里先完整缓冲再检查。
+      let capped: CappedBodyRead;
+      try {
+        capped = await waitFor(readBodyUpToCap(response, MAX_ARCHIVE_BYTES));
+      } catch (error) {
+        if (error instanceof Error && error.name === 'DocReviewTimeout') {
+          return { error: 'timeout' };
+        }
+        return { error: 'network' };
+      }
+      if (!capped.ok) return { error: 'too-large' };
+      const bytes = capped.bytes;
+      if (
+        bytes.length < 4 ||
+        bytes[0] !== 0x50 ||
+        bytes[1] !== 0x4b ||
+        bytes[2] === 0x07
+      ) {
+        return { error: 'not-docx' };
+      }
+      return bytes;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      controller.abort();
     }
-    if (!capped.ok) return { error: 'too-large' };
-    const bytes = capped.bytes;
-    if (
-      bytes.length < 4 ||
-      bytes[0] !== 0x50 ||
-      bytes[1] !== 0x4b ||
-      bytes[2] === 0x07
-    ) {
-      return { error: 'not-docx' };
-    }
-    return bytes;
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const waitFor = <T>(promise: Promise<T>): Promise<T> =>
-    new Promise<T>((resolve, reject) => {
-      const timeout = setTimeout(() => {
-        controller.abort();
-        reject(timeoutError());
-      }, FETCH_TIMEOUT_MS);
-      timer = timeout;
-      promise.then(
-        (value) => {
-          clearTimeout(timeout);
-          if (timer === timeout) timer = undefined;
-          resolve(value);
-        },
-        (error: unknown) => {
-          clearTimeout(timeout);
-          if (timer === timeout) timer = undefined;
-          reject(error);
-        },
-      );
-    });
-  try {
-    if (validatedUrl !== undefined) {
-      const primary = await requestOnce(withBustParam(validatedUrl));
-      if (!('error' in primary)) return primary;
-      const fallback = await requestOnce(validatedUrl);
-      if (!('error' in fallback)) return fallback;
-      return 'error' in primary ? primary : fallback;
-    }
-    return await requestOnce(url);
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-    controller.abort();
+  if (validatedUrl !== undefined) {
+    const primary = await requestOnce(withBustParam(validatedUrl));
+    if (!('error' in primary)) return primary;
+    if (primary.error === 'too-large') return primary;
+    const fallback = await requestOnce(validatedUrl);
+    if (!('error' in fallback)) return fallback;
+    return primary;
   }
+  return await requestOnce(url);
 }
 
 export const SAVED_DOCX_LIMITS = {

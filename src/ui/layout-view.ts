@@ -1,9 +1,8 @@
 /**
- * Presentation-only view of a layout report. The report may hold two result
- * sets for the same checks: live findings read from the current editor and
- * cards built from the OA saved docx. Users act on the current content, so the
- * live set is primary whenever it is available; the saved set is shown only
- * when it is the only source, or briefly when its conclusion differs.
+ * Presentation-only view of a layout report: live findings read from the
+ * current editor plus its PageSetup cards. 2.1.60: the saved OA file is no
+ * longer a source; when the live reader is unavailable the view says why and
+ * asks for a later re-check instead of falling back to the saved version.
  *
  * Nothing here changes a status or a rule: it groups existing findings,
  * rewrites labels into plain language and moves technical statistics out of
@@ -35,10 +34,13 @@ export interface LayoutViewItem {
   current: string | null;
   expected: string | null;
   rows: readonly LayoutViewRow[];
+  /** Paragraphs counted in `problem` when more than `rows` lists (the reader sends at most 30). */
+  rowsTotal?: number;
 }
 
 export interface LayoutView {
-  source: 'live' | 'saved';
+  /** 'unavailable': the current editor could not be read; only PageSetup cards may remain. */
+  source: 'live' | 'unavailable';
   summary: string;
   nextStep: string | null;
   problems: readonly LayoutViewItem[];
@@ -46,9 +48,8 @@ export interface LayoutView {
   passed: readonly LayoutViewItem[];
   /** Labels of checks that do not apply to this document (no such paragraphs). */
   notApplicable: readonly string[];
-  sourceNote: string;
-  /** Present only when the saved version leads to a different conclusion. */
-  savedComparison: { note: string; items: readonly LayoutViewItem[] } | null;
+  /** Plain notes that are not counted as items (e.g. a number font that cannot be read). */
+  notes: readonly string[];
 }
 
 interface LiveField {
@@ -57,53 +58,26 @@ interface LiveField {
 }
 
 const LIVE_FIELDS: Readonly<Record<string, LiveField>> = {
-  'live-font': { label: '字体', expected: '公文标题方正小标宋简体，一级标题黑体，二级标题楷体_GB2312，其余仿宋_GB2312' },
+  'live-font': { label: '字体', expected: '公文标题方正小标宋简体，一级标题黑体、二级标题楷体_GB2312（均不加粗），三级标题仿宋_GB2312加粗，其余仿宋_GB2312；标题与正文同段时，标题字体只到第一个句号' },
   'live-size': { label: '字号', expected: '公文标题22磅（二号），其余16磅（三号）' },
   'live-spacing': { label: '字符间距', expected: '标准（0磅）' },
   'live-scaling': { label: '字符缩放', expected: '100%' },
-  'live-indent': { label: '缩进', expected: '公文标题、主送机关不缩进；成文日期右空4字，发文机关署名以成文日期为准居中；联系人和正文首行缩进2字' },
-  'live-alignment': { label: '对齐方式', expected: '公文标题居中，成文日期和发文机关署名右对齐，正文两端对齐，其余左对齐' },
+  'live-color': { label: '字体颜色', expected: '黑色（“自动”颜色也算黑色）' },
+  'live-indent': { label: '缩进', expected: '公文标题、主送机关、表题不缩进；成文日期右空4字，发文机关署名以成文日期为准居中，落款各行首尾不留空格；联系人和正文首行缩进2字；附件说明的序号与“1.”对齐，回行与附件名称首字对齐' },
+  'live-alignment': { label: '对齐方式', expected: '公文标题、表题居中，成文日期和发文机关署名右对齐，其余两端对齐' },
   'live-line': { label: '行距', expected: '固定值28磅' },
   'live-before': { label: '段前间距', expected: '0，不使用“自动”' },
   'live-after': { label: '段后间距', expected: '0，不使用“自动”' },
   'live-widow': { label: '孤行控制', expected: '关闭' },
+  'live-width': { label: '全角半角', expected: '中文标点用全角；阿拉伯数字、小数点、千分位和“1.”序号的点用半角；数值范围用“～”' },
 };
-
-const SAVED_STYLE_LABELS: Readonly<Record<string, string>> = {
-  'doc-title': '公文标题',
-  h1: '一级标题（一、）',
-  h2: '二级标题（（一））',
-  h3: '三级标题（1.）',
-  h4: '四级标题（（1））',
-  body: '正文',
-};
-
-const SAVED_STYLE_ORDER = ['doc-title', 'h1', 'h2', 'h3', 'h4', 'body'] as const;
 
 const PAGE_LABEL = '纸张与页边距';
 const PAGE_EXPECTED = 'A4（210 × 297 毫米）；上 37、左 28、下 35、右 26 毫米';
 
-const DOCX_UNREADABLE = new Set<string>(['fileid-not-found', 'network', 'timeout']);
-const DOCX_UNPARSEABLE = new Set<string>([
-  'not-docx', 'archive-invalid', 'unsupported-compression', 'decompression-failed', 'document-missing', 'xml-invalid',
-]);
-const DOCX_TOO_LARGE = new Set<string>(['too-large', 'xml-too-large']);
-
-/** Reasons that describe the saved file, not one check. */
-function isDocxFailure(reason: LayoutFindingReason | undefined): boolean {
-  return reason !== undefined && (
-    DOCX_UNREADABLE.has(reason) || DOCX_UNPARSEABLE.has(reason) || DOCX_TOO_LARGE.has(reason) ||
-    /^http-\d{3}$/u.test(reason)
-  );
-}
-
 export function layoutReasonText(reason: LayoutFindingReason | undefined): string {
   if (reason === undefined) return '无法自动确认，请人工核对';
   if (reason === 'not-probed') return '本文没有这类段落';
-  if (reason === 'truncated') return '公文较长，只检查了前 10000 段';
-  if (DOCX_TOO_LARGE.has(reason)) return '已保存的公文文件过大，无法检查';
-  if (DOCX_UNPARSEABLE.has(reason)) return '已保存的公文文件无法解析（仅支持 .docx）';
-  if (DOCX_UNREADABLE.has(reason) || /^http-\d{3}$/u.test(reason)) return '无法读取已保存的公文文件';
   return '部分格式无法自动读取，请人工核对';
 }
 
@@ -182,7 +156,7 @@ function parseLiveState(observed: string | null): Record<string, number | boolea
 
 /** Fixed reasons returned by the MAIN reader when the live path is unavailable. */
 const LIVE_UNAVAILABLE: Readonly<Record<string, string>> = {
-  '当前编辑器版本尚未核对，请使用已保存文件检查': 'build-unverified',
+  '当前编辑器版本尚未核对，暂不支持实时检查': 'build-unverified',
   '正文结构不可读或超过安全上限': 'structure-unreadable',
   '原生范围无法核对': 'range-unverified',
   '段落或字符范围不完整': 'runs-incomplete',
@@ -191,7 +165,7 @@ const LIVE_UNAVAILABLE: Readonly<Record<string, string>> = {
   '读取期间范围发生变化，请重新检查': 'changed-range',
   '读取期间格式发生变化，请重新检查': 'changed-format',
   '读取期间文档发生变化，请重新检查': 'changed-document',
-  '当前格式读取失败，请使用已保存文件检查': 'read-failed',
+  '当前格式读取失败，请稍后重新检查': 'read-failed',
 };
 
 function liveUnavailableReason(items: readonly LayoutFinding[]): string | null {
@@ -252,6 +226,7 @@ function buildLiveFieldItem(
       ? '无法自动确认，请人工核对'
       : `${counts.unknown} 段无法自动确认，请人工核对`;
   }
+  const rows = liveRows(finding, anchors, field.expected);
   return {
     key: finding.id,
     label: field.label,
@@ -259,21 +234,21 @@ function buildLiveFieldItem(
     problem,
     current: null,
     expected: field.expected,
-    rows: liveRows(finding, anchors, field.expected),
+    rows,
+    ...(counts !== null && counts.bad + counts.unknown > rows.length ? { rowsTotal: counts.bad + counts.unknown } : {}),
   };
 }
 
-function buildNumberFontItem(finding: LayoutFinding, anchors: ReadonlyMap<number, string>): LayoutViewItem | 'not-applicable' {
+function buildNumberFontItem(finding: LayoutFinding, anchors: ReadonlyMap<number, string>): LayoutViewItem | 'not-applicable' | { note: string } {
   const counts = parseNumberFont(finding.observed);
   if (counts !== null && counts.numbered === 0) return 'not-applicable';
-  let problem: string | null = null;
-  if (finding.status === 'mismatch') {
-    problem = counts === null ? '编号的字体或字号不符合' : `${counts.bad} 处编号的字体或字号不符合`;
-  } else if (finding.status === 'unchecked') {
-    problem = counts === null || counts.unknown === 0
-      ? '无法自动确认，请人工核对'
-      : `${counts.unknown} 处编号的字体无法自动确认，请人工核对`;
+  // Unreadable number fonts are a note, not an item to confirm (2026-11-04 用户同意).
+  if (finding.status === 'unchecked') {
+    return { note: counts === null || counts.unknown === 0 ? '自动编号的字体无法自动读取，如有疑问请在 WPS 中核对。'
+      : `${counts.unknown} 处自动编号的字体无法自动读取，如有疑问请在 WPS 中核对。` };
   }
+  const problem = finding.status === 'mismatch'
+    ? counts === null ? '编号的字体或字号不符合' : `${counts.bad} 处编号的字体或字号不符合` : null;
   return {
     key: finding.id,
     label: '编号字体',
@@ -354,8 +329,7 @@ function buildLivePageItem(
     };
   }
   // Not conclusive: a full current-editor PageSetup reading may still decide.
-  const editor = buildPageCardsItem([paper, page].filter((item): item is LayoutFinding =>
-    item !== undefined && item.source !== 'saved-docx'));
+  const editor = buildPageCardsItem([paper, page].filter((item): item is LayoutFinding => item !== undefined));
   if (editor !== null && editor.status !== 'unchecked') return editor;
   return {
     key: 'page',
@@ -370,38 +344,7 @@ function buildLivePageItem(
   };
 }
 
-function cleanSavedObserved(observed: string): string {
-  return observed
-    .replace(/docx 不含/gu, '文件中未记录')
-    .replace(/未标注/gu, '未单独设置')
-    .replace(/段距来源:/gu, '段距来自')
-    .replace(/：/gu, ' ');
-}
-
-function buildSavedStyleItem(finding: LayoutFinding): LayoutViewItem | 'not-applicable' {
-  if (finding.status === 'unchecked' && finding.reason === 'not-probed') return 'not-applicable';
-  const label = SAVED_STYLE_LABELS[finding.id] ?? finding.label;
-  const observed = finding.observed ?? '';
-  const numberingNotice = /^有 \d+ 段自动编号无法确认层级/u.test(observed);
-  let problem: string | null = null;
-  if (finding.status === 'mismatch') problem = '与标准不一致';
-  else if (finding.status === 'unchecked') {
-    problem = numberingNotice ? observed : isDocxFailure(finding.reason) || finding.reason === 'truncated'
-      ? layoutReasonText(finding.reason)
-      : '部分格式无法从文件中确认，请人工核对';
-  }
-  return {
-    key: `saved-${finding.id}`,
-    label,
-    status: finding.status,
-    problem,
-    current: numberingNotice || observed.length === 0 || isDocxFailure(finding.reason) ? null : cleanSavedObserved(observed),
-    expected: numberingNotice || isDocxFailure(finding.reason) ? null : finding.expected,
-    rows: [],
-  };
-}
-
-/** Same problem without values (e.g. the saved file could not be read): one line. */
+/** Same problem without values: one line. */
 function mergeAlike(items: readonly LayoutViewItem[]): LayoutViewItem[] {
   const merged: LayoutViewItem[] = [];
   for (const item of items) {
@@ -420,25 +363,20 @@ interface Grouped {
   uncertain: LayoutViewItem[];
   passed: LayoutViewItem[];
   notApplicable: string[];
+  notes: string[];
 }
 
-function group(entries: readonly { label: string; item: LayoutViewItem | 'not-applicable' }[]): Grouped {
-  const grouped: Grouped = { problems: [], uncertain: [], passed: [], notApplicable: [] };
+function group(entries: readonly { label: string; item: LayoutViewItem | 'not-applicable' | { note: string } }[]): Grouped {
+  const grouped: Grouped = { problems: [], uncertain: [], passed: [], notApplicable: [], notes: [] };
   for (const { label, item } of entries) {
     if (item === 'not-applicable') grouped.notApplicable.push(label);
+    else if ('note' in item) grouped.notes.push(item.note);
     else if (item.status === 'mismatch') grouped.problems.push(item);
     else if (item.status === 'unchecked') grouped.uncertain.push(item);
     else grouped.passed.push(item);
   }
   grouped.uncertain = mergeAlike(grouped.uncertain);
   return grouped;
-}
-
-function savedEntries(items: readonly LayoutFinding[]): { label: string; item: LayoutViewItem | 'not-applicable' }[] {
-  return SAVED_STYLE_ORDER.flatMap(id => {
-    const finding = items.find(item => item.id === id);
-    return finding === undefined ? [] : [{ label: SAVED_STYLE_LABELS[id] ?? finding.label, item: buildSavedStyleItem(finding) }];
-  });
 }
 
 function summaryFor(grouped: Grouped): string {
@@ -448,13 +386,11 @@ function summaryFor(grouped: Grouped): string {
   return '暂无可检查的项目';
 }
 
-const TABLE_NOTE = '表格内的文字不参与检查。';
-
-function savedSourceNote(unavailable: string | null): string {
-  if (unavailable === 'build-unverified') return '当前编辑器版本暂不支持实时检查，以下按已保存的版本检查；修改后请在 OA 中保存公文并刷新页面再检查。';
-  if (unavailable !== null && unavailable.startsWith('changed-')) return '读取时公文内容正在变化，以下按已保存的版本检查，可稍后点「重新检查」。';
-  if (unavailable !== null) return '暂时无法读取当前编辑内容，以下按已保存的版本检查（未保存的修改不在其中）。';
-  return '以下按已保存的版本检查（未保存的修改不在其中）。';
+/** Why the current editor could not be checked, in plain language. */
+function liveUnavailableText(unavailable: string | null): string {
+  if (unavailable === 'build-unverified') return '当前编辑器版本尚未核对，暂不支持检查段落格式。';
+  if (unavailable !== null && unavailable.startsWith('changed-')) return '读取时公文内容正在变化，请稍后点「重新检查」。';
+  return '暂时无法读取当前编辑内容，请稍后点「重新检查」。';
 }
 
 export function buildLayoutView(report: LayoutReport): LayoutView {
@@ -464,23 +400,24 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
   const paper = report.items.find(item => item.id === 'paper');
   const page = report.items.find(item => item.id === 'page');
   const pageCards = [paper, page].filter((item): item is LayoutFinding => item !== undefined);
-  const truncatedNote = report.truncated === true ? '公文较长，只检查了前 10000 段。' : '';
 
   if (!liveAvailable) {
+    // Only the current editor counts: say why it could not be read. The
+    // PageSetup cards come from the same editor and may still decide.
+    const reason = liveUnavailableText(liveUnavailableReason(report.items));
     const pageItem = buildPageCardsItem(pageCards);
     const grouped = group([
       ...(pageItem === null ? [] : [{ label: PAGE_LABEL, item: pageItem }]),
-      ...savedEntries(report.items),
+      { label: '段落格式', item: {
+        key: 'live-state', label: '段落格式', status: 'unchecked', problem: reason,
+        current: null, expected: null, rows: [],
+      } },
     ]);
     return {
-      source: 'saved',
-      summary: summaryFor(grouped),
-      nextStep: grouped.problems.length > 0
-        ? '可点击「套用标准格式」自动调整；调整后请在 OA 中保存公文，刷新页面再检查。'
-        : grouped.uncertain.length > 0 ? '请在 WPS 中人工核对上述项目。' : null,
+      source: 'unavailable',
+      summary: '暂时无法检查当前公文的段落格式',
+      nextStep: grouped.problems.length > 0 ? '纸张与页边距可在 WPS 页面设置中调整。' : null,
       ...grouped,
-      sourceNote: `${savedSourceNote(liveUnavailableReason(report.items))}${TABLE_NOTE}${truncatedNote}`,
-      savedComparison: null,
     };
   }
 
@@ -488,7 +425,7 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
   for (const item of live) for (const detail of item.details ?? []) {
     if (detail.anchor !== undefined && !anchors.has(detail.paragraph)) anchors.set(detail.paragraph, detail.anchor);
   }
-  const entries: { label: string; item: LayoutViewItem | 'not-applicable' }[] = [];
+  const entries: { label: string; item: LayoutViewItem | 'not-applicable' | { note: string } }[] = [];
   entries.push({ label: PAGE_LABEL, item: buildLivePageItem(paper, page, liveById.get('live-sections')) });
   for (const [id, field] of Object.entries(LIVE_FIELDS)) {
     const finding = liveById.get(id);
@@ -506,23 +443,98 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
     } });
   }
   const spacing = liveById.get('live-signature-spacing');
-  if (spacing !== undefined && spacing.status !== 'unchecked') {
-    const counts = parseFixed(/^正文后空(\d+)行；落款内空(\d+)行$/u, ['gap', 'inner'], spacing.observed);
-    const parts = counts === null ? ['落款前后的空行不符合要求'] : [
-      counts.gap !== 3 ? `落款单位与正文之间空 ${counts.gap} 行（应为 3 行）` : '',
-      counts.inner > 0 ? `落款单位、日期、联系人之间有 ${counts.inner} 个空行` : '',
+  const titleSpacing = liveById.get('live-title-spacing');
+  if (titleSpacing !== undefined && titleSpacing.status !== 'unchecked') {
+    const counts = parseFixed(/^标题前空(\d+)行$/u, ['blank'], titleSpacing.observed);
+    entries.push({ label: '标题上方空行', item: {
+      key: titleSpacing.id, label: '标题上方空行', status: titleSpacing.status,
+      problem: titleSpacing.status === 'mismatch' ? counts === null ? '标题上方有多余空行' : `标题上方空 ${counts.blank} 行（应无空行）` : null,
+      current: null, expected: '标题上方不空行', rows: [],
+    } });
+  }
+  const attachmentSpacing = liveById.get('live-attachment-spacing');
+  if (attachmentSpacing !== undefined && attachmentSpacing.status !== 'unchecked') {
+    const counts = parseFixed(/^附件间空(\d+)行$/u, ['blank'], attachmentSpacing.observed);
+    entries.push({ label: '附件空行', item: {
+      key: attachmentSpacing.id, label: '附件空行', status: attachmentSpacing.status,
+      problem: attachmentSpacing.status === 'mismatch' ? counts === null ? '附件之间有空行' : `附件之间空 ${counts.blank} 行（应不空行）` : null,
+      current: null, expected: '附件说明各行之间不空行', rows: [],
+    } });
+  }
+  // The web check requires a recipient. Desktop also checks titles followed directly by body text.
+  const titleGap = liveById.get('live-title-gap');
+  if (titleGap !== undefined && titleGap.status !== 'unchecked') {
+    const counts = parseFixed(/^标题后空(\d+)行$/u, ['blank'], titleGap.observed);
+    const recipient = titleGap.expected === '标题与抬头之间空 1 行';
+    const between = recipient ? '标题与抬头之间' : '标题与正文之间';
+    entries.push({ label: '标题下方空行', item: {
+      key: titleGap.id, label: '标题下方空行', status: titleGap.status,
+      problem: titleGap.status === 'mismatch' ? counts === null ? `${between}的空行不符合要求` : `${between}空 ${counts.blank} 行（应为 1 行）` : null,
+      current: null, expected: recipient ? '标题与抬头之间空 1 行' : '标题与主送机关（或正文）之间空 1 行', rows: [],
+    } });
+  }
+  if (spacing !== undefined) {
+    if (spacing.status === 'unchecked') {
+      entries.push({ label: '落款空行', item: {
+        key: spacing.id, label: '落款空行', status: 'unchecked',
+        problem: spacing.observed === '落款区域空段编号状态无法确认'
+          ? '无法确认落款区域空段的编号状态，需在 WPS 中手动核对'
+          : '落款区域存在带自动编号的空段，需在 WPS 中手动核对',
+        current: null, expected: '结束语紧接正文；落款单位与正文之间空 3 行；落款单位、成文日期、联系人之间不空行', rows: [],
+      } });
+    } else {
+      const counts = parseFixed(/^正文后空(\d+)行；落款内空(\d+)行；结束语前空(\d+)行$/u, ['gap', 'inner', 'closing'], spacing.observed);
+      const parts = counts === null ? ['落款前后的空行不符合要求'] : [
+        counts.closing > 0 ? `结束语与正文之间空 ${counts.closing} 行（应紧接正文）` : '',
+        counts.gap !== 3 ? `落款单位与正文之间空 ${counts.gap} 行（应为 3 行）` : '',
+        counts.inner > 0 ? `落款单位、日期、联系人之间有 ${counts.inner} 个空行` : '',
+      ].filter(Boolean);
+      entries.push({ label: '落款空行', item: {
+        key: spacing.id, label: '落款空行', status: spacing.status,
+        problem: spacing.status === 'mismatch' ? parts.join('；') : null,
+        current: null, expected: '结束语紧接正文；落款单位与正文之间空 3 行；落款单位、成文日期、联系人之间不空行', rows: [],
+      } });
+    }
+  }
+  // 表格宽度（2026-11-11）：与套用的“适应页面宽度”同一目标，套用调不了的表格（如嵌套表格）复查时也会列出。
+  const tables = liveById.get('live-tables');
+  if (tables !== undefined) {
+    const counts = parseFixed(/^表格(\d+)个；符合(\d+)个；不符(\d+)个；无法确认(\d+)个$/u, ['total', 'good', 'bad', 'unknown'], tables.observed);
+    const expected = '表格与版心同宽（套用时按“适应页面宽度”调整）';
+    entries.push({ label: '表格宽度', item: {
+      key: tables.id, label: '表格宽度', status: tables.status,
+      problem: tables.status === 'mismatch'
+        ? counts === null ? '有表格的宽度与版心不一致' : `${counts.bad} 个表格的宽度与版心不一致${counts.unknown > 0 ? `；另有 ${counts.unknown} 个无法确认` : ''}`
+        : tables.status === 'unchecked'
+          ? counts === null ? '表格宽度无法自动确认，请人工核对' : `${counts.unknown} 个表格的宽度无法自动确认，请人工核对` : null,
+      current: null, expected, rows: liveRows(tables, anchors, expected),
+    } });
+  }
+  // 序号连续性（2026-11-11）：按显示的序号核对，自动编号与手打编号一并看；只提示，由人判断。
+  const sequence = liveById.get('live-sequence');
+  const sequenceCounts = parseFixed(/^序号(\d+)处；重复(\d+)处；跳号(\d+)处；倒序或重新起头(\d+)处；起始非一(\d+)处$/u,
+    ['total', 'duplicate', 'jump', 'restart', 'start'], sequence?.observed ?? null);
+  if (sequence !== undefined && sequenceCounts !== null) {
+    const expected = '同一层级的序号从“一”起连续、不重复';
+    const parts = [
+      sequenceCounts.duplicate > 0 ? `重号 ${sequenceCounts.duplicate} 处` : '',
+      sequenceCounts.jump > 0 ? `跳号 ${sequenceCounts.jump} 处` : '',
+      sequenceCounts.restart > 0 ? `倒序或中途重新起头 ${sequenceCounts.restart} 处` : '',
+      sequenceCounts.start > 0 ? `不从“一”开始 ${sequenceCounts.start} 处` : '',
     ].filter(Boolean);
-    entries.push({ label: '落款空行', item: {
-      key: spacing.id, label: '落款空行', status: spacing.status,
-      problem: spacing.status === 'mismatch' ? parts.join('；') : null,
-      current: null, expected: '落款单位与正文之间空 3 行；落款单位、成文日期、联系人之间不空行', rows: [],
+    entries.push({ label: '序号连续性', item: {
+      key: sequence.id, label: '序号连续性', status: parts.length > 0 ? 'unchecked' : 'match',
+      problem: parts.length > 0 ? `序号疑似${parts.join('、')}，请人工核对` : null,
+      current: null, expected, rows: liveRows(sequence, anchors, expected),
     } });
   }
   const numbering = parseNumbering(liveById.get('live-numbering')?.observed ?? null);
-  if (numbering !== null && numbering.duplicate + numbering.jump + numbering.levelUnknown > 0) {
+  // 有“序号连续性”时，重复和跳号由它按显示的序号统一提示，这里只留层级无法识别的情况。
+  const bySequence = sequence !== undefined && sequenceCounts !== null;
+  if (numbering !== null && (bySequence ? 0 : numbering.duplicate + numbering.jump) + numbering.levelUnknown > 0) {
     const parts = [
-      numbering.duplicate > 0 ? `疑似重复 ${numbering.duplicate} 处` : '',
-      numbering.jump > 0 ? `疑似跳号 ${numbering.jump} 处` : '',
+      !bySequence && numbering.duplicate > 0 ? `疑似重复 ${numbering.duplicate} 处` : '',
+      !bySequence && numbering.jump > 0 ? `疑似跳号 ${numbering.jump} 处` : '',
       numbering.levelUnknown > 0 ? `${numbering.levelUnknown} 段编号层级无法识别` : '',
     ].filter(Boolean);
     entries.push({ label: '自动编号', item: {
@@ -532,24 +544,6 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
   }
   const grouped = group(entries);
 
-  const savedPage = buildPageCardsItem(pageCards.filter(item => item.source === 'saved-docx'));
-  const savedGrouped = group([
-    ...(savedPage === null ? [] : [{ label: PAGE_LABEL, item: savedPage }]),
-    ...savedEntries(report.items.filter(item => item.source === 'saved-docx')),
-  ]);
-  const savedChecked = savedGrouped.problems.length + savedGrouped.passed.length > 0;
-  // Only the difference that changes what the user should do is shown: the
-  // current content passes but the saved file does not, so it must be saved.
-  // The live check covers more rules than the saved-file parser, so the
-  // opposite difference is expected and not a reason to change course.
-  const savedComparison: LayoutView['savedComparison'] =
-    savedChecked && grouped.problems.length === 0 && savedGrouped.problems.length > 0
-      ? {
-        note: `当前内容已符合，但已保存的版本还有 ${savedGrouped.problems.length} 项不符合，可能尚未保存。请在 OA 中保存公文，刷新页面后重新检查。`,
-        items: savedGrouped.problems,
-      }
-      : null;
-
   return {
     source: 'live',
     summary: summaryFor(grouped),
@@ -557,8 +551,6 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
       ? '可点击「套用标准格式」自动调整，或展开问题项定位到段落手动修改。'
       : grouped.uncertain.length > 0 ? '请在 WPS 中人工核对上述项目。' : null,
     ...grouped,
-    sourceNote: `检查的是当前编辑内容（含未保存的修改），编辑后会自动更新。${TABLE_NOTE}${truncatedNote}`,
-    savedComparison,
   };
 }
 
@@ -567,8 +559,8 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
 // free text, font names, paragraph details or anchors.
 // ---------------------------------------------------------------------------
 
-const SAFE_ID = /^(?:live-[a-z-]{1,24}|paper|page|body|h[1-4]|doc-title)$/u;
-const SAFE_REASON = /^(?:[a-z-]{1,32}|http-\d{3})$/u;
+const SAFE_ID = /^(?:live-[a-z-]{1,24}|paper|page)$/u;
+const SAFE_REASON = /^[a-z-]{1,32}$/u;
 
 export function layoutDiagnostics(report: LayoutReport | null): Record<string, unknown> | null {
   if (report === null) return null;
@@ -579,12 +571,11 @@ export function layoutDiagnostics(report: LayoutReport | null): Record<string, u
     return counts === null ? [] : [[id, { good: counts.good, bad: counts.bad, unknown: counts.unknown, tableSkipped: counts.tableSkipped }]];
   }));
   return {
-    source: liveAvailable ? 'live' : 'saved',
+    source: liveAvailable ? 'live' : 'unavailable',
     liveUnavailable: liveAvailable ? null : liveUnavailableReason(report.items),
-    truncated: report.truncated === true,
     items: report.items.slice(0, 40).filter(item => SAFE_ID.test(item.id)).map(item => ({
       id: item.id,
-      source: item.source ?? (item.id === 'paper' || item.id === 'page' ? 'page-setup' : 'none'),
+      source: item.source ?? 'page-setup',
       status: item.status,
       ...(item.reason !== undefined && SAFE_REASON.test(item.reason) ? { reason: item.reason } : {}),
     })),

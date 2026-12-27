@@ -98,6 +98,15 @@ describe('pruneUnusedOrigins', () => {
     expect(await pruneUnusedOrigins(d)).toEqual({ status: 'none', removed: [] });
   });
 
+  it('preserves Chromium port-stripped loopback grants when a port-bearing origin is required', async () => {
+    const d = deps({
+      getGrantedOrigins: async () => ['http://127.0.0.1/*', 'https://old.example.test/*'],
+      readProfiles: async () => [preset('preset-claude-local')],
+    });
+    expect(await pruneUnusedOrigins(d)).toEqual({ status: 'removed', removed: ['https://old.example.test/*'] });
+    expect(d.removeOrigins).toHaveBeenCalledWith(['https://old.example.test/*']);
+  });
+
   it('never throws', async () => {
     const d = deps({ getGrantedOrigins: async () => { throw new Error('boom'); } });
     expect(await pruneUnusedOrigins(d)).toEqual({ status: 'failed', removed: [] });

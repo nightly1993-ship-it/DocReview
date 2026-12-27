@@ -28,37 +28,6 @@ describe('GB/T 9704-2012 template', () => {
     expect(measured.find((item) => item.id === 'left-margin')?.expectedMm).toBe(28);
   });
 
-  it('lists the not-probed items in the confirmed order so the report marks them unchecked', () => {
-    const ids = GBT_9704_2012_TEMPLATE.notProbed.map((item) => item.id);
-    expect(ids).toEqual([
-      'body-font',
-      'body-para',
-      'body-char',
-      'body-lines',
-      'h1',
-      'h2',
-      'h3',
-      'h4',
-      'doc-title',
-    ]);
-  });
-
-  it('locks the user-confirmed expected text for the not-probed items', () => {
-    const text = Object.fromEntries(
-      GBT_9704_2012_TEMPLATE.notProbed.map((item) => [item.id, item.expectedText]),
-    );
-    expect(text['body-font']).toBe('仿宋_GB2312，3号（16磅）');
-    expect(text['body-para']).toBe('首行左空2字，两端对齐，段前段后0磅，行距固定28磅，取消孤行控制');
-    expect(text['body-char']).toBe('标准间距，缩放100%');
-    expect(text['body-lines']).toBe('一般每面22行×28字');
-    expect(text['h1']).toBe('黑体，3号（16磅），左空2字，左对齐，段前段后0磅，行距固定28磅，标准间距，缩放100%，取消孤行控制');
-    expect(text['h2']).toBe('楷体_GB2312，3号（16磅），左空2字，左对齐，段前段后0磅，行距固定28磅，标准间距，缩放100%，取消孤行控制');
-    expect(text['h3']).toBe('仿宋_GB2312，3号（16磅），左空2字，左对齐，段前段后0磅，行距固定28磅，标准间距，缩放100%，取消孤行控制');
-    expect(text['h4']).toBe('仿宋_GB2312，3号（16磅），左空2字，左对齐，段前段后0磅，行距固定28磅，标准间距，缩放100%，取消孤行控制');
-    expect(text['doc-title']).toBe('方正小标宋简体，2号（22磅），居中');
-    // The old short '3 号仿宋' body item must be gone.
-    expect(GBT_9704_2012_TEMPLATE.notProbed.map((item) => item.label)).not.toContain('正文 3 号仿宋');
-  });
 });
 
 describe('PageSetup unit detection', () => {

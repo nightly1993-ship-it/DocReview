@@ -7,6 +7,24 @@ describe('executeOneShotReveal', () => {
     delete (globalThis as { WPSOpenApi?: unknown }).WPSOpenApi;
   });
 
+  it('A-28: never selects when the verified range resolves past the deadline', async () => {
+    const select = vi.fn();
+    let calls = 0;
+    const now = vi.spyOn(Date, 'now').mockReturnValue(100);
+    try {
+      (globalThis as { WPSOpenApi?: unknown }).WPSOpenApi = { Application: { ActiveDocument: {
+        Range: async () => {
+          if (++calls === 4) now.mockReturnValue(301);
+          return { Text: '原文', Select: select, SetRange: select };
+        },
+      } } };
+      const result = await executeOneShotReveal({ rawStart: 0, rawEnd: 2, originalText: '原文', deadlineAt: 300 });
+      expect(calls).toBeGreaterThanOrEqual(4);
+      expect(select).not.toHaveBeenCalled();
+      expect(result.ok).toBe(false);
+    } finally { now.mockRestore(); }
+  });
+
   it('calls Select and never assigns Text', async () => {
     const assigns: unknown[] = [];
     const select = vi.fn();
@@ -470,5 +488,20 @@ describe('executeOneShotReveal across hidden revisions', () => {
     const host = revisionHost(false);
     expect(await executeOneShotReveal(host.request)).toMatchObject({ ok: false, errorCode: 'range-mismatch' });
     expect(host.selected).toEqual([]);
+  });
+
+  it('A-17: locates target when Content.Text omits an uncached hidden deletion', async () => {
+    const host = revisionHost();
+    const doc = (globalThis as unknown as {
+      WPSOpenApi: { Application: { ActiveDocument: { Content: { Text: string } } } };
+    }).WPSOpenApi.Application.ActiveDocument;
+    // Simulate Content.Text differing from the naive literal search due to hidden deletion.
+    expect(doc.Content.Text).toContain('2026年9月 日\r\r（联系人：张三）');
+    expect(await executeOneShotReveal({
+      rawStart: 0,
+      rawEnd: 2,
+      originalText: '2026年9月 日\r\r（联系人：张三）',
+    })).toEqual({ ok: true });
+    expect(host.selected).toHaveLength(1);
   });
 });

@@ -1,4 +1,4 @@
-import { readDocxNumberingParts } from './docx-paragraph-metrics';
+import { readDocxNumberingParts } from './docx-archive';
 import { parseNumberingParts, type SavedNumbering } from './docx-numbering-parts';
 export type { NumberedParagraph, SavedNumbering } from './docx-numbering-parts';
 

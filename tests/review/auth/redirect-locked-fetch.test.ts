@@ -70,8 +70,10 @@ describe('createRedirectLockedPostJson', () => {
   });
   it('always sends redirect:error so credentials never follow a redirect', async () => {
     let seenRedirect: string | undefined;
+    let seenCredentials: string | undefined;
     const post = createRedirectLockedPostJson((url, init) => {
       seenRedirect = init.redirect;
+      seenCredentials = init.credentials;
       return Promise.resolve(fakeResponse('ok'));
     });
     const result = await post({
@@ -82,6 +84,8 @@ describe('createRedirectLockedPostJson', () => {
     });
     expect(result).toEqual({ status: 200, bodyText: 'ok' });
     expect(seenRedirect).toBe('error');
+    // Audit A-16: POSTs carry no cookies either.
+    expect(seenCredentials).toBe('omit');
   });
 
   it('emits SSE data lines while reading a chunked body', async () => {
@@ -324,9 +328,9 @@ describe('createRedirectLockedPostJson', () => {
 
 describe('createRedirectLockedGetJson', () => {
   it('sends GET with redirect:error and no request body so auth headers never follow a redirect and Chromium accepts the GET', async () => {
-    let seen: { method?: string; redirect?: string; hasBody: boolean } | undefined;
+    let seen: { method?: string; redirect?: string; hasBody: boolean; cache?: string; credentials?: string } | undefined;
     const get = createRedirectLockedGetJson((url, init) => {
-      seen = { method: init.method, redirect: init.redirect, hasBody: 'body' in init };
+      seen = { method: init.method, redirect: init.redirect, hasBody: 'body' in init, cache: init.cache, credentials: init.credentials };
       return Promise.resolve(fakeResponse('[]'));
     });
     const result = await get({
@@ -338,7 +342,7 @@ describe('createRedirectLockedGetJson', () => {
       timeoutMs: 1000,
     });
     expect(result).toEqual({ status: 200, bodyText: '[]' });
-    expect(seen).toEqual({ method: 'GET', redirect: 'error', hasBody: false });
+    expect(seen).toEqual({ method: 'GET', redirect: 'error', hasBody: false, cache: 'no-store', credentials: 'omit' });
   });
 
   it('maps a GET abort to a timeout error', async () => {
@@ -381,5 +385,100 @@ describe('model discovery body allowance', () => {
     const base = { url: 'https://model.example/v1/models', headers: {}, timeoutMs: 1000 };
     expect((await createRedirectLockedGetJson(fetch)(base)).bodyText.length).toBe(body.length);
     await expect(createRedirectLockedPostJson(fetch)({ ...base, body: '{}' })).rejects.toMatchObject({ name: 'BodyTooLargeError' });
+  });
+});
+
+describe('F03 incremental SSE chunk boundary equivalence and safety', () => {
+  it('yields identical events across arbitrary chunk sizes including split UTF-8 Chinese, split CRLF, comments, and EOF without newline', async () => {
+    const payload = [
+      ': keepalive comment\r\n',
+      'data: {"choices":[{"delta":{"content":"第一段：关于公文核稿的说明"}}]}\r\n',
+      '\r\n',
+      'data:{"choices":[{"delta":{"content":"第二段：含特殊符号（测试）& 表情🎉"}}]}\n',
+      'event: ping\r\n',
+      'data: [DONE]', // intentionally no trailing newline
+    ].join('');
+    const bytes = new TextEncoder().encode(payload);
+    const expected = [
+      '{"choices":[{"delta":{"content":"第一段：关于公文核稿的说明"}}]}',
+      '{"choices":[{"delta":{"content":"第二段：含特殊符号（测试）& 表情🎉"}}]}',
+      '[DONE]',
+    ];
+
+    for (const chunkSize of [1, 2, 3, 7, 13, 64, 1024, 65536]) {
+      const chunks: Uint8Array[] = [];
+      for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+        chunks.push(bytes.subarray(i, i + chunkSize));
+      }
+      const seen: string[] = [];
+      const post = createRedirectLockedPostJson(() =>
+        Promise.resolve(fakeResponse('', {
+          headers: { 'content-type': 'text/event-stream' },
+          stream: chunkedStream(chunks),
+        })),
+      );
+      await post({
+        url: 'https://x',
+        headers: {},
+        body: '{}',
+        timeoutMs: 5000,
+        onSseData: (data) => seen.push(data),
+      });
+      expect(seen).toEqual(expected);
+    }
+  });
+
+  it('rejects an overlong SSE line split across small chunks and cancels the stream reader immediately', async () => {
+    let cancelled = false;
+    let pulls = 0;
+    const chunk = new TextEncoder().encode('a'.repeat(65_536));
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls += 1;
+        controller.enqueue(pulls === 1 ? new TextEncoder().encode('data: ') : chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const post = createRedirectLockedPostJson(() =>
+      Promise.resolve(fakeResponse('', {
+        headers: { 'content-type': 'text/event-stream' },
+        stream,
+      })),
+    );
+    await expect(
+      post({ url: 'https://x', headers: {}, body: '{}', timeoutMs: 5000, onSseData: () => {} }),
+    ).rejects.toMatchObject({ name: 'BodyTooLargeError' });
+    expect(cancelled).toBe(true);
+    // 8 Mi chars / 64 KiB = 128 chunks + 1 prefix + 1 crossing chunk.
+    expect(pulls).toBeLessThanOrEqual(135);
+  });
+
+  it('handles mid-line stream interruption cleanly without emitting truncated data', async () => {
+    const seen: string[] = [];
+    let step = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        step += 1;
+        if (step === 1) {
+          controller.enqueue(new TextEncoder().encode('data: {"ok":1}\n'));
+        } else if (step === 2) {
+          controller.enqueue(new TextEncoder().encode('data: {"partial":'));
+        } else {
+          controller.error(new Error('network drop'));
+        }
+      },
+    });
+    const post = createRedirectLockedPostJson(() =>
+      Promise.resolve(fakeResponse('', {
+        headers: { 'content-type': 'text/event-stream' },
+        stream,
+      })),
+    );
+    await expect(
+      post({ url: 'https://x', headers: {}, body: '{}', timeoutMs: 5000, onSseData: (d) => seen.push(d) }),
+    ).rejects.toMatchObject({ name: 'ResponseReadError' });
+    expect(seen).toEqual(['{"ok":1}']);
   });
 });

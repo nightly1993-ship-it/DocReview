@@ -1,6 +1,6 @@
 LobeHub Icons — bundled SVG assets
 Source: https://github.com/lobehub/lobe-icons
-Retrieved: 2026-09-30
+Retrieved: 2026-09-30 (bailian.svg added 2026-12-14)
 Brand marks belong to their respective owners.
 
 MIT License

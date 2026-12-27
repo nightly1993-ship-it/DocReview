@@ -3,7 +3,7 @@ import { authBindingOf, type ProviderProfile } from './provider-profile';
 
 export const CATALOG_CHECKED_AT = '2026-09-30';
 export interface VendorGroup { id: string; name: string; iconPath: string; presets: readonly ProviderPreset[] }
-const names: Record<string, string> = { openai: 'OpenAI', anthropic: 'Anthropic · Claude', google: 'Google · Gemini', deepseek: 'DeepSeek', xai: 'xAI · Grok', volcengine: '字节跳动 · 火山方舟', moonshot: '月之暗面 · Kimi', zhipu: '智谱 · GLM', minimax: 'MiniMax', openrouter: 'OpenRouter', custom: '自定义与本地服务' };
+const names: Record<string, string> = { openai: 'OpenAI', anthropic: 'Anthropic · Claude', google: 'Google · Gemini', deepseek: 'DeepSeek', xai: 'xAI · Grok', bailian: '阿里云 · 百炼', volcengine: '字节跳动 · 火山方舟', moonshot: '月之暗面 · Kimi', zhipu: '智谱 · GLM', minimax: 'MiniMax', openrouter: 'OpenRouter', custom: '自定义与本地服务' };
 const sources: Record<string, string> = {
   openai: 'https://developers.openai.com/api/docs/models/all',
   anthropic: 'https://platform.claude.com/docs/en/models/overview',
@@ -21,13 +21,17 @@ export const VENDOR_GROUPS: readonly VendorGroup[] = Object.entries(names).map((
   return { id, name, presets, iconPath: presets[0]!.iconPath };
 });
 export function catalogSource(preset: ProviderPreset): { label: string; url?: string } {
-  if (preset.id === 'preset-chatgpt-codex') return { label: '历史账号参考 · 以刷新结果为准', url: 'https://developers.openai.com/codex/models' };
+  if (preset.id === 'preset-chatgpt-codex') return { label: '账号参考 · 2026-10-10 · 以刷新结果为准', url: 'https://developers.openai.com/codex/models' };
+  if (preset.id === 'preset-claude-local') return { label: '本地代理目录 · 以代理返回结果为准', url: 'https://github.com/router-for-me/CLIProxyAPI' };
+  if (preset.id === 'preset-ark-coding-plan') return { label: '官方套餐目录 · 2026-11-05', url: 'https://console.volcengine.com/ark/region:cn-beijing/docs/coding-plan-personal-get-started' };
   if (preset.id === 'preset-ark-agent-plan') return { label: `官方套餐目录 · ${CATALOG_CHECKED_AT}`, url: 'https://docs.volcengine.com/docs/ark/agent-plan-personal-zcode?lang=zh' };
+  if (preset.id === 'preset-bailian-token-plan') return { label: '官方套餐目录 · 2026-12-14 · 支持手动刷新同步', url: 'https://help.aliyun.com/zh/model-studio/' };
   return sources[preset.providerId] ? { label: `官方参考 · ${CATALOG_CHECKED_AT}`, url: sources[preset.providerId] } : { label: '示例型号 · 请按服务填写' };
 }
 export function accessLabel(p: ProviderPreset): string {
+  if (p.id === 'preset-claude-local') return 'Pro / Max · 本地代理';
   if (p.category === 'official-api') return 'API Key';
-  if (p.category === 'subscription') return p.id === 'preset-chatgpt-codex' ? 'ChatGPT 订阅' : p.id === 'preset-supergrok' ? 'Grok 订阅' : p.id === 'preset-glm-coding-plan' ? 'Coding Plan' : 'Agent Plan';
+  if (p.category === 'subscription') return p.id === 'preset-chatgpt-codex' ? 'ChatGPT 订阅' : p.id === 'preset-supergrok' ? 'Grok 订阅' : p.id === 'preset-glm-coding-plan' || p.id === 'preset-ark-coding-plan' ? 'Coding Plan' : p.id === 'preset-bailian-token-plan' ? 'Token Plan' : 'Agent Plan';
   return p.id === 'preset-local-openai' ? '本地服务' : p.id === 'preset-custom-anthropic' ? 'Anthropic 兼容' : p.id === 'preset-custom-openai' ? 'OpenAI 兼容' : '聚合 API';
 }
 /** UI browsing is independent from the active request profile. */
@@ -43,11 +47,21 @@ export function modelOutputLimit(profile: ProviderProfile): number | undefined {
   const preset = getProviderPreset(profile.id);
   if (!preset || authBindingOf(preset.profile) !== authBindingOf(profile)) return undefined;
   if (profile.id === 'preset-deepseek' && ['deepseek-v4-flash','deepseek-v4-flash-vision-exp'].includes(profile.model)) return 393216;
-  return preset.models.find(m => m.id === profile.model)?.outputLimit;
+  const exact = preset.models.find(m => m.id === profile.model)?.outputLimit;
+  if (exact !== undefined) return exact;
+  // Synced GLM-5 point releases or dated snapshots (e.g. glm-5.4, glm-5.4-0915; 2026-12-17 Bailian Token Plan live check).
+  if (['preset-bailian-token-plan', 'preset-glm', 'preset-glm-coding-plan', 'preset-ark-coding-plan', 'preset-ark-agent-plan'].includes(profile.id)
+    && /^glm-5(?:$|[.-])/iu.test(profile.model)) {
+    return 131072;
+  }
+  return undefined;
 }
 /** Preserve user budgets when selecting a model; clamp only to a known target limit. */
 export function profileForSelection(preset: ProviderPreset, model: string, existing?: ProviderProfile): ProviderProfile | null {
   const next = profileForModelId(preset, model);
+  // A local proxy can use another port/path. Selecting a model must never
+  // silently restore the default endpoint and discard its credential binding.
+  if (next && existing?.id === 'preset-claude-local' && preset.id === existing.id) return { ...existing, model: next.model };
   if (!next || !existing || authBindingOf(next) !== authBindingOf(existing)) return next;
   return { ...next, name: existing.name, maxTokens: Math.min(existing.maxTokens, modelOutputLimit(next) ?? existing.maxTokens),
     ...(next.api === 'openai-completions' && existing.compat ? { compat: existing.compat } : {}) };

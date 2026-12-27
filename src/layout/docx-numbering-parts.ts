@@ -1,20 +1,18 @@
-import { automaticHeading } from './automatic-heading';
 import { child, descendants, parseWordXml, value, type WordXmlNode } from './numbering-xml';
 import { createNumberingCounter, type NumberingLevel } from './numbering-label';
 
 export interface NumberedParagraph {
   text: string;
-  numbering?: { level: number; pattern?: string; label?: string; kind?: 'h1' | 'h2' | 'h3' | 'h4' | 'unknown' };
+  numbering?: { level: number; pattern?: string; label?: string };
 }
 
 export type SavedNumbering =
   | { ok: true; paragraphs: NumberedParagraph[] }
   | { ok: false; reason: 'unavailable' | 'unsupported'; detail?: 'complex-content' | 'styles' | 'definitions' | 'xml' };
 
-/** Layout reads only numbering shape; it makes no visible-text/counter claim. */
+/** Saved numbering for the AI review's reading view (fallback when the live editor cannot be read). */
 export function parseNumberingParts(
   parts: { document: string; numbering?: string; styles?: string },
-  layoutOnly = false,
 ): SavedNumbering {
   let detail: 'complex-content' | 'styles' | 'definitions' | 'xml' = 'xml';
   try {
@@ -22,11 +20,17 @@ export function parseNumberingParts(
     const body = child(document, 'body');
     if (document.name !== 'document' || body === undefined) throw new Error('xml');
     // These representations need host-specific text projection. Never claim a
-    // full-text match after silently discarding revisions, fields or text boxes.
+    // full-text match after silently discarding fields, text boxes or moves.
+    // Run-level revisions are read as the final view the editor reader takes:
+    // inserted text kept, deleted text and property-change history dropped.
+    // A deleted paragraph mark merges paragraphs in that view, so it still
+    // fails closed. The exact full-text match remains the projection guard.
     detail = 'complex-content';
-    for (const name of ['ins', 'del', 'moveFrom', 'moveTo', 'pPrChange', 'numPrChange', 'fldChar', 'instrText', 'txbxContent', 'altChunk']) {
-      if (layoutOnly && ['ins', 'del', 'moveFrom', 'moveTo', 'pPrChange', 'numPrChange', 'fldChar', 'instrText'].includes(name)) continue;
+    for (const name of ['moveFrom', 'moveTo', 'numPrChange', 'fldChar', 'instrText', 'txbxContent', 'altChunk']) {
       if (descendants(body, name).length > 0) throw new Error('unsupported');
+    }
+    if (descendants(body, 'p').some((p) => child(child(child(p, 'pPr'), 'rPr'), 'del') !== undefined)) {
+      throw new Error('unsupported');
     }
     detail = 'xml';
     const styles = parts.styles === undefined ? undefined : parseWordXml(parts.styles);
@@ -132,33 +136,18 @@ export function parseNumberingParts(
         const definition = levels[level]?.definition;
         if (definition === undefined) throw new Error('level');
         const pattern = value(definition, 'lvlText');
-        const label = layoutOnly ? undefined : list.next(level);
-        // ilvl is a list nesting level, not a GB/T heading level. Classify the
-        // actual template and number format, including a level-0 Chinese (一).
-        const legal = child(definition, 'isLgl');
-        const fmt = legal !== undefined && !['0', 'false', 'off'].includes(legal.attrs.val ?? '')
-          ? 'decimal' : value(definition, 'numFmt') ?? 'decimal';
-        const token = fmt === 'chineseCounting' ? '一'
-          : ['decimal', 'decimalZero', 'decimalFullWidth'].includes(fmt) ? '1' : undefined;
-        const unsupportedShape = child(definition, 'lvlPicBulletId') !== undefined
-          || child(definition, 'legacy') !== undefined
-          || ['1', 'true', 'on'].includes(child(definition, 'lvlText')?.attrs.null ?? '');
-        const representative = token === undefined || pattern === undefined || unsupportedShape
-          ? undefined : pattern.replace(`%${String(level + 1)}`, token);
-        const kind = representative === undefined ? undefined : automaticHeading(representative);
+        const label = list.next(level);
         detected = {
           level,
-          ...(layoutOnly ? { kind: kind ?? 'unknown' as const } : {}),
           ...(pattern !== undefined && pattern.length > 0 && pattern.length <= 64 && ![...pattern].some((char) => char.charCodeAt(0) < 32) ? { pattern } : {}),
           ...(!unsupportedRestart && label !== undefined ? { label } : {}),
         };
       }
       let text = '';
       const walk = (node: WordXmlNode): void => {
-        // Layout matching compares with saved paragraphs whose deleted and
-        // moved-from text is history (withoutRevisionHistory), so it projects
-        // the same text. The review path rejects these elements above.
-        if (node.name === 'pPr' || (layoutOnly && (node.name === 'del' || node.name === 'moveFrom'))) return;
+        // Deleted text is history: the final view the editor reader takes.
+        // Moves are rejected above.
+        if (node.name === 'pPr' || node.name === 'del') return;
         if (node.name === 't') { text += node.text; return; }
         if (node.name === 'tab') { text += '\t'; return; }
         if (node.name === 'br' || node.name === 'cr') { text += '\n'; return; }

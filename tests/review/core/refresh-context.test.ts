@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { refreshAfterVerifiedWrite } from '../../../src/review/core/refresh-context';
+import { refreshAfterNumberingConversion, refreshAfterVerifiedWrite } from '../../../src/review/core/refresh-context';
 import type { PresentedIssue } from '../../../src/review/core/review-ui';
 
 const card = (originalText: string, suggestedText: string, extra: Partial<PresentedIssue> = {}): PresentedIssue => ({
@@ -54,7 +54,7 @@ describe('follow verified edits only in unchanged suggestion context', () => {
     // written for this card, so it must not claim an automatic accept stopped.
     const next = refresh(card('甲乙丙丁', '甲乙丙丁'), '言甲', '语申', '前言甲乙丙丁');
     expect(next.manualReason).not.toContain('同一修改范围');
-    expect(next.manualReason).toContain('现在已找不到');
+    expect(next.manualReason).toContain('在正文中找不到了');
     expect(next.originalText).toBe('甲乙丙丁');
   });
   it('follows a verified edit inside a reminder quote', () => {
@@ -67,5 +67,36 @@ describe('follow verified edits only in unchanged suggestion context', () => {
     const next = refresh(issue, '原文', '新文');
     expect(next.manualReason).toBeUndefined();
     expect(next.sourceEvidence?.current.matches).toBe(0);
+  });
+});
+
+describe('numbering cards after a verified change (2.1.59)', () => {
+  const numberingCard = card('二、存在问题', '（二）存在问题', {
+    candidateIndex: 2, numberingChange: { line: 3, oldLabel: '二、', newLabel: '（二）', rest: '存在问题' },
+  });
+  const before = '投资后评价\n国风投项目由\n存在问题';
+
+  it('follows its line when an earlier edit added a line, and stops when the line is gone', () => {
+    const moved = refreshAfterVerifiedWrite([numberingCard], { before, after: before.replace('国风投', '国风\n投'),
+      start: 6, original: '国风投项目由', suggestion: '国风\n投项目由', accepted: [0], ignored: [] })[0]!;
+    expect(moved).toMatchObject({ numberingChange: { line: 4 } });
+    expect(moved).not.toHaveProperty('manualReason');
+    const lost = refreshAfterVerifiedWrite([numberingCard], { before, after: before.replace('存在问题', '现存问题'),
+      start: before.indexOf('存在问题'), original: '存在问题', suggestion: '现存问题', accepted: [0], ignored: [] })[0]!;
+    expect(lost.manualReason).toContain('无法确认位置');
+  });
+
+  it('after a conversion: numbering cards follow their frozen line, quotes that broke leave the writable set', () => {
+    const after = '（一）投资后评价\n国风投项目由\n二、存在问题';
+    // Spans into a line whose start received a typed number.
+    const crossing = card('国风投项目由\n存在问题', '国风投项目由于\n存在问题', { candidateIndex: 3 });
+    // A label typed in front of a quote does not break it.
+    const inside = card('投资后评价\n国风投', '投资后评价\n国风头', { candidateIndex: 4 });
+    const [frozenCard, broken, kept] = refreshAfterNumberingConversion([numberingCard, crossing, inside],
+      { before, after, accepted: [1], ignored: [] });
+    expect(frozenCard).toMatchObject({ numberingChange: { line: 3 } });
+    expect(frozenCard).not.toHaveProperty('manualReason');
+    expect(broken!.manualReason).toBeDefined();
+    expect(kept).not.toHaveProperty('manualReason');
   });
 });

@@ -98,6 +98,7 @@ const API_PRESETS: readonly ProviderPreset[] = [
       thinkingFormat: 'openai',
     }),
     models: [
+      { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol', maxTokens: 65536 },
       { id: 'gpt-6-luna', label: 'GPT-6 Luna', maxTokens: 65536, outputLimit: 128000 },
       { id: 'gpt-6-sol', label: 'GPT-6 Sol', maxTokens: 65536, outputLimit: 128000 },
       { id: 'gpt-6-astra', label: 'GPT-6 Astra', maxTokens: 65536, outputLimit: 128000 },
@@ -271,6 +272,7 @@ const API_PRESETS: readonly ProviderPreset[] = [
     }),
     models: [
       { id: 'glm-5.3-flash', label: 'GLM-5.3 Flash', maxTokens: 131072, outputLimit: 131072 },
+      { id: 'glm-5.4', label: 'GLM-5.4', maxTokens: 131072, outputLimit: 131072 },
       { id: 'glm-5.3', label: 'GLM-5.3', maxTokens: 131072, outputLimit: 131072 },
       { id: 'glm-5.2', label: 'GLM-5.2', maxTokens: 131072, outputLimit: 131072 },
     ],
@@ -318,21 +320,19 @@ const SUBSCRIPTION_PRESETS: readonly ProviderPreset[] = [
       api: 'openai-codex-responses',
       baseUrl: 'https://chatgpt.com/backend-api/codex',
       chatPath: '/responses',
-      model: 'gpt-5.4-mini',
+      model: 'gpt-6.1-sol',
       authDriver: 'openai-codex-device',
       thinkingFormat: 'openai',
       tokenUrl: 'https://auth.openai.com/oauth/token',
       clientId: 'app_EMoamEEZ73f0CkXaXp7hrann',
       scopes: 'openid profile email offline_access',
     }),
-    // Versioned to the account models the user's Pi sees (openai-codex.json).
-    // The ChatGPT backend returns HTTP 400 for dead slugs, so these ids must
-    // match the live catalog; connection-time discovery may add more.
+    // Visible account models checked on 2026-10-10; live discovery is authoritative.
     models: [
-      { id: 'gpt-5.3-codex-spark', label: 'GPT-5.3 Codex Spark' },
-      { id: 'gpt-5.4', label: 'GPT-5.4' },
-      { id: 'gpt-5.4-mini', label: 'GPT-5.4 mini' },
-      { id: 'gpt-5.5', label: 'GPT-5.5' },
+      { id: 'gpt-6.1-sol', label: 'GPT-6.1 Sol' },
+      { id: 'gpt-6-astra', label: 'GPT-6 Astra' },
+      { id: 'gpt-6-sol', label: 'GPT-6 Sol' },
+      { id: 'gpt-6-luna', label: 'GPT-6 Luna' },
       { id: 'gpt-5.6-luna', label: 'GPT-5.6 Luna' },
       { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
       { id: 'gpt-5.6-terra', label: 'GPT-5.6 Terra' },
@@ -392,6 +392,47 @@ const SUBSCRIPTION_PRESETS: readonly ProviderPreset[] = [
     ],
   },
   {
+    // 火山方舟 Coding Plan（2026-11-05 用户要求接入，依据官方“Coding Plan 个人版快速开始”）：
+    // 用方舟控制台「API Key 管理」创建的普通方舟 API Key，只发往 Coding Plan 专用地址
+    // /api/coding/v3 才按套餐额度抵扣；普通地址 /api/v3 按量计费，不得回退到那里。
+    // 与 Agent Plan（专属 Key、/api/plan/v3）是不同套餐，Key 与地址都不混用。
+    id: 'preset-ark-coding-plan',
+    providerId: 'volcengine',
+    name: '火山方舟 Coding Plan',
+    category: 'subscription',
+    iconPath: 'provider-icons/volcengine.svg',
+    description: '使用方舟 API Key 调用 Coding Plan 专用地址，按套餐额度抵扣；不要填写 Agent Plan 专属 Key。',
+    notice: '需已订阅 Coding Plan。请求只发往 Coding Plan 专用地址，失败不会改走方舟普通 API（按量计费）或 Agent Plan；未进行真实账号验收。',
+    managementUrl: 'https://ark.volcengine.com/region:cn-beijing/apikey',
+    profile: profile({
+      id: 'preset-ark-coding-plan',
+      name: '火山方舟 Coding Plan',
+      api: 'openai-completions',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+      chatPath: '/chat/completions',
+      model: 'doubao-seed-2.1-pro',
+      maxTokens: 65_536,
+      thinkingFormat: 'deepseek',
+    }),
+    models: [
+      { id: 'doubao-seed-2.1-pro', label: 'Doubao Seed 2.1 Pro', maxTokens: 65536, outputLimit: 256000 },
+      { id: 'doubao-seed-2.1-lite', label: 'Doubao Seed 2.1 Lite', maxTokens: 65536, outputLimit: 256000 },
+      { id: 'doubao-seed-evolving', label: 'Doubao Seed Evolving', maxTokens: 65536, outputLimit: 262144 },
+      { id: 'doubao-seed-2.0-mini', label: 'Doubao Seed 2.0 Mini', maxTokens: 65536, outputLimit: 128000 },
+      { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash', maxTokens: 131072, outputLimit: 393216 },
+      { id: 'deepseek-v4.1-flash-economy', label: 'DeepSeek V4.1 Flash Economy', maxTokens: 131072 },
+      { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash', maxTokens: 131072 },
+      { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro', maxTokens: 131072, outputLimit: 393216 },
+      { id: 'glm-5.3', label: 'GLM-5.3', maxTokens: 131072, outputLimit: 131072 },
+      { id: 'glm-5.3-flash', label: 'GLM-5.3 Flash', maxTokens: 131072, outputLimit: 131072 },
+      { id: 'glm-latest', label: 'GLM Latest', maxTokens: 131072, outputLimit: 131072 },
+      { id: 'kimi-k3', label: 'Kimi K3', maxTokens: 65536, outputLimit: 131072 },
+      { id: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro', maxTokens: 65536 },
+      { id: 'kimi-k2.8-preview', label: 'Kimi K2.8 Preview', maxTokens: 65536 },
+      { id: 'ark-code-latest', label: 'Ark Code Latest（控制台选定）', maxTokens: 32768, outputLimit: 32768 },
+    ],
+  },
+  {
     id: 'preset-ark-agent-plan',
     providerId: 'volcengine',
     name: '火山方舟 Agent Plan',
@@ -427,9 +468,82 @@ const SUBSCRIPTION_PRESETS: readonly ProviderPreset[] = [
       { id: 'ark-code-latest', label: 'Ark Code Latest', maxTokens: 32768, outputLimit: 32768 },
     ],
   },
+  {
+    // 阿里云百炼 Token Plan（2026-12-14 用户要求接入，依据阿里云百炼官方文档）：
+    // 使用百炼控制台「我的订阅 → Token Plan」生成的专属 API Key（通常以 sk-sp- 开头），
+    // 发往 Token Plan 专属 OpenAI 兼容地址 /compatible-mode/v1 按套餐 Credits 额度抵扣；
+    // 不得回退到百炼普通按量付费（dashscope.aliyuncs.com）或 Coding Plan（coding.dashscope.aliyuncs.com）。
+    // 流式接收兼顾深度思考模型（非流式可报错/超时）；省略 response_format（开启思考时百炼拒绝 json_object）
+    // 与 temperature（兼容多厂商推理模型）；thinkingFormat 使用 bailian（服务默认不发参数，其余五档发送顶层 reasoning_effort）。
+    id: 'preset-bailian-token-plan',
+    providerId: 'bailian',
+    name: '阿里云百炼 Token Plan',
+    category: 'subscription',
+    iconPath: 'provider-icons/bailian.svg',
+    description: '使用百炼 Token Plan 专属 API Key（sk-sp- 开头）按套餐 Credits 额度调用；连接后可点击「手动更新模型列表」同步当前套餐可用模型。',
+    notice: '需已订阅阿里云百炼 Token Plan（华北2北京端点）。普通按量付费 Key 或 Coding Plan Key 不能用于此套餐，请求失败不会回退按量付费接口；实际可用模型以手动刷新同步结果及百炼控制台为准，未进行真实账号验收。',
+    managementUrl: 'https://bailian.console.aliyun.com/',
+    profile: profile({
+      id: 'preset-bailian-token-plan',
+      name: '阿里云百炼 Token Plan',
+      api: 'openai-completions',
+      baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      chatPath: '/chat/completions',
+      model: 'qwen4-max',
+      maxTokens: 32_768,
+      thinkingFormat: 'bailian',
+      compat: { jsonMode: false, temperature: false, stream: true },
+    }),
+    models: [
+      { id: 'auto', label: 'Token Plan Auto（智能路由）' },
+      { id: 'qwen4-max', label: 'Qwen4 Max', outputLimit: 262144 },
+      { id: 'qwen3.8-max', label: 'Qwen3.8 Max' },
+      { id: 'qwen3.8-flash', label: 'Qwen3.8 Flash' },
+      { id: 'qwen3.7-max', label: 'Qwen3.7 Max' },
+      { id: 'qwen3.7-plus', label: 'Qwen3.7 Plus' },
+      { id: 'qwen3.6-plus', label: 'Qwen3.6 Plus' },
+      { id: 'qwen3.6-flash', label: 'Qwen3.6 Flash' },
+      { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+      { id: 'deepseek-v4.1-flash', label: 'DeepSeek V4.1 Flash' },
+      { id: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
+      { id: 'deepseek-v3.2', label: 'DeepSeek V3.2' },
+      { id: 'glm-5.4', label: 'GLM-5.4', outputLimit: 131072 },
+      { id: 'glm-5.3', label: 'GLM-5.3', outputLimit: 131072 },
+      { id: 'glm-5.2', label: 'GLM-5.2', outputLimit: 131072 },
+      { id: 'glm-5.1', label: 'GLM-5.1', outputLimit: 131072 },
+      { id: 'glm-5', label: 'GLM-5', outputLimit: 131072 },
+      { id: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro' },
+      { id: 'kimi-k2.7-code', label: 'Kimi K2.7 Code' },
+      { id: 'kimi-k2.6', label: 'Kimi K2.6' },
+      { id: 'kimi-k2.5', label: 'Kimi K2.5' },
+      { id: 'MiniMax-M2.5', label: 'MiniMax M2.5' },
+    ],
+  },
 ];
 
 const CUSTOM_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: 'preset-claude-local',
+    providerId: 'anthropic',
+    name: 'Claude Pro / Max（本地代理）',
+    category: 'aggregate-custom',
+    iconPath: 'provider-icons/anthropic.svg',
+    description: '通过本机兼容服务使用 Claude 订阅；需先在本地服务中完成登录。',
+    notice: '实验性第三方接入：例如 CLIProxyAPI。填写本地代理访问密钥，不是 Claude 密码或 OAuth token。仅使用本机地址，关闭代理的正文/响应日志与自动换模型；可用性以账号实测为准。',
+    experimental: true,
+    managementUrl: 'https://help.router-for.me/configuration/provider/claude-code',
+    profile: profile({
+      id: 'preset-claude-local', name: 'Claude Pro / Max（本地代理）',
+      api: 'openai-completions', baseUrl: 'http://127.0.0.1:8317/v1',
+      chatPath: '/chat/completions', model: 'claude-sonnet-5-5', maxTokens: 32768,
+      thinkingFormat: 'claude-proxy',
+      compat: { jsonMode: false, temperature: false },
+    }),
+    models: [
+      { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5（请刷新核对）', outputLimit: 128000 },
+      { id: 'claude-opus-5-5', label: 'Claude Opus 5.5（请刷新核对）', outputLimit: 128000 },
+    ],
+  },
   {
     id: 'preset-openrouter',
     providerId: 'openrouter',
@@ -560,7 +674,11 @@ export function profileForModelId(
   if (catalog !== null) return catalog;
   const trimmed = modelId.trim();
   if (trimmed.length === 0 || trimmed.length > 128) return null;
-  return { ...preset.profile, model: trimmed };
+  return {
+    ...preset.profile,
+    ...(preset.profile.compat ? { compat: { ...preset.profile.compat } } : {}),
+    model: trimmed,
+  };
 }
 
 export interface ProviderCardView {

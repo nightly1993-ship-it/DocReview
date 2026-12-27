@@ -16,3 +16,6 @@ coverage/
 
 # Extension signing key for the fixed-ID build (never commit or package)
 /.keys/
+
+# Generated sample data of the live test fixtures (node experiments/live-fixtures/make.mjs)
+/experiments/live-fixtures/build/

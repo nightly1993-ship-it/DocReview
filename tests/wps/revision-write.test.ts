@@ -14,6 +14,9 @@ function fixture(cached: boolean, prefix = '删除历史'.repeat(30), middle = '
   let rangeStart = 0;
   let rangeEnd = 0;
   let onRangeRead = () => {};
+  // Track changes as the editor applies them: replaced text stays as a deletion.
+  let tracked = false;
+  let afterAssign = () => {};
   const project = (start: number, end: number, hide: boolean) => Array.from({ length: Math.max(0, Math.min(end, raw.length) - start) }, (_, i) => i + start)
     .filter(i => !hide || !hidden.some(range => i >= range.pos && i < range.end)).map(i => raw[i]).join('');
   const runs = () => {
@@ -35,6 +38,13 @@ function fixture(cached: boolean, prefix = '删除历史'.repeat(30), middle = '
     get Text(): unknown { onRangeRead(); return Promise.resolve(project(rangeStart, rangeEnd, cached)); },
     set Text(text: string) {
       writes.push({ start: rangeStart, end: rangeEnd, text });
+      if (tracked) {
+        raw = raw.slice(0, rangeEnd) + text + raw.slice(rangeEnd);
+        for (const span of hidden) if (span.pos >= rangeEnd) { span.pos += text.length; span.end += text.length; }
+        hidden.push({ pos: rangeStart, end: rangeEnd });
+        afterAssign();
+        return;
+      }
       const delta = text.length - (rangeEnd - rangeStart);
       raw = raw.slice(0, rangeStart) + text + raw.slice(rangeEnd);
       for (const span of hidden) if (span.pos >= rangeEnd) { span.pos += delta; span.end += delta; }
@@ -54,6 +64,8 @@ function fixture(cached: boolean, prefix = '删除历史'.repeat(30), middle = '
     change: (value: string) => { raw = value; },
     layout: () => { cached = true; },
     onRead: (callback: () => void) => { onRangeRead = callback; },
+    track: () => { tracked = true; },
+    afterAssign: (callback: () => void) => { afterAssign = callback; },
     visible: () => project(0, raw.length, true),
   };
 }
@@ -101,11 +113,26 @@ describe('writes against the same revision-visible body as review', () => {
     expect(f.writes).toHaveLength(2);
   });
 
-  it('rejects a change that would also consume a hidden revision', async () => {
+  // 2.1.67（用户 2026-11-04 决定）：修改范围夹着已删除修订时一次覆盖写入，旧删除并入这次删除。
+  it('writes a change that covers a hidden revision as one assignment of the new visible text', async () => {
     const f = fixture(true);
+    f.track();
+    const before = f.raw();
+    const at = before.indexOf('当');
+    expect(await executeOneShotWrite({ ...args, suggestedText: '应时办理。' })).toMatchObject({ ok: true });
+    // The span runs from 当 to 及, hidden 旧措辞 included; only visible text is written.
+    expect(f.writes).toEqual([{ start: at, end: before.indexOf('及') + 1, text: '' }]);
+    expect(f.visible()).toBe('标题\r应时办理。\r其他事项。\r');
+    expect(f.raw().startsWith(before.slice(0, at))).toBe(true);
+  });
+
+  it('reports an unconfirmed result when revisions outside the span changed', async () => {
+    const f = fixture(true);
+    f.track();
+    // The earlier deletion history before the title is accepted by the host.
+    f.afterAssign(() => { f.hidden.splice(0, 1); });
     expect(await executeOneShotWrite({ ...args, suggestedText: '应时办理。' }))
-      .toMatchObject({ ok: false, errorCode: 'range-mismatch', stage: 'revision-overlap' });
-    expect(f.writes).toHaveLength(0);
+      .toMatchObject({ ok: false, errorCode: 'verify-failed' });
   });
 
   it('rejects duplicated visible sources even with an exact hint', async () => {
@@ -220,5 +247,22 @@ describe('writes against the same revision-visible body as review', () => {
     });
     expect(await executeOneShotWrite(args)).toMatchObject({ ok: false, stage: 'context' });
     expect(f.writes).toHaveLength(0);
+  });
+
+  it('returns an accurate native restoreRange after a tracked edit so restore succeeds', async () => {
+    const f = fixture(true);
+    f.track();
+    const result = await executeOneShotWrite(args);
+    expect(result.ok).toBe(true);
+    if (!result.ok || !result.restoreRange) throw new Error('missing restoreRange');
+    expect(f.visible()).toBe('标题\r应当及时处理。\r其他事项。\r');
+    const restored = await executeOneShotWrite({
+      ...args,
+      phase: 'restore',
+      rawStart: result.restoreRange.start,
+      rawEnd: result.restoreRange.end,
+    });
+    expect(restored.ok).toBe(true);
+    expect(f.visible()).toBe('标题\r应当及时办理。\r其他事项。\r');
   });
 });

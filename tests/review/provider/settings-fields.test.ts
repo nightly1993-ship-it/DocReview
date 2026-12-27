@@ -7,6 +7,7 @@ import {
   POPUP_TABS,
   POPUP_TAB_LABELS,
   apiSecretLabelFor,
+  credentialSetupHint,
   isCustomCompatibleProfile,
   settingsFieldsFor,
 } from '../../../src/review/provider/settings-fields';
@@ -39,7 +40,9 @@ describe('isCustomCompatibleProfile', () => {
       'preset-chatgpt-codex',
       'preset-supergrok',
       'preset-glm-coding-plan',
+      'preset-ark-coding-plan',
       'preset-ark-agent-plan',
+      'preset-bailian-token-plan',
       'preset-openai',
       'preset-deepseek',
     ]) {
@@ -55,6 +58,7 @@ describe('settingsFieldsFor', () => {
       'preset-supergrok',
       'preset-glm-coding-plan',
       'preset-ark-agent-plan',
+      'preset-bailian-token-plan',
       'preset-openai',
       'preset-deepseek',
       'preset-custom-openai',
@@ -68,7 +72,9 @@ describe('settingsFieldsFor', () => {
       'preset-chatgpt-codex',
       'preset-supergrok',
       'preset-glm-coding-plan',
+      'preset-ark-coding-plan',
       'preset-ark-agent-plan',
+      'preset-bailian-token-plan',
       'preset-openai',
       'preset-deepseek',
     ]) {
@@ -89,6 +95,7 @@ describe('settingsFieldsFor', () => {
   it('shows the Key for api-key and agent-plan drivers', () => {
     expect(settingsFieldsFor(presetProfile('preset-glm-coding-plan'))).toContain('api-secret');
     expect(settingsFieldsFor(presetProfile('preset-ark-agent-plan'))).toContain('api-secret');
+    expect(settingsFieldsFor(presetProfile('preset-bailian-token-plan'))).toContain('api-secret');
     expect(settingsFieldsFor(presetProfile('preset-openai'))).toContain('api-secret');
   });
 
@@ -100,6 +107,22 @@ describe('settingsFieldsFor', () => {
     expect(apiSecretLabelFor(presetProfile('preset-ark-agent-plan'))).toBe(
       'Agent Plan 专属 Key',
     );
+  });
+
+  it('asks Ark Coding Plan for an ordinary Ark API Key, never the Agent Plan Key', () => {
+    const coding = presetProfile('preset-ark-coding-plan');
+    expect(settingsFieldsFor(coding)).toContain('api-secret');
+    expect(apiSecretLabelFor(coding)).toBe('方舟 API Key（Coding Plan）');
+    expect(credentialSetupHint(coding, false)).toContain('Agent Plan 专属 Key 不能用于此套餐');
+    expect(credentialSetupHint(presetProfile('preset-ark-agent-plan'), false)).toContain('Agent Plan 套餐专属 Key');
+  });
+
+  it('asks Bailian Token Plan for its dedicated sk-sp- subscription Key', () => {
+    const bailian = presetProfile('preset-bailian-token-plan');
+    expect(settingsFieldsFor(bailian)).toContain('api-secret');
+    expect(apiSecretLabelFor(bailian)).toBe('百炼 Token Plan 专属 Key');
+    expect(credentialSetupHint(bailian, false)).toContain('sk-sp-');
+    expect(credentialSetupHint(bailian, false)).toContain('普通按量付费 Key 或 Coding Plan Key 不能用于此套餐');
   });
 
   it('shows authorization fields for oauth-pkce and never a Key', () => {
@@ -133,8 +156,10 @@ describe('settingsFieldsFor', () => {
 });
 
 describe('CODEX_SETTINGS_NOTE', () => {
-  it('explains that thinking is not sent to Codex and model self-reports are unreliable', () => {
-    expect(CODEX_SETTINGS_NOTE).toContain('暂不支持调整思考强度');
+  it('explains saved thinking applies to review/chat and model self-reports are unreliable', () => {
+    expect(CODEX_SETTINGS_NOTE).toContain('自动保存');
+    expect(CODEX_SETTINGS_NOTE).toContain('后续核稿和对话');
+    expect(CODEX_SETTINGS_NOTE).toContain('不代表关闭思考');
     expect(CODEX_SETTINGS_NOTE).toContain('不可靠');
     expect(CODEX_SETTINGS_NOTE).toContain('模型：');
     expect(CODEX_SETTINGS_NOTE).not.toMatch(/HTTP|当前请求/u);

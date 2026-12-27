@@ -9,6 +9,7 @@ import {
 import { assertProductionJsxBundling } from './production-jsx-gate.mjs';
 import { assertPackagedFiles } from './package-files-gate.mjs';
 import { assertNoContentScriptStorage } from './content-storage-gate.mjs';
+import { assertMainWorldReadOnly } from './main-world-write-gate.mjs';
 import { assertManifestIcons } from './icon-size-gate.mjs';
 
 // ① Every build carries exactly the committed public key, so the extension ID
@@ -96,6 +97,10 @@ if (Object.hasOwn(manifest, 'web_accessible_resources')) {
   throw new Error('Built manifest must omit web_accessible_resources');
 }
 
+if (Object.hasOwn(manifest, 'externally_connectable')) {
+  throw new Error('Built manifest must omit externally_connectable');
+}
+
 if (JSON.stringify(manifest).includes('<all_urls>')) {
   throw new Error('Built manifest must not contain <all_urls>');
 }
@@ -119,10 +124,22 @@ const wpsReaderMainText = await readFile(
   'utf8',
 );
 assertNoContentScriptStorage('content-scripts/wps-reader-main.js', wpsReaderMainText);
+// Hard gate: the persistent all-frames MAIN script carries no write path.
+// See scripts/main-world-write-gate.mjs.
+assertMainWorldReadOnly('content-scripts/wps-reader-main.js', wpsReaderMainText);
 
 const outputFiles = (await collectFiles(outputPath)).map((path) =>
   relative(outputPath, path),
 );
+// Scan every shipped JS file: no dev JSX, no local build paths, and no storage.sync anywhere.
+for (const file of outputFiles) {
+  if (!file.endsWith('.js')) continue;
+  const text = await readFile(join(outputPath, file), 'utf8');
+  assertProductionJsxBundling(file, text);
+  if (/(?:\bstorage|\[\s*['"`]storage['"`]\s*\])\s*(?:\?\.\s*\[|\?\.|\.|\[)\s*['"`]?sync\b/u.test(text)) {
+    throw new Error(`${file} must not access storage.sync (secrets/settings stay in storage.local/session only)`);
+  }
+}
 const { version } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 assertPackagedFiles(manifest, outputFiles, version);
 
@@ -146,6 +163,7 @@ if (outputFiles.some((path) => path.includes('.env'))) {
 
 const requiredProviderIcons = [
   'anthropic.svg',
+  'bailian.svg',
   'custom.svg',
   'deepseek.svg',
   'glm.svg',
@@ -162,7 +180,13 @@ for (const icon of requiredProviderIcons) {
     throw new Error(`Built extension is missing bundled provider icon ${icon}`);
   }
 }
+// Bundled third-party code ships with its license (React/React-DOM, MIT).
+for (const license of ['provider-icons/LICENSE.txt', 'third-party/react-LICENSE.txt']) {
+  if (!outputFiles.includes(license)) {
+    throw new Error(`Built extension is missing the bundled license ${license}`);
+  }
+}
 
 console.log(
-  `Verified MV3 build (fixed ID ${extensionKey.extensionId}): ${outputFiles.length} files; MAIN matches ${APPROVED_MAIN_MATCHES.join(', ')}, Isolated matches ${APPROVED_ISOLATED_MATCHES.join(', ')}; permissions ${JSON.stringify(manifest.permissions)}, host_permissions ${JSON.stringify(manifest.host_permissions)}, ${requiredProviderIcons.length} bundled provider icons, background service worker present; minimum Chrome ${manifest.minimum_chrome_version}; icons 16/32/48/128 PNG at declared sizes; no web-accessible resources; sidebar content script uses production JSX (no jsxDEV, no local paths); content scripts do not access extension storage.`,
+  `Verified MV3 build (fixed ID ${extensionKey.extensionId}): ${outputFiles.length} files; MAIN matches ${APPROVED_MAIN_MATCHES.join(', ')}, Isolated matches ${APPROVED_ISOLATED_MATCHES.join(', ')}; permissions ${JSON.stringify(manifest.permissions)}, host_permissions ${JSON.stringify(manifest.host_permissions)}, ${requiredProviderIcons.length} bundled provider icons and third-party licenses, background service worker present; minimum Chrome ${manifest.minimum_chrome_version}; icons 16/32/48/128 PNG at declared sizes; no web-accessible resources; sidebar content script uses production JSX (no jsxDEV, no local paths); content scripts do not access extension storage; the persistent MAIN script carries no write commands.`,
 );

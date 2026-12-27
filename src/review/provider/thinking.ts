@@ -5,6 +5,11 @@
 
 import type { LocalStorageAdapter } from './key-store';
 
+/** Upper bound for review thinking text kept and transported (pure limit, shared with the desktop add-in). */
+export const MAX_REVIEW_THINKING_CHARS = 8000;
+/** Transported/rendered preview is only the live tail of the thinking text. */
+export const REVIEW_THINKING_PREVIEW_CHARS = 2000;
+
 export const THINKING_LEVELS = [
   'none',
   'minimal',

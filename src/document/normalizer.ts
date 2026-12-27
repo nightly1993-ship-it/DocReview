@@ -15,6 +15,11 @@ export interface NormalizedSnapshot {
   normalizedBoundaryToRawBoundary: readonly number[];
 }
 
+/** Comparison/display path: no offsets are needed, so allocate no boundary map. */
+export function normalizeLineEndingsText(rawText: string): string {
+  return rawText.replace(/\r\n?/gu, '\n');
+}
+
 /**
  * Normalizes line endings only:
  * - \r\n becomes \n
@@ -23,32 +28,45 @@ export interface NormalizedSnapshot {
  *   whitespace collapsing, no Unicode normalization, no case changes).
  */
 export function normalizeLineEndings(rawText: string): NormalizedSnapshot {
-  const normalized: string[] = [];
+  const firstCr = rawText.indexOf('\r');
+  if (firstCr === -1) {
+    const boundaryToRaw = new Array<number>(rawText.length + 1);
+    for (let i = 0; i <= rawText.length; i += 1) boundaryToRaw[i] = i;
+    return {
+      normalizedText: rawText,
+      normalizedBoundaryToRawBoundary: boundaryToRaw,
+    };
+  }
+  const chunks: string[] = [];
   const boundaryToRaw: number[] = [0];
+  let chunkStart = 0;
   let rawIndex = 0;
 
   while (rawIndex < rawText.length) {
-    const codeUnit = rawText[rawIndex]!;
-    if (codeUnit === '\r') {
-      if (rawText[rawIndex + 1] === '\n') {
-        normalized.push('\n');
-        // The produced newline starts before \r and ends after \n.
-        boundaryToRaw.push(rawIndex + 2);
-        rawIndex += 2;
-      } else {
-        normalized.push('\n');
-        boundaryToRaw.push(rawIndex + 1);
-        rawIndex += 1;
-      }
-    } else {
-      normalized.push(codeUnit);
-      boundaryToRaw.push(rawIndex + 1);
-      rawIndex += 1;
+    const crAt = rawText.indexOf('\r', rawIndex);
+    if (crAt === -1) {
+      chunks.push(rawText.slice(chunkStart));
+      for (let i = rawIndex + 1; i <= rawText.length; i += 1) boundaryToRaw.push(i);
+      break;
     }
+    if (crAt > chunkStart) {
+      chunks.push(rawText.slice(chunkStart, crAt));
+    }
+    for (let i = rawIndex + 1; i <= crAt; i += 1) boundaryToRaw.push(i);
+    chunks.push('\n');
+    if (rawText.charCodeAt(crAt + 1) === 10) {
+      // The produced newline starts before \r and ends after \n.
+      boundaryToRaw.push(crAt + 2);
+      rawIndex = crAt + 2;
+    } else {
+      boundaryToRaw.push(crAt + 1);
+      rawIndex = crAt + 1;
+    }
+    chunkStart = rawIndex;
   }
 
   return {
-    normalizedText: normalized.join(''),
+    normalizedText: chunks.join(''),
     normalizedBoundaryToRawBoundary: boundaryToRaw,
   };
 }

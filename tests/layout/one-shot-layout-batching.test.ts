@@ -5,7 +5,8 @@
 // ActiveDocument.Range(start,end) 组合 Range——其 Font/ParagraphFormat 写
 // 会传播到全部成员段。测试覆盖：30/300 段与逐段基线对照、保护边界断组、
 // 屏障期间用户改字、组合 Range 构造异常/扩大、能力预检回退、组写部分失
-// 败不重放，以及表格前缀 >200 的保护。
+// 败不重放。2.1.60 起合并只依据编辑器自身明确的非表格信号（不再有已保存
+// 公文证据）：宿主可选报告 Information=false，未报告即未知、只能逐段。
 //
 // 所有计时均为合成宿主模拟值，不代表真实 OA 性能。
 
@@ -68,6 +69,8 @@ interface GroupHostMemberState {
 
 export interface GroupHost {
   api: unknown;
+  /** The editor reports "not in a table" for paragraphs without an explicit table signal. */
+  nonTableSignal: boolean;
   members: GroupHostMemberState[];
   events: string[];
   documentRangeCalls: Array<[number, number]>;
@@ -246,6 +249,17 @@ function createGroupHost(options: GroupHostOptions): GroupHost {
         enumerable: true,
       });
     }
+    const input = options.paragraphs.find((item) => item.tag === member.tag);
+    if (input?.inTable === undefined && input?.conflictingTableSignals !== true && input?.negativeTablesCount !== true) {
+      // Unknown unless this run's host reports a definite non-table signal.
+      Object.defineProperty(range, 'Information', {
+        get: () => host.nonTableSignal
+          ? (param: unknown): unknown => (param !== null && typeof param === 'object' &&
+            (param as { Type?: unknown }).Type === 12 ? false : undefined)
+          : undefined,
+        enumerable: true,
+      });
+    }
     if (
       options.paragraphs.find((input) => input.tag === member.tag)?.inTable !==
       undefined
@@ -385,6 +399,7 @@ function createGroupHost(options: GroupHostOptions): GroupHost {
 
   const host: GroupHost = {
     api: undefined,
+    nonTableSignal: false,
     members,
     events,
     documentRangeCalls,
@@ -599,21 +614,25 @@ function createGroupHost(options: GroupHostOptions): GroupHost {
     },
   };
 
+  const settle = (): void => {
+    settles += 1;
+    if (!firstSettleFired) {
+      firstSettleFired = true;
+      options.onFirstSettle?.(host);
+    }
+    if (queue !== undefined) {
+      while (queue.length > 0) {
+        const work = queue.shift();
+        work?.();
+      }
+    }
+    events.push('settle');
+  };
+  // The real API runs calls one by one: a read queued behind the writes
+  // returns only after they ran, which is the verified builds' barrier (2026-11-05).
+  Object.defineProperty(activeDocument, 'TrackRevisions', { get: () => { settle(); return false; }, enumerable: true });
   const application: Record<string, unknown> = {
-    WhenStacksEmpty: (): void => {
-      settles += 1;
-      if (!firstSettleFired) {
-        firstSettleFired = true;
-        options.onFirstSettle?.(host);
-      }
-      if (queue !== undefined) {
-        while (queue.length > 0) {
-          const work = queue.shift();
-          work?.();
-        }
-      }
-      events.push('settle');
-    },
+    WhenStacksEmpty: settle,
     ActiveDocument: activeDocument,
   };
   host.api = { Application: application };
@@ -622,26 +641,25 @@ function createGroupHost(options: GroupHostOptions): GroupHost {
 
 function runWith(
   api: unknown,
-  tablePrefixes?: readonly string[],
-  tableScanComplete?: boolean,
 ): Promise<Awaited<ReturnType<typeof executeOneShotLayoutApply>>> {
   const runtime = globalThis as { WPSOpenApi?: unknown };
   const previous = runtime.WPSOpenApi;
   runtime.WPSOpenApi = api;
-  return executeOneShotLayoutApply(tablePrefixes, tableScanComplete).finally(() => {
+  return executeOneShotLayoutApply().finally(() => {
     if (previous === undefined) delete runtime.WPSOpenApi;
     else runtime.WPSOpenApi = previous;
   });
 }
 
+/** `nonTableSignal`: the editor itself says each untagged paragraph is not in a table. */
 async function runHost(
   host: GroupHost,
-  tablePrefixes?: readonly string[],
-  tableScanComplete?: boolean,
+  nonTableSignal = false,
 ): Promise<Awaited<ReturnType<typeof executeOneShotLayoutApply>>> {
+  host.nonTableSignal = nonTableSignal;
   vi.useFakeTimers();
   try {
-    const resultPromise = runWith(host.api, tablePrefixes, tableScanComplete);
+    const resultPromise = runWith(host.api);
     await vi.runAllTimersAsync();
     return await resultPromise;
   } finally {
@@ -682,11 +700,11 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     const baselineHost = createGroupHost({ paragraphs: makeBodyDoc(30) });
     const baseline = await runHost(baselineHost);
     expect(baseline).toMatchObject({ ok: true, applied: 30 });
-    // 无 tableScanComplete 证据且桥内表格信号未知：必须保持逐段路径。
+    // 编辑器表格信号未知：必须保持逐段路径。
     expect(baseline.ok && baseline.performance?.stylePasses).toBe(30);
 
     const groupedHost = createGroupHost({ paragraphs: makeBodyDoc(30) });
-    const grouped = await runHost(groupedHost, [], true);
+    const grouped = await runHost(groupedHost, true);
     expect(grouped).toMatchObject({ ok: true, applied: 30 });
     expect(grouped.ok && grouped.counts?.total).toBe(30);
     expect(grouped.ok && grouped.counts?.font?.success).toBe(30);
@@ -710,7 +728,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     expect(baseline).toMatchObject({ ok: true, applied: 300 });
 
     const groupedHost = createGroupHost({ paragraphs: makeBodyDoc(300) });
-    const grouped = await runHost(groupedHost, [], true);
+    const grouped = await runHost(groupedHost, true);
     expect(grouped).toMatchObject({ ok: true, applied: 300 });
     expect(grouped.ok && grouped.counts?.font?.success).toBe(300);
     const baselineStylePasses =
@@ -739,7 +757,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         { text: '2026年9月6日\r', tag: 'date' },
       ],
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 10 });
     // 恰好两个组写：body1-3、body4-5；主送/四级标题/空段/日期都断组，
     // body6 被空段与日期夹住只能单段（逐段兼容回退）。
@@ -748,9 +766,10 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       entry.startsWith('member:body6:'),
     );
     expect(memberBody6Writes.length).toBeGreaterThan(0);
-    // 主送仍顶格、日期右对齐、标题居中：特殊段语义不回退。
+    // 主送顶格且两端对齐（2026-12-02 规则）、日期右对齐、标题居中：特殊段语义不回退。
     expect(memberState(host, 'recipient').pf.indent).toBe(0);
-    expect(memberState(host, 'recipient').pf.alignment).toBe(0);
+    expect(memberState(host, 'recipient').pf.alignment).toBe(3);
+    expect(memberState(host, 'h2').pf.alignment).toBe(3);
     expect(memberState(host, 'date').pf.alignment).toBe(2);
     expect(memberState(host, 'title').pf.alignment).toBe(1);
     expect(memberState(host, 'title').font.Size).toBe(22);
@@ -775,7 +794,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         { text: BODY_TEXT(2), tag: 'body2' },
       ],
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({
       ok: true,
       counts: { leadingSpaces: { matched: 1, success: 1 } },
@@ -802,7 +821,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         if (edited !== undefined) edited.text = '用户改过的第二段。\r';
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 4 });
     // 变化成员不写样式，用户文字保留。
     expect(memberState(host, 'body2').text).toBe('用户改过的第二段。\r');
@@ -817,7 +836,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     const host = createGroupHost({
       paragraphs: makeBodyDoc(5).map((entry) => ({ ...entry, noOffsets: true })),
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 5 });
     expect(result.ok && result.performance?.stylePasses).toBe(5);
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
@@ -832,7 +851,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(5),
       combinedConstructThrows: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 5 });
     expect(result.ok && result.counts?.font?.success).toBe(5);
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
@@ -848,7 +867,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(5),
       combinedTextOverflow: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 5 });
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
     for (const member of host.members) {
@@ -864,7 +883,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(5),
       combinedWithoutFont: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 5 });
     expect(result.ok && result.counts?.font?.success).toBe(5);
     // 预检失败必须发生在任何组写之前：零组通道事件。
@@ -880,8 +899,8 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(4),
       groupAlignmentThrows: true,
     });
-    const result = await runHost(host, [], true);
-    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    const result = await runHost(host, true);
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@5:s' });
     // 组写已开始（字体已经过组通道传播），但没有 member 通道的正文重放。
     expect(host.events.some((entry) => entry === 'group:Font.NameFarEast')).toBe(true);
     expect(
@@ -901,7 +920,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         { text: BODY_TEXT(3), tag: 'body3' },
       ],
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 3 });
     // 明确表格正信号：即使 documentTables=0 也不写格式、不改字（含段首
     // 空格清除），也不从逐段路径写入。
@@ -926,7 +945,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         { text: BODY_TEXT(3), tag: 'body3' },
       ],
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 3 });
     // 任一 yes 胜过 no：不得因 live 层 false 提前 return 掩盖 Tables 正信号。
     expect(memberState(host, 'body2').font.NameFarEast).toBe('');
@@ -937,14 +956,14 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
   });
 
-  it('负数 Tables.Count 不得当作 no：无证据不合并，有证据照常合并', async () => {
+  it('负数 Tables.Count 不得当作 no：该段始终逐段写，不进入合并', async () => {
     const paragraphs: GroupHostParagraphInput[] = [
       { text: '关于印发工作方案的通知\r', tag: 'title' },
       { text: BODY_TEXT(1), tag: 'body1' },
       { text: BODY_TEXT(2), tag: 'body2', negativeTablesCount: true },
       { text: BODY_TEXT(3), tag: 'body3' },
     ];
-    // 无 tableScanComplete 证据：unknown 不允许合并，保持逐段。
+    // 编辑器未给出非表格信号：unknown 不允许合并，保持逐段。
     const withoutEvidence = createGroupHost({ paragraphs });
     const baseline = await runHost(withoutEvidence);
     expect(baseline).toMatchObject({ ok: true, applied: 4 });
@@ -954,13 +973,12 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     for (const tag of ['body1', 'body2', 'body3']) {
       expect(memberState(withoutEvidence, tag).font.NameFarEast).toBe('仿宋_GB2312');
     }
-    // 有证据：unknown 可候选，Count=-1 不得阻塞合并。
-    const withEvidence = createGroupHost({ paragraphs });
-    const grouped = await runHost(withEvidence, [], true);
+    // 其他段有明确非表格信号；Count=-1 的段仍是未知，只能单独写。
+    const withSignal = createGroupHost({ paragraphs });
+    const grouped = await runHost(withSignal, true);
     expect(grouped).toMatchObject({ ok: true, applied: 4 });
-    expect(
-      withEvidence.events.filter((entry) => entry === 'group:Font.NameFarEast').length,
-    ).toBe(1);
+    expect(withSignal.events).toContain('member:body2:NameFarEast');
+    expect(memberState(withSignal, 'body2').font.NameFarEast).toBe('仿宋_GB2312');
   });
 
   it('屏障中从非表格变成表格的成员不写，组不跨它重合', async () => {
@@ -977,7 +995,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         if (flipped !== undefined && input !== undefined) input.inTable = true;
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     // 变成表格的成员不写格式、不改字。
     expect(memberState(host, 'body2').font.NameFarEast).toBe('');
@@ -996,7 +1014,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(18),
       combinedWithoutFont: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     // 17 个正文段 + 标题都拿到字体：组覆盖按成员数记账。
     expect(result.ok && result.counts?.font?.success).toBe(18);
@@ -1030,7 +1048,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         if (edited !== undefined) edited.text = '用户在屏障期间改的第三段。\r';
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     // 改字成员：用户文字保留，样式不写。
     expect(memberState(host, 'body3').text).toBe('用户在屏障期间改的第三段。\r');
@@ -1056,7 +1074,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         }
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     expect(memberState(host, 'body1').font.NameFarEast).toBe('仿宋_GB2312');
     expect(memberState(host, 'body2').font.NameFarEast).toBe('仿宋_GB2312');
@@ -1080,7 +1098,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         }
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     // 原文未变但位置全部变化：一律拒绝，零组写。
     expect(
@@ -1098,7 +1116,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(5),
       fractionalOffsets: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 5 });
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
     for (const member of host.members) {
@@ -1115,7 +1133,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       member.pf.spaceAfter = 5;
     }
     const original = host.members.map((member) => member.text);
-    expect(await runHost(host, [], true)).toMatchObject({ ok: true, applied: 4 });
+    expect(await runHost(host, true)).toMatchObject({ ok: true, applied: 4 });
     expect(host.events).toContain('group:SetSpaceBefore');
     expect(host.events).toContain('group:SetSpaceAfter');
     for (const member of host.members) {
@@ -1128,7 +1146,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
 
   it('段距命令拒绝且属性抛错时组写失败，不逐段回放', async () => {
     const host = createGroupHost({ paragraphs: makeBodyDoc(4), groupSpacingCommand: 'reject', groupThrowingFields: ['SpaceBefore'] });
-    expect(await runHost(host, [], true)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await runHost(host, true)).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@5:s' });
     expect(host.events.some((entry) => entry.startsWith('member:body1:NameFarEast'))).toBe(false);
   });
 
@@ -1144,8 +1162,8 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(4),
       groupThrowingFields: [fieldName],
     });
-    const result = await runHost(host, [], true);
-    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    const result = await runHost(host, true);
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@5:s' });
     // 组写已开始（字体已过组通道），但没有 member 通道的正文重放。
     expect(
       host.events.some((entry) => entry === 'group:Font.NameFarEast'),
@@ -1166,7 +1184,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         paragraphs: makeBodyDoc(5),
         combinedFontPromise: mode,
       });
-      const result = await runHost(host, [], true);
+      const result = await runHost(host, true);
       expect(result).toMatchObject({ ok: true, applied: 5 });
       expect(result.ok && result.counts?.font?.success).toBe(5);
       // 能力预检在任何写之前识别缺失：零组通道事件，全部成员逐段套用。
@@ -1183,11 +1201,12 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       paragraphs: makeBodyDoc(5),
       combinedFontPromise: 'deferred',
     });
+    host.nonTableSignal = true;
     vi.useFakeTimers();
     try {
       const runtime = globalThis as { WPSOpenApi?: unknown };
       runtime.WPSOpenApi = host.api;
-      const resultPromise = executeOneShotLayoutApply([], true);
+      const resultPromise = executeOneShotLayoutApply();
       // 推进到能力预检触达（组合 Font getter 被读取）。
       let guard = 0;
       while (host.groupFontAccessCount() === 0 && guard < 100) {
@@ -1225,7 +1244,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       ],
     });
     expect(host.members[2]?.text.length).toBeGreaterThan(8192);
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 4 });
     // 超长段不走待合并队列：成员通道直接套用，文字一字不改。
     expect(
@@ -1248,7 +1267,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         { text: longBody(2), tag: 'long2' },
       ],
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 3 });
     // 5001+5001 > 8192：第二段入队前先排空，两段都只能单段写。
     expect(host.events.some((entry) => entry.startsWith('group:Font.'))).toBe(false);
@@ -1258,7 +1277,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
 
   it('16 段成员上限：满组即组写一次，第 17 段单独套用', async () => {
     const host = createGroupHost({ paragraphs: makeBodyDoc(18) });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 18 });
     expect(
       host.events.filter((entry) => entry === 'group:Font.NameFarEast').length,
@@ -1283,10 +1302,10 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       ],
       groupAlignmentThrows: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     // spaced 的 Text 写前屏障触发待合并组排空 → 组写严格失败 →
     // 按既有 apply-failed 锁定，绝不吞掉后继续写后续段。
-    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@4:s' });
     expect(
       host.events.some((entry) => entry === 'group:Font.NameFarEast'),
     ).toBe(true);
@@ -1300,21 +1319,16 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     expect(memberState(host, 'spaced').text).toBe('\u3000\u3000带手工缩进的第三段\r');
   });
 
-  it('超过 200 的表格前缀仍受保护（引擎上限为安全上限 10000）', async () => {
-    // 250 段正文，其中第 201~250 段的前缀出现在表格前缀表里。
+  it('超过 200 段后的表格段仍按编辑器表格信号受保护', async () => {
+    // 250 段，其中第 201~249 个正文段在表格中（编辑器 Information 明确为表格）。
     const paragraphs: GroupHostParagraphInput[] = [
       { text: '关于印发工作方案的通知\r', tag: 'title' },
     ];
     for (let index = 1; index <= 249; index += 1) {
-      paragraphs.push({ text: BODY_TEXT(index), tag: `body${index}` });
+      paragraphs.push({ text: BODY_TEXT(index), tag: `body${index}`, ...(index >= 201 ? { inTable: true } : {}) });
     }
     const host = createGroupHost({ paragraphs });
-    // 表格前缀表：body201（第 201 个目标段，引擎序号 202）起的段落。
-    const tablePrefixes = Array.from({ length: 49 }, (_, index) =>
-      BODY_TEXT(index + 201).replace(/\r/gu, '').trim().slice(0, 24),
-    );
-    expect(tablePrefixes.length).toBe(49);
-    const result = await runHost(host, tablePrefixes, true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 201 });
     expect(memberState(host, 'body200').font.NameFarEast).toBe('仿宋_GB2312');
     for (let index = 201; index <= 249; index += 1) {
@@ -1335,7 +1349,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       ],
       poisonAt: 4,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 4 });
     // 抛错前的待合并正文在 finally 中排空：body1、body2 均已获得样式。
     expect(memberState(host, 'body1').pf.indent).toBe(2);
@@ -1359,7 +1373,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       ],
       combinedConstructThrows: true,
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true, applied: 4 });
     // 排空屏障后的重定位必须保留 live 可写 thenable 代理（不被 async
     // return 同化成无格式快照）：字体与段落格式经 live 通道全部写齐。
@@ -1377,7 +1391,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
       spaceAfter: 0,
       spacing: 0,
       widowControl: false,
-      alignment: 0,
+      alignment: 3,
     });
     expect(memberState(host, 'h2').text).toBe('（一）总体要求\r');
     expect(
@@ -1391,9 +1405,9 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
   });
 
   it.each([
-    ['h1', '一、总体要求', '黑体', 2, 0],
-    ['h3', '1.总体要求', '仿宋_GB2312', 2, 0],
-    ['h4', '（1）总体要求', '仿宋_GB2312', 2, 0],
+    ['h1', '一、总体要求', '黑体', 2, 3],
+    ['h3', '1.总体要求', '仿宋_GB2312', 2, 3],
+    ['h4', '（1）总体要求', '仿宋_GB2312', 2, 3],
     ['date', '2026年9月6日', '仿宋_GB2312', 0, 2],
     ['body', BODY_TEXT(3), '仿宋_GB2312', 2, 3],
   ] as const)(
@@ -1415,7 +1429,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         ],
         combinedConstructThrows: true,
       });
-      const result = await runHost(host, [], true);
+      const result = await runHost(host, true);
       expect(result).toMatchObject({ ok: true, applied: 4 });
       expect(memberState(host, tag).font).toMatchObject({
         NameFarEast: fontName,
@@ -1451,7 +1465,7 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
         if (flipped !== undefined) flipped.inTable = true;
       },
     });
-    const result = await runHost(host, [], true);
+    const result = await runHost(host, true);
     expect(result).toMatchObject({ ok: true });
     // 走进等待前 h2 明确不在表格（旧检查通过）；屏障后重定位必须重新
     // 核对表格正信号：明确 yes 一律不写，字体/段落格式保持未写、文字不改。
@@ -1473,9 +1487,8 @@ describe('executeOneShotLayoutApply 正式连续正文合并', () => {
     expect(source).toContain('WPSOpenApi');
     expect(source).not.toMatch(/\brequire\s*\(/u);
     expect(source).not.toMatch(/\bimport\s*\(/u);
-    // 注入入口由 Background 按（tablePrefixes, tableScanComplete,
-    // styleSpacingNames）三参调用；参数仍全为有界数据。
-    expect(executeOneShotLayoutApply.length).toBe(3);
+    // 2.1.60 起注入入口不带参数：表格只按当前编辑器判定。
+    expect(executeOneShotLayoutApply.length).toBe(0);
   });
 });
 
@@ -1492,11 +1505,12 @@ function snapshotText(host: GroupHost): Record<string, string> {
 
 // The inspected host's numbering model is read-only here. Formatting still
 // propagates through the same observable queued/public ranges as the baseline.
-async function runInspectedHost(host: GroupHost, prefixes: readonly string[] = [], labels = new Map<number, string>()) {
+/** `tables`: tags of members the native model marks as table paragraphs; `incomplete`: rows it cannot vouch for. */
+async function runInspectedHost(host: GroupHost, tables: readonly string[] = [], labels = new Map<number, string>(), incomplete = false) {
   const logic = {
     collectPapxs: (pos: number, len: number) => host.members.filter(m => m.start < pos + len && m.end > pos)
-      .map(m => ({ pos: m.start, len: m.end - m.start, good: true,
-        prop: labels.has(m.start) ? { list_id: 7, list_level: 0 } : {} })),
+      .map(m => ({ pos: m.start, len: m.end - m.start, good: !incomplete,
+        prop: { ...(labels.has(m.start) ? { list_id: 7, list_level: 0 } : {}), ...(tables.includes(m.tag) ? { nest_level: 1 } : {}) } })),
     specHidden: { getText: (pos: number, len: number) => ({ text: host.members.map(m => m.text).join('').slice(pos, pos + len) }) },
   };
   const doc = { getMainTextLength: () => host.members.at(-1)?.end ?? 0, getDataLogic: () => logic };
@@ -1512,7 +1526,7 @@ async function runInspectedHost(host: GroupHost, prefixes: readonly string[] = [
     'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
   ].map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
   try {
-    const pending = runWith(host.api, prefixes, true);
+    const pending = runWith(host.api);
     await vi.runAllTimersAsync();
     return await pending;
   } finally { build.mockRestore(); vi.useRealTimers(); vi.unstubAllGlobals(); }
@@ -1549,7 +1563,7 @@ describe('common formatting across paragraph roles on inspected hosts', () => {
       labels.set(host.members[1]!.start, '（一）');
     } });
     labels.set(host.members[1]!.start, '一、');
-    expect(await runInspectedHost(host, [], labels)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await runInspectedHost(host, [], labels)).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@7:s' });
     expect(host.events.filter(e => e === 'group:Font.Spacing')).toHaveLength(1);
     expect(host.events.some(e => e.startsWith('member:h1:'))).toBe(false);
   });
@@ -1558,7 +1572,7 @@ describe('common formatting across paragraph roles on inspected hosts', () => {
     const host = createGroupHost({ paragraphs: mixedParagraphs(), onCommonWrite: (current) => {
       current.members[1]!.text = '二、临时修改\r';
     } });
-    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@7:s' });
     expect(host.events.filter(e => e === 'group:Font.Spacing')).toHaveLength(1);
     expect(host.events.some(e => e.startsWith('member:h1:'))).toBe(false);
     expect(host.events.some(e => e.startsWith('member:body'))).toBe(false);
@@ -1575,7 +1589,7 @@ describe('common formatting across paragraph roles on inspected hosts', () => {
   });
   it.each([false, true])('matches every baseline field with delayed queue=%s', async (delayed) => {
     const baseline = createGroupHost({ paragraphs: mixedParagraphs(), delayed });
-    const old = await runHost(baseline, [], true);
+    const old = await runHost(baseline, true);
     const grouped = createGroupHost({ paragraphs: mixedParagraphs(), delayed });
     const result = await runInspectedHost(grouped);
     expect(result).toMatchObject({ ok: true, applied: 6, counts: {
@@ -1588,19 +1602,38 @@ describe('common formatting across paragraph roles on inspected hosts', () => {
     expect(result.ok && result.performance!.settleCalls).toBeLessThan(old.ok ? old.performance!.settleCalls : 0);
   });
 
+  it('merges only when the native rows prove the range is not in a table', async () => {
+    const proven = createGroupHost({ paragraphs: makeBodyDoc(4) });
+    expect(await runInspectedHost(proven)).toMatchObject({ ok: true, applied: 4 });
+    expect(proven.events.some(e => e.startsWith('group:Font.'))).toBe(true);
+    const unproven = createGroupHost({ paragraphs: makeBodyDoc(4) });
+    expect(await runInspectedHost(unproven, [], new Map(), true)).toMatchObject({ ok: true, applied: 4 });
+    expect(unproven.events.some(e => e.startsWith('group:Font.'))).toBe(false);
+    expect(memberState(unproven, 'body1').font.NameFarEast).toBe('仿宋_GB2312');
+  });
+
+  it('does not merge on a public "not in a table" when the native rows cannot decide', async () => {
+    // Audit A-04: the inspected build used to fall back to Information(12)=false as proof.
+    const paragraphs = makeBodyDoc(4).map(p => ({ ...p, inTable: false }));
+    const host = createGroupHost({ paragraphs });
+    expect(await runInspectedHost(host, [], new Map(), true)).toMatchObject({ ok: true, applied: 4 });
+    expect(host.events.some(e => e.startsWith('group:Font.'))).toBe(false);
+    expect(memberState(host, 'body1').font.NameFarEast).toBe('仿宋_GB2312');
+  });
+
   it('keeps table paragraphs unchanged and breaks ranges on both sides', async () => {
     const paragraphs = mixedParagraphs();
     paragraphs.splice(3, 0, { text: '表格内容\r', tag: 'table', inTable: true });
     const host = createGroupHost({ paragraphs });
     const before = snapshotMembers(host)[3];
-    expect(await runInspectedHost(host, ['表格内容'])).toMatchObject({ ok: true, applied: 6 });
+    expect(await runInspectedHost(host, ['table'])).toMatchObject({ ok: true, applied: 6 });
     expect(snapshotMembers(host)[3]).toEqual(before);
     expect(host.events.some(e => e.startsWith('member:table:'))).toBe(false);
   });
 
   it('does not replay after a common field rejects', async () => {
     const host = createGroupHost({ paragraphs: mixedParagraphs(), groupThrowingFields: ['LineSpacing'] });
-    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@7:s' });
     expect(host.events.some(e => e.startsWith('member:'))).toBe(false);
     expect(host.events.filter(e => e === 'group:Font.Spacing')).toHaveLength(1);
   });
@@ -1609,7 +1642,7 @@ describe('common formatting across paragraph roles on inspected hosts', () => {
     const paragraphs = mixedParagraphs();
     paragraphs.splice(2, 0, { text: '二、落实责任\r', tag: 'h1b' });
     const host = createGroupHost({ paragraphs, groupAlignmentThrows: true });
-    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await runInspectedHost(host)).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@8:s' });
     expect(host.events.filter(e => e === 'group:Font.Spacing')).toHaveLength(1);
     expect(host.events.some(e => e.startsWith('member:body'))).toBe(false);
   });

@@ -10,6 +10,7 @@ import type { ValidatedGatewayIssue } from '../gateway/gateway-schema';
 import type { ReviewStatus } from './review-session';
 import type { WriteErrorCode, WriteStatus } from './write-transaction';
 import type { SourceEvidence, ReviewTiming } from './review-diagnostics';
+import type { NumberingChange } from './numbering-context';
 
 /** One schema-valid model issue, shown even if it cannot yet be located for write. */
 export interface PresentedIssue {
@@ -27,6 +28,10 @@ export interface PresentedIssue {
   boundaryReview?: boolean;
   contextRefreshCount?: number;
   sourceEvidence?: SourceEvidence;
+  /** Adds a typed paragraph-start number: the write confirms live that no automatic number is there. */
+  numberingGuard?: true;
+  /** Changes one automatic number (local only; accepted on its own, never in a batch). */
+  numberingChange?: NumberingChange;
 }
 
 /** Write restrictions must not prevent read-only navigation to nonblank text. */
@@ -105,6 +110,8 @@ export interface SidebarReviewState {
   thinkingPreview?: string | null;
   /** True once the model moved from thinking to writing the answer. */
   thinkingAnswerStarted?: boolean;
+  /** performance.now() when the running review started, for the elapsed time shown while waiting. */
+  startedAt?: number | null;
   batch?: {
     total: number;
     completed: number;
@@ -113,9 +120,11 @@ export interface SidebarReviewState {
   } | null;
 }
 
+/** A numbering conversion changes several paragraphs and cannot be restored: accept it on its own. */
 export function batchAcceptCandidates(review: Pick<SidebarReviewState, 'issues' | 'accepted' | 'ignored'>): readonly PresentedIssue[] {
   return review.issues.filter((issue) => !review.accepted.includes(issue.candidateIndex) &&
-    !review.ignored.includes(issue.candidateIndex) && manualReviewReason(issue) === null);
+    !review.ignored.includes(issue.candidateIndex) && manualReviewReason(issue) === null &&
+    issue.numberingChange === undefined);
 }
 
 export const IDLE_SIDEBAR_REVIEW: SidebarReviewState = {
@@ -208,14 +217,29 @@ export function reviewFailureDetailKind(detail: string | null | undefined): stri
   if (detail === undefined || detail === null || detail.length === 0) return null;
   for (const prefix of [
     'watchdog', 'source-read', 'extension-invalidated', 'background-unreachable',
-    'response-too-large', 'response-interrupted', 'response-unavailable',
+    'response-too-large', 'response-interrupted', 'response-unavailable', 'origin-permission',
   ]) {
     if (detail.startsWith(`${prefix};`)) return prefix;
   }
-  if (/\blength\b/u.test(detail)) return 'length';
+  if (
+    /\b(?:max_tokens|max_completion_tokens|max_output_tokens|maxOutputTokens)\b/iu.test(detail) &&
+    /(?:\b(?:range|should\s+be|must\s+be|exceed\w*|too\s+large|above\s+maximum|at\s+most|less\s+than|invalid|limit)\b|<=|\[\s*1\s*,)/iu.test(detail)
+  ) {
+    return 'max-tokens-range';
+  }
+  if (/\bcontext[_ -]?(?:length|window)|prompt\s+is\s+too\s+long|maximum\s+context/iu.test(detail)) {
+    return 'context-length';
+  }
+  if (detail === 'length-cap' || detail === 'length' || detail === 'content-not-json length') return 'length';
+  if (detail === 'content-not-json' || detail.startsWith('content-not-json;')) return 'content-not-json';
   const http = /\bhttp[- ](\d{3})\b/iu.exec(detail);
   return http === null ? 'other' : `http-${http[1]}`;
 }
+
+const ORIGIN_PERMISSION_MESSAGE =
+  '插件没有访问当前模型服务的授权，请点击浏览器工具栏中的 DocReview 图标，打开完整设置后重新连接该模型。';
+const MAX_TOKENS_RANGE_MESSAGE =
+  '当前设置的输出上限超出该模型支持范围，请在设置中调低输出上限后重试。';
 
 /** Plain-language failure text; codes and details are kept for diagnostics only. */
 export function formatReviewFailure(
@@ -235,8 +259,12 @@ export function formatReviewFailure(
       return '接收 AI 结果时连接中断，本次核稿未完成，请稍后重试。';
     case 'response-unavailable':
       return '无法读取 AI 返回的结果，本次核稿未完成，请稍后重试。';
+    case 'max-tokens-range':
+      return MAX_TOKENS_RANGE_MESSAGE;
     case 'length':
       return 'AI 的输出达到长度上限，结果不完整。请在设置中提高输出上限或降低思考档位后重试。';
+    case 'origin-permission':
+      return ORIGIN_PERMISSION_MESSAGE;
     default:
       return describeReviewFailure(failureReason);
   }
@@ -244,7 +272,10 @@ export function formatReviewFailure(
 
 /** Plain-language chat failure; the code is kept for diagnostics only. */
 export function describeChatFailure(code: string, detail?: string): string {
-  if (reviewFailureDetailKind(detail)?.startsWith('response-') === true || reviewFailureDetailKind(detail) === 'length') {
+  const kind = reviewFailureDetailKind(detail);
+  if (kind === 'origin-permission') return ORIGIN_PERMISSION_MESSAGE;
+  if (kind === 'max-tokens-range') return MAX_TOKENS_RANGE_MESSAGE;
+  if (kind?.startsWith('response-') === true || kind === 'length') {
     return '接收 AI 回复时出错，内容可能不完整，请稍后重试。';
   }
   switch (code) {
@@ -269,15 +300,27 @@ export function describeStale(): string {
   return '公文内容已变化，这次核稿结果已失效，请重新核稿。';
 }
 
+/**
+ * Whether the read text has anything besides blank lines and table-cell marks.
+ * 空公文读到的只是一个段落标记，此前显示“共 1 字”、可以核稿和套用（2026-11-06 S8a 实测）。
+ */
+export function hasBodyText(text: string | null | undefined): boolean {
+  return typeof text === 'string' && text.replaceAll('\u0007', '').trim().length > 0;
+}
+
 export function describeIdleBlock(
   keyPresent: boolean,
   textLength: number | null,
   maxTextLength: number,
+  hasBody = true,
 ): string | null {
   if (!keyPresent) return '尚未配置模型，请点击浏览器工具栏中的 DocReview 图标进行设置。';
   if (textLength === null || textLength === 0) return '没有读取到正文，无法核稿。';
+  if (!hasBody) return '公文没有正文，无法核稿。';
   if (textLength > maxTextLength) {
-    return `正文超过 ${maxTextLength} 字，暂不支持核稿。`;
+    // 按含换行、表格分隔在内的字符计，可能多于 WPS 状态栏的字数（2026-11-05 实测：
+    // 约 2 万字的公文被拒，用户无从对照），所以写明实际字符数与口径。
+    return `正文共 ${textLength} 个字符（含换行），超过单次核稿上限 ${maxTextLength} 个字符，暂不支持核稿。`;
   }
   return null;
 }
@@ -285,6 +328,21 @@ export function describeIdleBlock(
 /** Maps the reducer status to the sidebar status (failed carries a message). */
 export function toSidebarStatus(status: ReviewStatus): SidebarReviewStatus {
   return status;
+}
+
+/**
+ * A reminder to verify: the model quoted text but gave no replacement. Shown
+ * and counted apart from the suggestions (2026-11-04 用户同意).
+ */
+export function isVerificationReminder(issue: { originalText: string; suggestedText: string; members?: unknown }): boolean {
+  return issue.members === undefined && issue.originalText === issue.suggestedText;
+}
+
+/** Pending cards in on-screen order: suggestions first, then reminders. */
+export function orderPendingIssues<T extends { originalText: string; suggestedText: string; members?: unknown }>(
+  issues: readonly T[],
+): readonly T[] {
+  return [...issues.filter(issue => !isVerificationReminder(issue)), ...issues.filter(isVerificationReminder)];
 }
 
 /** Issues still shown as full pending cards. Ignored items stay listed, collapsed. */
@@ -447,4 +505,33 @@ export function describeBoundaryReason(reason: string | null | undefined): strin
 /** Plain-language write failure; the code stays in the copied diagnostics. */
 export function formatWriteFailure(errorCode: WriteErrorCode | null): string {
   return describeWriteError(errorCode);
+}
+
+/** Why an automatic-number change has to be made by hand, in plain language (2.1.59). */
+export function describeNumberingRefusal(reason: string | null | undefined): string {
+  switch (reason) {
+    case 'unverified-editor':
+      return '当前编辑器版本无法确认自动编号，请在 WPS 中手动修改这处编号。';
+    case 'not-editable':
+      return '公文当前不能编辑（只读、受保护，或光标在页眉、文本框等位置），请在 WPS 中手动修改这处编号。';
+    case 'view':
+      return '当前的修订显示方式下无法确认修改结果，请切换到最终状态显示后重试，或手动修改。';
+    case 'state-changed':
+      return '公文或编号已变化，请重新核稿后再修改编号。';
+    case 'table':
+      return '这组编号在表格中，自动修改可能破坏表格，请在 WPS 中手动修改。';
+    case 'objects':
+      return '这组编号所在段落含有域、控件等特殊内容，请在 WPS 中手动修改。';
+    case 'follow':
+      return '这组编号后面的分隔方式无法识别，转为文字编号后排版会变化，请在 WPS 中手动修改。';
+    case 'level-format':
+      return '这组编号带有缩进以外的段落格式，转为文字编号后排版会变化，请在 WPS 中手动修改。';
+    case 'size':
+      return '这组编号之后的段落过多，请在 WPS 中手动修改。';
+    case 'no-wps-api':
+    case 'target-ambiguous':
+      return '无法连接公文编辑器，请刷新页面后重试。';
+    default:
+      return '这处编号无法自动修改，请在 WPS 中手动修改。';
+  }
 }

@@ -36,6 +36,16 @@ describe('expandToUniqueSlice', () => {
     expect(text.slice(expanded!.start, expanded!.end)).toContain('ZW-ZN-BF-');
     expect(text.split(text.slice(expanded!.start, expanded!.end))).toHaveLength(2);
   });
+
+  it('keeps UTF-16 surrogate pairs indivisible and does not cross table markers', () => {
+    const text = '甲😀ABC；乙😁ABC';
+    const start = text.indexOf('ABC');
+    const expanded = expandToUniqueSlice(text, start, start + 3);
+    expect(expanded).not.toBeNull();
+    expect(text.slice(expanded!.start, expanded!.end).isWellFormed()).toBe(true);
+    const tableText = '甲\u0007ABC\u0007乙\u0007ABC\u0007丙';
+    expect(expandToUniqueSlice(tableText, tableText.indexOf('ABC'), tableText.indexOf('ABC') + 3)).toBeNull();
+  });
 });
 
 describe('locatePreferredUnique', () => {

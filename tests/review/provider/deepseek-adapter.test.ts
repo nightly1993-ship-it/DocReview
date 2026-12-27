@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { describeChatFailure, formatReviewFailure, reviewFailureDetailKind } from '../../../src/review/core/review-ui';
 import { BodyTooLargeError, createRedirectLockedPostJson } from '../../../src/review/auth/redirect-locked-fetch';
 
 import type { RequestId } from '../../../src/domain/review';
@@ -162,6 +163,14 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(result)).not.toContain(KEY);
     expect(JSON.stringify(result)).not.toContain('private');
+  });
+
+  it('reports a truncated chat answer as length-cap, not empty-content (audit A-09)', async () => {
+    const fake = createFakeGatewayTransport({ handler: () => ({ status: 200,
+      bodyText: JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: '半句' } }] }) }) });
+    const reviewer = createDeepSeekReviewer({ transport: fake.transport, getCredentialContext: ctx() });
+    expect(await reviewer.chat([{ role: 'user', content: '合成问题' }]))
+      .toEqual({ ok: false, error: 'bad-model-output', detail: 'length-cap' });
   });
 
   it('reports a local receive cap as output failure in both review and chat', async () => {
@@ -377,6 +386,18 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     expect(await broken.review(request())).toEqual({ ok: false, error: 'transport-failed' });
   });
 
+  it('tells a missing site access apart from a network failure', async () => {
+    // 2026-11-04 实测：扩展重新加载后火山方舟的访问授权丢失，侧栏却提示检查网络。
+    const denied = createFakeGatewayTransport({ handler: () => { throw new Error('origin-permission-missing'); } });
+    const reviewer = createDeepSeekReviewer({ transport: denied.transport, getCredentialContext: ctx() });
+    const failed = { ok: false, error: 'transport-failed', detail: 'origin-permission;' };
+    expect(await reviewer.review(request())).toEqual(failed);
+    expect(await reviewer.chat([{ role: 'user', content: '合成问题' }])).toEqual(failed);
+    expect(formatReviewFailure('transport-failed', failed.detail)).toContain('重新连接该模型');
+    expect(describeChatFailure('transport-failed', failed.detail)).toContain('重新连接该模型');
+    expect(reviewFailureDetailKind(failed.detail)).toBe('origin-permission');
+  });
+
   it('returns plain assistant text for a discussion chat', async () => {
     const fake = createFakeGatewayTransport({
       responses: [{ status: 200, bodyText: JSON.stringify({ choices: [{ message: { content: '建议保留原句。' } }] }) }],
@@ -560,7 +581,11 @@ describe('API key header styles', () => {
         `data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}`,
       );
     }
-    lines.push('data: [DONE]', '');
+    lines.push(
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      '',
+    );
     const fake = createFakeGatewayTransport({
       responses: [{ status: 200, bodyText: lines.join('\n') }],
     });
@@ -630,9 +655,37 @@ describe('API key header styles', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.error).toBe('bad-model-output');
-      expect(result.detail).toBe(`content-not-json; chars=${String(bad.length)}`);
+      expect(result.detail).toBe(`content-not-json; chars=${String(bad.length)}; shape=json-syntax`);
       expect(result.detail).not.toContain(bad);
     }
+  });
+
+  it('reports non-streaming content shape diagnostics without leaking model output', async () => {
+    const ark = getProviderPreset('preset-ark-coding-plan');
+    if (ark === undefined) throw new Error('missing ark coding plan');
+    const bad = '审阅完成，全文通顺，未见明显错漏。';
+    const fake = createFakeGatewayTransport({
+      responses: [
+        {
+          status: 200,
+          bodyText: JSON.stringify({
+            id: 'chatcmpl-1',
+            model: 'deepseek-v4-1-flash-261017',
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: bad } }],
+          }),
+        },
+      ],
+    });
+    const reviewer = createDeepSeekReviewer({
+      transport: fake.transport,
+      getCredentialContext: ctx(ark.profile),
+    });
+    const result = await reviewer.review(request());
+    expect(result).toEqual({
+      ok: false,
+      error: 'bad-model-output',
+      detail: `content-not-json; chars=${String(bad.length)}; shape=prose`,
+    });
   });
 
   it('reports length-cap when the output budget starves the answer', async () => {
@@ -720,5 +773,117 @@ describe('API key header styles', () => {
       expect(text.length).toBeLessThanOrEqual(2000);
       expect(text).toBe(longReasoning.slice(-text.length));
     }
+  });
+
+  it('W12: latches abnormal finish_reason even when followed by stop and valid JSON', async () => {
+    const glm = getProviderPreset('preset-glm-coding-plan');
+    if (glm === undefined) throw new Error('missing glm coding plan');
+    const validJson = modelContent([]);
+
+    for (const [firstFinish, secondFinish, expectedDetail, expectedUsageFinish] of [
+      ['length', 'stop', 'length-cap', 'length'],
+      ['content_filter', 'stop', 'completion-incomplete', 'filtered'],
+      ['stop', 'length', 'length-cap', 'length'],
+      ['stop', 'stop', 'completion-incomplete', 'unknown'],
+    ] as const) {
+      const sse = [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: validJson }, finish_reason: firstFinish }] })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: secondFinish }] })}`,
+        'data: [DONE]',
+        '',
+      ].join('\n');
+      const fake = createFakeGatewayTransport({ responses: [{ status: 200, bodyText: sse }] });
+      const onUsage = vi.fn();
+      const reviewer = createDeepSeekReviewer({
+        transport: fake.transport,
+        getCredentialContext: ctx(glm.profile),
+      });
+      const reviewRes = await reviewer.review(request(), { onUsage });
+      expect(reviewRes).toEqual({ ok: false, error: 'bad-model-output', detail: expectedDetail });
+      expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ finish: expectedUsageFinish }));
+
+      const fakeChat = createFakeGatewayTransport({ responses: [{ status: 200, bodyText: sse }] });
+      const chatReviewer = createDeepSeekReviewer({
+        transport: fakeChat.transport,
+        getCredentialContext: ctx(glm.profile),
+      });
+      const chatRes = await chatReviewer.chat([{ role: 'user', content: '测试' }]);
+      expect(chatRes).toEqual({ ok: false, error: 'bad-model-output', detail: expectedDetail });
+    }
+  });
+
+  it('W12: accepts trailing usage-only frames after stop, and rejects extra answer content after stop or [DONE]', async () => {
+    const glm = getProviderPreset('preset-glm-coding-plan');
+    if (glm === undefined) throw new Error('missing glm coding plan');
+    const validJson = modelContent([]);
+
+    // Valid trailing usage frame (choices: []) after finish_reason: stop -> succeeds with usage preserved.
+    const validWithUsage = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: validJson } }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const onUsage = vi.fn();
+    const okReviewer = createDeepSeekReviewer({
+      transport: createFakeGatewayTransport({ responses: [{ status: 200, bodyText: validWithUsage }] }).transport,
+      getCredentialContext: ctx(glm.profile),
+    });
+    const okResult = await okReviewer.review(request(), { onUsage });
+    expect(okResult.ok).toBe(true);
+    expect(onUsage).toHaveBeenLastCalledWith(expect.objectContaining({ finish: 'stop', inputTokens: 10, outputTokens: 5 }));
+
+    // Extra answer delta after finish_reason: stop -> rejected.
+    const extraAfterStop = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: validJson }, finish_reason: 'stop' }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: ' ' } }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const extraReviewer = createDeepSeekReviewer({
+      transport: createFakeGatewayTransport({ responses: [{ status: 200, bodyText: extraAfterStop }] }).transport,
+      getCredentialContext: ctx(glm.profile),
+    });
+    expect(await extraReviewer.review(request())).toEqual({ ok: false, error: 'bad-model-output', detail: 'no-choices' });
+
+    // Frame arriving after [DONE] -> rejected.
+    const afterDone = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: validJson }, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 1 } })}`,
+      '',
+    ].join('\n');
+    const afterDoneReviewer = createDeepSeekReviewer({
+      transport: createFakeGatewayTransport({ responses: [{ status: 200, bodyText: afterDone }] }).transport,
+      getCredentialContext: ctx(glm.profile),
+    });
+    expect(await afterDoneReviewer.review(request())).toEqual({ ok: false, error: 'bad-model-output', detail: 'no-choices' });
+  });
+
+  it('A-10: requires finish_reason stop on built-in streams while preserving legacy compat.stream profiles', async () => {
+    const glm = getProviderPreset('preset-glm-coding-plan');
+    const custom = getProviderPreset('preset-custom-openai');
+    if (glm === undefined || custom === undefined) throw new Error('missing presets');
+    const validJson = '{"schemaVersion":1,"issues":[]}';
+    const bareDone = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: validJson } }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const strictReviewer = createDeepSeekReviewer({
+      transport: createFakeGatewayTransport({ responses: Array.from({ length: 2 }, () => ({ status: 200, bodyText: bareDone })) }).transport,
+      getCredentialContext: ctx(glm.profile),
+    });
+    expect(await strictReviewer.review(request())).toEqual({ ok: false, error: 'bad-model-output', detail: 'no-choices' });
+
+    expect((await strictReviewer.chat([{ role: 'user', content: '合成问题' }])).ok).toBe(false);
+    const compatProfile = { ...custom.profile, baseUrl: 'https://compat.example.invalid/v1', compat: { stream: true } };
+    const compatReviewer = createDeepSeekReviewer({
+      transport: createFakeGatewayTransport({ responses: Array.from({ length: 2 }, () => ({ status: 200, bodyText: bareDone })) }).transport,
+      getCredentialContext: ctx(compatProfile),
+    });
+    expect((await compatReviewer.review(request())).ok).toBe(true);
+    expect((await compatReviewer.chat([{ role: 'user', content: '合成问题' }])).ok).toBe(true);
   });
 });

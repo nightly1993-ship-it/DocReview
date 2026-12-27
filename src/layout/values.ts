@@ -51,6 +51,9 @@ export interface ParagraphMetrics {
   alignment?: number;
   spaceBefore?: number;
   spaceAfter?: number;
+  /** Local DOCX evidence; unknown on/off values never authorize a zero gap. */
+  spaceBeforeAuto?: boolean | 'unknown';
+  spaceAfterAuto?: boolean | 'unknown';
   /** Widow/orphan control: boolean (WPS) or numeric 0/1. */
   widowControl?: boolean | number;
   /** Bounded machine-only probe state; never contains paragraph text. */

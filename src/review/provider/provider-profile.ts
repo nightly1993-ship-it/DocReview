@@ -55,6 +55,8 @@ export type ThinkingFormat =
   | 'deepseek'
   | 'openai'
   | 'openrouter'
+  | 'claude-proxy'
+  | 'bailian'
   | 'glm'
   | 'anthropic-adaptive'
   | 'anthropic'
@@ -65,6 +67,8 @@ export const THINKING_FORMATS: readonly ThinkingFormat[] = [
   'deepseek',
   'openai',
   'openrouter',
+  'claude-proxy',
+  'bailian',
   'glm',
   'anthropic',
   'anthropic-adaptive',
@@ -155,6 +159,47 @@ export function originPatternFromUrl(raw: string): string | null {
   }
 }
 
+function isValidClaudeLocalBoundary(input: {
+  id: string;
+  baseUrl: string;
+  api: string;
+  authDriver: string;
+  apiKeyStyle: string;
+}): boolean {
+  if (input.id !== 'preset-claude-local') return true;
+  try {
+    const host = new URL(input.baseUrl).hostname;
+    return (
+      (host === '127.0.0.1' || host === '[::1]' || host === 'localhost') &&
+      input.api === 'openai-completions' &&
+      input.authDriver === 'api-key' &&
+      input.apiKeyStyle === 'bearer'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isSameOriginChatPath(baseUrl: string, chatPath: string, model: string): boolean {
+  if (
+    !chatPath.startsWith('/') ||
+    chatPath.startsWith('//') ||
+    chatPath.includes('?') ||
+    chatPath.includes('#')
+  ) {
+    return false;
+  }
+  try {
+    const base = new URL(baseUrl);
+    const resolved = new URL(
+      `${baseUrl}${chatPath}`.replace('{model}', encodeURIComponent(model || 'm')),
+    );
+    return resolved.origin === base.origin && resolved.username === '' && resolved.password === '';
+  } catch {
+    return false;
+  }
+}
+
 function inSet<T extends string>(value: unknown, set: readonly T[]): value is T {
   return typeof value === 'string' && (set as readonly string[]).includes(value);
 }
@@ -189,8 +234,11 @@ export function validateProviderDraft(
   if (originPatternFromUrl(baseUrl) === null) {
     return { ok: false, error: '接口地址必须以 http:// 或 https:// 开头。' };
   }
-  if (!chatPath.startsWith('/') && !chatPath.includes('{model}')) {
-    return { ok: false, error: '接口路径必须以 / 开头，或包含 {model} 占位。' };
+  if (!isValidClaudeLocalBoundary({ id, baseUrl, api, authDriver, apiKeyStyle })) {
+    return { ok: false, error: 'Claude 订阅代理须使用本机地址、OpenAI Chat Completions 协议和 Bearer 访问密钥。' };
+  }
+  if (!isSameOriginChatPath(baseUrl, chatPath, model)) {
+    return { ok: false, error: '接口路径必须以单个 / 开头，且不能改变接口地址的域名。' };
   }
   if (model.length === 0 || model.length > 128) {
     return { ok: false, error: '请填写模型 ID。' };
@@ -368,9 +416,13 @@ export function parseStoredProfile(value: unknown): ProviderProfile | null {
     return null;
   }
   if (
-    typeof record.chatPath !== 'string' ||
-    record.chatPath.length === 0 ||
-    (!record.chatPath.startsWith('/') && !record.chatPath.includes('{model}'))
+    !isValidClaudeLocalBoundary({
+      id: record.id,
+      baseUrl: record.baseUrl,
+      api: record.api,
+      authDriver: record.authDriver,
+      apiKeyStyle: record.apiKeyStyle,
+    })
   ) {
     return null;
   }
@@ -378,6 +430,13 @@ export function parseStoredProfile(value: unknown): ProviderProfile | null {
     typeof record.model !== 'string' ||
     record.model.trim().length === 0 ||
     record.model.length > 128
+  ) {
+    return null;
+  }
+  if (
+    typeof record.chatPath !== 'string' ||
+    record.chatPath.length === 0 ||
+    !isSameOriginChatPath(record.baseUrl, record.chatPath, record.model.trim())
   ) {
     return null;
   }

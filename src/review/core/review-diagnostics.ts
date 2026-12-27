@@ -16,9 +16,16 @@ export interface SourceEvidence {
 export function observeSource(text: string, original: string): SourceObservation {
   const positions = findPreferredOccurrences(text, original);
   const start = positions.length === 1 ? positions[0]! : null;
+  let line: number | null = null;
+  if (start !== null) {
+    line = 1;
+    for (let i = 0; i < start; i += 1) {
+      if (text.charCodeAt(i) === 10) line += 1;
+    }
+  }
   return {
     matches: positions.length, chars: text.length,
-    line: start === null ? null : text.slice(0, start).split('\n').length,
+    line,
     tail: start === null ? null : text.length - start - original.length,
   };
 }

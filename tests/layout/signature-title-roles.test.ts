@@ -2,12 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
 import { executeOneShotLiveLayoutRead } from '../../src/wps/one-shot-live-layout-read';
-import {
-  documentRoles, isDateLine, isSignatureCandidate, isTitleContinuation, lineWidth, signatureRightIndent,
-} from '../../src/layout/classify';
-import { buildLayoutReport, mergeDocxParagraphMetrics } from '../../src/layout/report';
+import { buildLayoutReport } from '../../src/layout/report';
 import { buildLayoutView } from '../../src/ui/layout-view';
-import type { ParagraphMetrics } from '../../src/layout/values';
 
 const buildFiles = [
   'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
@@ -26,33 +22,13 @@ const NOTICE = [
   '特此通知。\r', '\r', '某某有限公司\r', '某某集团办公室\r', '2026年10月3日\r', '（联系人：张三，电话：12345678）\r',
 ];
 
-describe('role rules shared by check and apply', () => {
-  it('recognizes only standalone dates, plain signature lines and title continuations', () => {
-    expect(isDateLine('2026年10月3日')).toBe(true);
-    expect(isDateLine('二〇二六年十月三日')).toBe(true);
-    expect(isDateLine('定于2026年10月3日召开')).toBe(false);
-    expect(isSignatureCandidate('某某有限公司')).toBe(true);
-    expect(isSignatureCandidate('特此通知')).toBe(false);
-    expect(isSignatureCandidate('现将有关事项通知如下。')).toBe(false);
-    expect(isTitleContinuation('关于进一步加强公文格式管理工作的', '通知')).toBe(true);
-    expect(isTitleContinuation('关于印发工作方案的通知', '（征求意见稿）')).toBe(false);
-    expect(isTitleContinuation('在全体会议上的讲话', '张三')).toBe(false);
-  });
+// A monthly report whose title wraps before “……信息月报” (OA 实测, 2026-11-11).
+const REPORT = ['某某园区投资有限公司\r', '2026年10月信息月报\r', '\r', '各股东单位：\r', '本月工作情况如下。\r'];
 
-  it('centers a signature on the date, which sits 4 characters from the right', () => {
-    expect(lineWidth('2026年10月3日')).toBe(6.5);
-    expect(signatureRightIndent('某某有限公司', '2026年10月3日')).toBe(4.25);
-    expect(signatureRightIndent('某某集团办公室', '2026年10月3日')).toBe(3.75);
-    expect(signatureRightIndent('某某省某某市某某区某某街道某某社区居民委员会', '2026年10月3日')).toBe(0);
-  });
-
-  it('assigns saved-document roles from complete lines only', () => {
-    const texts = NOTICE.map(text => text.replace('\r', ''));
-    const kinds = texts.map((text, index) => text === '' ? undefined : index === 0 ? 'title' as const : 'body' as const);
-    const roles = documentRoles(texts.map(prefix => ({ prefix })), kinds);
-    expect(Object.fromEntries(roles)).toEqual({ 0: 'title', 1: 'title', 3: 'recipient', 7: 'signature', 8: 'signature', 9: 'date', 10: 'note' });
-  });
-});
+const TITLE_CASES = [
+  { ending: '月报', texts: REPORT },
+  { ending: '议题', texts: ['某某有限公司董事会\r', '年度预算审议议题\r', '\r', '各位董事：\r', '现将有关事项说明如下。\r'] },
+];
 
 interface Command {
   name: string;
@@ -129,7 +105,7 @@ function applyHost(texts: string[], native = true) {
 describe('apply: multi-line titles and the signature block', () => {
   it('formats every title line as the document title', async () => {
     const host = applyHost(NOTICE, false);
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     for (const index of [0, 1]) {
       expect(host.ranges[index]!.Font).toMatchObject({ NameFarEast: '方正小标宋简体', Size: 22 });
       expect(host.alignment(index)).toBe(2);
@@ -137,9 +113,20 @@ describe('apply: multi-line titles and the signature block', () => {
     expect(host.ranges[3]!.Font.NameFarEast).toBe('仿宋_GB2312');
   });
 
+  it.each(TITLE_CASES)('formats a second line ending in $ending as a title', async ({ texts }) => {
+    const host = applyHost(texts, false);
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
+    for (const index of [0, 1]) {
+      expect(host.ranges[index]!.Font).toMatchObject({ NameFarEast: '方正小标宋简体', Size: 22 });
+      expect(host.alignment(index)).toBe(2);
+    }
+    // 主送机关：两端对齐（SetAlignment 4，用户 2026-12-02 决定）。
+    expect(host.alignment(3)).toBe(4);
+  });
+
   it('right-aligns the date 4 characters in and centers each signature line on it', async () => {
     const host = applyHost(NOTICE);
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     expect(host.rightIndentCalls()).toEqual([
       [7, 4.25, 4, NOTICE[7]!.length], [8, 3.75, 4, NOTICE[8]!.length], [9, 4, 4, NOTICE[9]!.length],
     ]);
@@ -148,8 +135,8 @@ describe('apply: multi-line titles and the signature block', () => {
       expect(host.alignment(index)).toBe(3);
       expect(host.ranges[index]!.ParagraphFormat.CharacterUnitFirstLineIndent).toBe(0);
     }
-    // 联系人: left aligned, 2 characters in. 特此通知 stays in the body group.
-    expect(host.alignment(10)).toBe(1);
+    // 联系人: justify aligned, 2 characters in. 特此通知 stays in the body group.
+    expect(host.alignment(10)).toBe(4);
     expect(host.ranges[10]!.ParagraphFormat.CharacterUnitFirstLineIndent).toBe(2);
     expect(host.ranges.map(r => r.Text)).toEqual(NOTICE);
   });
@@ -157,20 +144,23 @@ describe('apply: multi-line titles and the signature block', () => {
   it('keeps closing phrases, dated sentences and a third line above the date out of the signature', async () => {
     const texts = ['关于做好有关工作的通知\r', '定于2026年10月3日召开\r', '特此通知\r', '某某公司\r', '某某集团\r', '某某办公室\r', '2026年10月3日\r'];
     const native = applyHost(texts);
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     expect(native.rightIndentCalls().map(([index]) => index)).toEqual([4, 5, 6]);
     vi.restoreAllMocks(); vi.unstubAllGlobals();
     // Without native commands the roles are still recognized; alignment shows them.
     const plain = applyHost(texts, false);
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
-    // Body lines are written together as one group; only the signature block is right-aligned.
-    expect([1, 2, 3].map(index => plain.alignment(index))).toEqual([undefined, undefined, undefined]);
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
+    // Nothing on an unverified editor proves "not in a table", so body lines
+    // are written one by one; only the signature block is right-aligned.
+    const body = [1, 2, 3].map(index => plain.alignment(index));
+    expect(new Set(body).size).toBe(1);
+    expect(body[0]).not.toBe(3);
     expect([4, 5, 6].map(index => plain.alignment(index))).toEqual([3, 3, 3]);
   });
 
   it('does not send the native right-indent command on an unverified editor', async () => {
     const host = applyHost(NOTICE, false);
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     expect(host.executor.exec).not.toHaveBeenCalled();
     expect(host.alignment(9)).toBe(3);
     expect(host.ranges[9]!.ParagraphFormat.CharacterUnitFirstLineIndent).toBe(0);
@@ -179,7 +169,7 @@ describe('apply: multi-line titles and the signature block', () => {
   it('stops without replay when the editor refuses the right indent', async () => {
     const host = applyHost(NOTICE);
     host.executor.exec.mockImplementation((command: Command) => command.param.opType === 103 ? false : host.write(command));
-    expect(await executeOneShotLayoutApply([], true)).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(await executeOneShotLayoutApply()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'paragraph@8:s' });
     expect(host.executor.exec.mock.calls.filter(([c]) => c.param.opType === 103)).toHaveLength(1);
   });
 
@@ -189,14 +179,14 @@ describe('apply: multi-line titles and the signature block', () => {
     const injected = runInNewContext(`(${executeOneShotLayoutApply.toString()})`, {
       WPSOpenApi: globals.WPSOpenApi, APP: globals.APP, performance: globals.performance, URL, setTimeout, clearTimeout, Promise,
     }) as typeof executeOneShotLayoutApply;
-    expect(await injected([], true)).toMatchObject({ ok: true });
+    expect(await injected()).toMatchObject({ ok: true });
     expect(host.rightIndentCalls().map(([index, value]) => [index, value])).toEqual([[7, 4.25], [8, 3.75], [9, 4]]);
   });
 
   it('skips a model-confirmed right indent', async () => {
     const host = applyHost(NOTICE);
     host.rows[9]!.prop.right_indent_chars = 400;
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     expect(host.rightIndentCalls().map(([index]) => index)).toEqual([7, 8]);
   });
 });
@@ -243,22 +233,23 @@ const liveDetail = async (id: string, paragraph: number) =>
 describe('live check: roles of the signature block', () => {
   it('expects the right indent and alignment set by the apply path', async () => {
     const { ps } = liveHost(NOTICE);
-    Object.assign(ps[3]!.prop, { horizontal_align_mode: 1, first_line_indent_chars: 0, first_line_indent_abs: 0 });
+    Object.assign(ps[3]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 0, first_line_indent_abs: 0 });
     for (const [index, right] of [[7, 425], [8, 375], [9, 400]] as const) {
       Object.assign(ps[index]!.prop, { horizontal_align_mode: 3, first_line_indent_chars: 0, first_line_indent_abs: 0, right_indent_chars: right });
     }
-    Object.assign(ps[10]!.prop, { horizontal_align_mode: 1 });
+    Object.assign(ps[10]!.prop, { horizontal_align_mode: 4 });
     const live = await executeOneShotLiveLayoutRead();
     for (const id of ['live-indent', 'live-alignment']) expect(live.items.find(i => i.id === id)?.status).toBe('match');
-    expect(await liveDetail('indent', 8)).toMatchObject({ observed: '首行0字，右4.25字', expected: '首行0字，右空4.25字（以成文日期为准居中）' });
+    expect(await liveDetail('indent', 8)).toMatchObject({ observed: '首行0字，右4.25字', expected: '首行0字，右空4.25字（以成文日期为准居中），行首行尾无空格' });
   });
 
   it('flags a signature still pushed into place with a first-line indent', async () => {
     const { ps } = liveHost(NOTICE);
-    Object.assign(ps[3]!.prop, { horizontal_align_mode: 1, first_line_indent_chars: 0, first_line_indent_abs: 0 });
+    Object.assign(ps[3]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 0, first_line_indent_abs: 0 });
     Object.assign(ps[7]!.prop, { horizontal_align_mode: 3, first_line_indent_chars: 1900, first_line_indent_abs: 6080 });
+    Object.assign(ps[10]!.prop, { horizontal_align_mode: 1 });
     expect(await liveDetail('indent', 8)).toMatchObject({ status: 'mismatch' });
-    expect(await liveDetail('alignment', 11)).toMatchObject({ status: 'mismatch', expected: '左对齐' });
+    expect(await liveDetail('alignment', 11)).toMatchObject({ status: 'mismatch', expected: '两端对齐' });
   });
 
   it('works when serialized into a fresh MAIN world', async () => {
@@ -275,7 +266,7 @@ describe('live check: roles of the signature block', () => {
   it('reports the blank lines before and inside the signature block', async () => {
     liveHost(NOTICE);
     const live = await executeOneShotLiveLayoutRead();
-    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({ status: 'mismatch', observed: '正文后空1行；落款内空0行' });
+    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({ status: 'mismatch', observed: '正文后空1行；落款内空0行；结束语前空0行' });
     const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
     expect(view.problems.find(item => item.label === '落款空行')?.problem).toBe('落款单位与正文之间空 1 行（应为 3 行）');
   });
@@ -284,7 +275,108 @@ describe('live check: roles of the signature block', () => {
     const texts = [...NOTICE.slice(0, 6), '\r', '\r', '\r', ...NOTICE.slice(7)];
     liveHost(texts);
     const live = await executeOneShotLiveLayoutRead();
-    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({ status: 'match', observed: '正文后空3行；落款内空0行' });
+    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({ status: 'match', observed: '正文后空3行；落款内空0行；结束语前空0行' });
+  });
+
+  it('W05: distinguishes unreadable numbering from a confirmed automatic list', async () => {
+    const { ps } = liveHost(NOTICE);
+    Object.defineProperty(ps[6]!.prop, 'hasAutoNum', { get() { throw new Error('unavailable'); } });
+    const live = await executeOneShotLiveLayoutRead();
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    expect(view.uncertain.find(item => item.label === '落款空行')?.problem).toContain('无法确认落款区域空段的编号状态');
+  });
+
+  it('W05: flags a numbered blank inside the signature block as unchecked instead of an ordinary blank', async () => {
+    const texts = [...NOTICE.slice(0, 6), '\r', '\r', '\r', '某某有限公司\r', '\r', '2026年10月3日\r'];
+    const { ps } = liveHost(texts);
+    Object.assign(ps[10]!.prop, { list_id: 7, list_level: 0 });
+    const live = await executeOneShotLiveLayoutRead();
+    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({
+      status: 'unchecked',
+      observed: '正文后空3行；落款内空0行；结束语前空0行；含自动编号空段1行',
+    });
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    expect(view.uncertain.find(item => item.label === '落款空行')).toMatchObject({
+      status: 'unchecked',
+      problem: '落款区域存在带自动编号的空段，需在 WPS 中手动核对',
+    });
+  });
+
+  it('reports blank and whitespace-only paragraphs above the document title (2.1.63)', async () => {
+    liveHost(['\r', ' \u3000\r', ...NOTICE]);
+    const live = await executeOneShotLiveLayoutRead();
+    expect(live.items.find(i => i.id === 'live-title-spacing')).toMatchObject({ status: 'mismatch', observed: '标题前空2行' });
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    expect(view.problems.find(item => item.label === '标题上方空行')).toMatchObject({
+      problem: '标题上方空 2 行（应无空行）', expected: '标题上方不空行' });
+  });
+
+  it('accepts a title on the first line and skips a document that starts with a heading', async () => {
+    liveHost(NOTICE);
+    expect((await executeOneShotLiveLayoutRead()).items.find(i => i.id === 'live-title-spacing'))
+      .toMatchObject({ status: 'match', observed: '标题前空0行' });
+    vi.restoreAllMocks(); vi.unstubAllGlobals();
+    liveHost(['\r', '一、工作情况\r', ...NOTICE.slice(4)]);
+    expect((await executeOneShotLiveLayoutRead()).items.find(i => i.id === 'live-title-spacing')).toBeUndefined();
+  });
+
+  it.each([0, 1, 2, 5, 10])('checks %i space-only paragraphs between a split title and recipient', async count => {
+    liveHost(['关于审议\r', '年度预算议题\r', ...Array<string>(count).fill(' \r'), '公司领导：\r', '正文。\r']);
+    const live = await executeOneShotLiveLayoutRead();
+    expect(live.items.find(i => i.id === 'live-title-gap')).toMatchObject({
+      status: count === 1 ? 'match' : 'mismatch', observed: '标题后空' + count + '行',
+    });
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    const gap = view.problems.find(i => i.key === 'live-title-gap');
+    expect(gap?.problem).toBe(count === 1 ? undefined : '标题与抬头之间空 ' + count + ' 行（应为 1 行）');
+  });
+
+  it('checks the visible title after a fully deleted table but does not cross a visible table', async () => {
+    const { ps, cs } = liveHost(['旧表格\r', '关于年度预算的议题\r', ' \r', ' \r', '公司领导：\r']);
+    Object.assign(ps[0]!.prop, { nest_level: 1, para_type: 1 });
+    cs[0]!.prop.hidden = true;
+    expect((await executeOneShotLiveLayoutRead()).items.find(i => i.id === 'live-title-gap'))
+      .toMatchObject({ status: 'mismatch', observed: '标题后空2行' });
+    cs[0]!.prop.hidden = false;
+    expect((await executeOneShotLiveLayoutRead()).items.find(i => i.id === 'live-title-gap')).toBeUndefined();
+  });
+
+  it('does not count a numbered paragraph as a title gap', async () => {
+    const { ps } = liveHost(['预算议题\r', '\r', '\r', '公司领导：\r']);
+    ps[1]!.prop.list_id = 7;
+    expect((await executeOneShotLiveLayoutRead()).items.find(i => i.id === 'live-title-gap')).toBeUndefined();
+  });
+
+  it('reports blank lines between the body and the closing phrase', async () => {
+    const texts = [...NOTICE.slice(0, 5), '\r', ' \r', '特此通知。\r', '\r', '\r', '\r', ...NOTICE.slice(7)];
+    liveHost(texts);
+    const live = await executeOneShotLiveLayoutRead();
+    expect(live.items.find(i => i.id === 'live-signature-spacing')).toMatchObject({ status: 'mismatch', observed: '正文后空3行；落款内空0行；结束语前空2行' });
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    expect(view.problems.find(item => item.label === '落款空行')).toMatchObject({
+      problem: '结束语与正文之间空 2 行（应紧接正文）',
+      expected: '结束语紧接正文；落款单位与正文之间空 3 行；落款单位、成文日期、联系人之间不空行',
+    });
+  });
+
+  it('flags spaces at either end of the signature, date and contact lines', async () => {
+    const texts = [...NOTICE.slice(0, 6), '\r', '\r', '\r', '某某有限公司   \r', '某某集团办公室\r', '\u3000\u30002026年10月3日  \r', '（联系人：张三，电话：12345678） \r'];
+    const { ps } = liveHost(texts);
+    // Everything else already as the apply path sets it; the targets ignore the spaces.
+    Object.assign(ps[3]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 0, first_line_indent_abs: 0 });
+    for (const [index, right] of [[9, 425], [10, 375], [11, 400]] as const) {
+      Object.assign(ps[index]!.prop, { horizontal_align_mode: 3, first_line_indent_chars: 0, first_line_indent_abs: 0, right_indent_chars: right });
+    }
+    Object.assign(ps[12]!.prop, { horizontal_align_mode: 4 });
+    const live = await executeOneShotLiveLayoutRead();
+    const indent = live.items.find(i => i.id === 'live-indent');
+    expect(indent?.status).toBe('mismatch');
+    expect(indent?.details?.find(d => d.paragraph === 10)).toMatchObject({ status: 'mismatch',
+      observed: '首行0字，右4.25字，行首或行尾有空格', expected: '首行0字，右空4.25字（以成文日期为准居中），行首行尾无空格' });
+    expect(indent?.details?.find(d => d.paragraph === 11)).toMatchObject({ status: 'match' });
+    expect(indent?.details?.find(d => d.paragraph === 12)).toMatchObject({ status: 'mismatch', observed: '首行0字，右4字，行首或行尾有空格' });
+    expect(indent?.details?.find(d => d.paragraph === 13)).toMatchObject({ status: 'mismatch', expected: '2字，行首行尾无空格' });
+    expect(live.items.find(i => i.id === 'live-alignment')?.status).toBe('match');
   });
 
   it('treats an unformatted second title line as part of the title', async () => {
@@ -294,23 +386,57 @@ describe('live check: roles of the signature block', () => {
     expect(await liveDetail('alignment', 2)).toMatchObject({ status: 'mismatch', expected: '居中' });
     expect(await liveDetail('size', 2)).toMatchObject({ status: 'mismatch', expected: '22磅' });
   });
-});
 
-describe('saved check: roles stay out of the body card', () => {
-  const metric = (prefix: string, extra: Partial<ParagraphMetrics> = {}): ParagraphMetrics => ({
-    prefix, fontName: '仿宋_GB2312', size: 16, alignment: 3, firstLineIndent: 2, firstLineIndentUnit: 'character',
-    lineSpacing: 28, spaceBefore: 0, spaceAfter: 0, spacing: 0, scaling: 100, widowControl: false, ...extra,
+  it.each(TITLE_CASES)('checks a second line ending in $ending as a title', async ({ texts }) => {
+    const { ps, cs } = liveHost(texts);
+    Object.assign(ps[1]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 200, first_line_indent_abs: 640 });
+    Object.assign(cs[1]!.prop, { font_size_normal: 320, font_name_asia_east: 0, font_name_ascii: 0 });
+    expect(await liveDetail('alignment', 2)).toMatchObject({ status: 'mismatch', expected: '居中' });
   });
-  it('counts the second title line as title and does not judge the signature block as body', () => {
-    const title = { fontName: '方正小标宋简体', size: 22, alignment: 1, firstLineIndent: 0 };
-    const signature = { alignment: 2, firstLineIndent: 0 };
-    const paragraphs = [
-      metric('关于进一步加强公文格式管理工作的', title), metric('通知', { ...title, alignment: 3, fontName: '仿宋_GB2312', size: 16 }),
-      metric(''), metric('各部门：', { firstLineIndent: 0, alignment: 0 }), metric('现将有关事项通知如下。'),
-      metric('某某有限公司', signature), metric('2026年10月3日', signature), metric('（联系人：张三）', { alignment: 0 }),
+
+  it('keeps the recipient window open past a non-title line, like the apply path (2026-11-11)', async () => {
+    const texts = ['关于加强公文格式管理工作的通知\r', '某发〔2026〕1号\r', '\r', '各部门：\r', '现将有关事项通知如下。\r', '工作要求：\r'];
+    const { ps, cs } = liveHost(texts);
+    Object.assign(ps[1]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 200, first_line_indent_abs: 640 });
+    Object.assign(cs[1]!.prop, { font_size_normal: 320, font_name_asia_east: 0, font_name_ascii: 0 });
+    Object.assign(ps[3]!.prop, { horizontal_align_mode: 4, first_line_indent_chars: 0, first_line_indent_abs: 0 });
+    expect(await liveDetail('indent', 4)).toMatchObject({ status: 'match', expected: '0字' });
+    expect(await liveDetail('alignment', 4)).toMatchObject({ status: 'match', expected: '两端对齐' });
+    // Only the first colon line after the title is the recipient.
+    expect(await liveDetail('alignment', 6)).toMatchObject({ expected: '两端对齐' });
+  });
+
+  it('expects justify alignment on h1-h4 (including run-in headings), recipient, note, body and attachment', async () => {
+    const texts = [
+      '关于年度经营分析的报告\r',
+      '公司领导：\r',
+      '一、总体经营情况\r',
+      '（一）主要指标完成情况\r',
+      '1.营收增长。本季度实现营业收入稳步增长。\r',
+      '（1）租金收入。核心园区出租率持续保持高位。\r',
+      '附件：1.经营指标明细表\r',
+      '表1 经营数据表\r',
+      '某某有限公司\r',
+      '2026年12月2日\r',
+      '（联系人：张三，电话：12345678）\r',
     ];
-    const report = mergeDocxParagraphMetrics(buildLayoutReport({}), paragraphs, false);
-    expect(report.items.find(i => i.id === 'body')?.status).toBe('match');
-    expect(report.items.find(i => i.id === 'doc-title')?.status).toBe('mismatch');
+    const host = applyHost(texts, false);
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
+    expect(host.alignment(0)).toBe(2); // title -> center
+    for (const idx of [1, 2, 3, 4, 5, 6, 10]) expect(host.alignment(idx)).toBe(4); // recipient, h1-h4, attachment, note -> justify
+    expect(host.alignment(7)).toBe(2); // caption -> center
+    expect(host.alignment(8)).toBe(3); // signature -> right
+    expect(host.alignment(9)).toBe(3); // date -> right
+
+    vi.restoreAllMocks(); vi.unstubAllGlobals();
+    const { ps } = liveHost(texts);
+    // All non-title paragraphs left-aligned (1) should flag h1-h4, recipient, attachment, note as needing 两端对齐.
+    for (let i = 1; i < ps.length; i += 1) ps[i]!.prop.horizontal_align_mode = 1;
+    for (const pNum of [2, 3, 4, 5, 6, 7, 11]) {
+      expect(await liveDetail('alignment', pNum)).toMatchObject({ status: 'mismatch', expected: '两端对齐' });
+    }
+    expect(await liveDetail('alignment', 8)).toMatchObject({ status: 'mismatch', expected: '居中' });
+    expect(await liveDetail('alignment', 9)).toMatchObject({ status: 'mismatch', expected: '右对齐' });
+    expect(await liveDetail('alignment', 10)).toMatchObject({ status: 'mismatch', expected: '右对齐' });
   });
 });

@@ -11,6 +11,7 @@ import {
   profileForModelId,
   profileForPresetModel,
 } from '../../../src/review/provider/model-catalog';
+import { authBindingOf } from '../../../src/review/provider/provider-profile';
 
 function preset(id: string) {
   const value = getProviderPreset(id);
@@ -19,19 +20,23 @@ function preset(id: string) {
 }
 
 describe('M6 model catalog and provider card seam', () => {
-  it('shows all four subscription profiles with accurate trust labels', () => {
+  it('shows all six subscription profiles with accurate trust labels', () => {
     const subscriptions = presetsByCategory('subscription');
     expect(subscriptions.map((item) => item.id)).toEqual([
       'preset-chatgpt-codex',
       'preset-supergrok',
       'preset-glm-coding-plan',
+      'preset-ark-coding-plan',
       'preset-ark-agent-plan',
+      'preset-bailian-token-plan',
     ]);
     expect(preset('preset-chatgpt-codex').experimental).toBe(true);
     expect(preset('preset-supergrok').notice).toContain('不保证 API 权限');
     expect(preset('preset-glm-coding-plan').description).toContain('套餐专属 Key');
     expect(preset('preset-glm-coding-plan').notice).toContain('未进行真实 Coding Plan 账号验收');
     expect(preset('preset-ark-agent-plan').description).toContain('普通方舟 API Key 不可用');
+    expect(preset('preset-bailian-token-plan').description).toContain('sk-sp-');
+    expect(preset('preset-bailian-token-plan').notice).toContain('未进行真实账号验收');
   });
 
   it('covers the approved official API and aggregate/custom providers', () => {
@@ -42,6 +47,7 @@ describe('M6 model catalog and provider card seam', () => {
     const aggregate = new Set(presetsByCategory('aggregate-custom').map((item) => item.name));
     expect(aggregate).toEqual(new Set([
       'OpenRouter',
+      'Claude Pro / Max（本地代理）',
       '自定义 OpenAI-compatible',
       '自定义 Anthropic-compatible',
       '本地兼容服务',
@@ -93,6 +99,77 @@ describe('M6 model catalog and provider card seam', () => {
     expect(preset('preset-ark-api').models[0]?.id).toBe('doubao-seed-2-1-pro-260628');
   });
 
+  it('keeps Ark Coding Plan apart from Agent Plan and the pay-as-you-go Ark API', () => {
+    const coding = preset('preset-ark-coding-plan');
+    const agent = preset('preset-ark-agent-plan');
+    const api = preset('preset-ark-api');
+    expect(coding.profile).toMatchObject({
+      api: 'openai-completions',
+      baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+      chatPath: '/chat/completions',
+      authDriver: 'api-key',
+      apiKeyStyle: 'bearer',
+      model: 'doubao-seed-2.1-pro',
+    });
+    // 三个方舟入口的地址互不相同：Coding Plan 不得落到按量计费的 /api/v3 或 Agent Plan 的 /api/plan/v3。
+    expect(new Set([coding.profile.baseUrl, agent.profile.baseUrl, api.profile.baseUrl]).size).toBe(3);
+    expect(agent.profile.authDriver).toBe('agent-plan-key');
+    expect(authBindingOf(coding.profile)).not.toBe(authBindingOf(agent.profile));
+    expect(authBindingOf(coding.profile)).not.toBe(authBindingOf(api.profile));
+    expect(coding.description).toContain('不要填写 Agent Plan 专属 Key');
+    expect(coding.notice).toContain('未进行真实账号验收');
+    expect(coding.models.map(m => m.id)).toEqual([
+      'doubao-seed-2.1-pro', 'doubao-seed-2.1-lite', 'doubao-seed-evolving', 'doubao-seed-2.0-mini',
+      'deepseek-v4.1-flash', 'deepseek-v4.1-flash-economy', 'deepseek-v4-flash', 'deepseek-v4-pro',
+      'glm-5.3', 'glm-5.3-flash', 'glm-latest', 'kimi-k3', 'kimi-k3.1-pro', 'kimi-k2.8-preview', 'ark-code-latest',
+    ]);
+    for (const model of coding.models) {
+      expect(profileForPresetModel(coding, model.id), model.id).toMatchObject({
+        model: model.id,
+        baseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3',
+        authDriver: 'api-key',
+      });
+    }
+  });
+
+  it('defines Bailian Token Plan with dedicated endpoint, SSE, and safe multi-model compat', () => {
+    const plan = preset('preset-bailian-token-plan');
+    expect(plan.providerId).toBe('bailian');
+    expect(plan.profile).toMatchObject({
+      id: 'preset-bailian-token-plan',
+      api: 'openai-completions',
+      authDriver: 'api-key',
+      apiKeyStyle: 'bearer',
+      baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      chatPath: '/chat/completions',
+      model: 'qwen4-max',
+      thinkingFormat: 'bailian',
+      maxTokens: 32_768,
+      compat: { jsonMode: false, temperature: false, stream: true },
+    });
+    expect(plan.models.map((m) => m.id)).toEqual(
+      expect.arrayContaining([
+        'auto',
+        'qwen4-max',
+        'qwen3.8-max',
+        'deepseek-v4-pro',
+        'glm-5.3',
+        'kimi-k3.1-pro',
+        'MiniMax-M2.5',
+      ]),
+    );
+    // Synced or hand-typed models keep the dedicated endpoint and compat flags.
+    const synced = profileForModelId(plan, 'qwen4.5-max');
+    expect(synced).toMatchObject({
+      id: 'preset-bailian-token-plan',
+      baseUrl: 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1',
+      chatPath: '/chat/completions',
+      model: 'qwen4.5-max',
+      compat: { jsonMode: false, temperature: false, stream: true },
+    });
+    expect(synced?.compat).not.toBe(plan.profile.compat);
+  });
+
   it('uses current official Agent Plan names without silently rewriting stored ids', () => {
     const plan = preset('preset-ark-agent-plan');
     expect(plan.models.map(m => m.id)).toEqual([
@@ -107,25 +184,25 @@ describe('M6 model catalog and provider card seam', () => {
   it('versions the ChatGPT Codex catalog to the live account models with a safe default', () => {
     const chatgpt = preset('preset-chatgpt-codex');
     expect(chatgpt.models.map((model) => model.id)).toEqual([
-      'gpt-5.3-codex-spark',
-      'gpt-5.4',
-      'gpt-5.4-mini',
-      'gpt-5.5',
+      'gpt-6.1-sol',
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
       'gpt-5.6-luna',
       'gpt-5.6-sol',
       'gpt-5.6-terra',
     ]);
     expect(chatgpt.models.map((model) => model.label)).toEqual([
-      'GPT-5.3 Codex Spark',
-      'GPT-5.4',
-      'GPT-5.4 mini',
-      'GPT-5.5',
+      'GPT-6.1 Sol',
+      'GPT-6 Astra',
+      'GPT-6 Sol',
+      'GPT-6 Luna',
       'GPT-5.6 Luna',
       'GPT-5.6 Sol',
       'GPT-5.6 Terra',
     ]);
-    expect(chatgpt.profile.model).toBe('gpt-5.4-mini');
-    expect(profileForPresetModel(chatgpt, 'gpt-5.4-mini')?.model).toBe('gpt-5.4-mini');
+    expect(chatgpt.profile.model).toBe('gpt-6.1-sol');
+    expect(profileForModelId(chatgpt, 'gpt-5.4-mini')?.model).toBe('gpt-5.4-mini');
     expect(profileForPresetModel(chatgpt, 'gpt-5.6-sol')?.model).toBe('gpt-5.6-sol');
   });
 

@@ -41,7 +41,12 @@ describe('effective capability choices', () => {
     expect(glm.levels).toEqual(['low', 'high', 'max']); expect(glm.effective('none')).toBe('low');
     const anthropic = modelCapabilities(getProviderPreset('preset-anthropic')!.profile);
     expect(anthropic.effective('max')).toBe('high'); expect(anthropic.effective('none')).toBe('low');
-    expect(modelCapabilities(getProviderPreset('preset-chatgpt-codex')!.profile).levels).toEqual(['none']);
+    expect(modelCapabilities(getProviderPreset('preset-chatgpt-codex')!.profile).levels).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+    const bailian = modelCapabilities(getProviderPreset('preset-bailian-token-plan')!.profile);
+    expect(bailian.levels).toEqual(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
+    expect(bailian.effective('minimal')).toBe('low');
+    expect(bailian.effective('xhigh')).toBe('xhigh');
+    expect(bailian.effective('max')).toBe('max');
     expect(modelCapabilities(getProviderPreset('preset-gemini')!.profile).levels).toEqual(['none']);
     expect(modelCapabilities({ ...createDeepSeekPreset(), model: 'unknown-model' }).knownModel).toBe(false);
   });
@@ -49,7 +54,10 @@ describe('effective capability choices', () => {
 
 it('follows protocol adapter precedence even for custom profiles and tiny manual budgets', () => {
   const base = createDeepSeekPreset();
-  expect(modelCapabilities({...base,api:'openai-responses',thinkingFormat:'none'}).effective('max')).toBe('max');
+  expect(modelCapabilities({...base,api:'openai-responses',thinkingFormat:'none'}).effective('max')).toBe('none');
+  expect(modelCapabilities({...base,api:'openai-responses',thinkingFormat:'openai'}).effective('max')).toBe('max');
+  expect(modelCapabilities({...base,api:'openai-responses',thinkingFormat:'glm'}).effective('max')).toBe('max');
+  expect(modelCapabilities(getProviderPreset('preset-gemini')!.profile).structuredOutput).toBe('prompt-only');
   expect(modelCapabilities({...base,api:'openai-completions',thinkingFormat:'anthropic'}).levels).toEqual(['none']);
   expect(modelCapabilities({...base,api:'anthropic-messages',thinkingFormat:'anthropic',maxTokens:1024}).effective('max')).toBe('none');
 });

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createOpenAICompatibleReviewer } from '../../../src/review/provider/deepseek-adapter';
 import { createRedirectLockedPostJson } from '../../../src/review/auth/redirect-locked-fetch';
 import { getProviderPreset } from '../../../src/review/provider/model-catalog';
-import { consumeCodexSseData, createCompletionsSseAssembly, codexAssemblyBody } from '../../../src/review/provider/api-adapters';
+import { consumeCodexSseData, createCompletionsSseAssembly, codexAssemblyBody, codexSseOutputText } from '../../../src/review/provider/api-adapters';
 
 const request = { requestId: 'audit-request', profile: 'official-v1' as const, locale: 'zh-CN', text: '合成正文' };
 const answer = JSON.stringify({ schemaVersion: 1, issues: [] });
@@ -29,6 +29,15 @@ describe('incremental Codex and bounded progress', () => {
     if (kind !== 'missing-terminal') consumeCodexSseData(state, kind === 'malformed' ? '{' : JSON.stringify({ type: kind }));
     consumeCodexSseData(state, '[DONE]');
     expect(codexAssemblyBody(state)).toBeUndefined();
+  });
+  it.each([
+    ['premature', ['[DONE]', JSON.stringify(completed)]],
+    ['duplicate', [JSON.stringify(completed), '[DONE]', '[DONE]']],
+  ] as const)('W12: rejects %s [DONE] in both Codex decoders', (_, frames) => {
+    const state = createCompletionsSseAssembly();
+    for (const frame of frames) consumeCodexSseData(state, frame);
+    expect(codexAssemblyBody(state)).toBeUndefined();
+    expect(codexSseOutputText(frames.map(frame => `data: ${frame}\n\n`).join(''))).toBeUndefined();
   });
   it('caps the retained answer and rejects content after completion', () => {
     const state = createCompletionsSseAssembly();

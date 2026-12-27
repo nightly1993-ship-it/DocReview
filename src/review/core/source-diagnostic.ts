@@ -9,7 +9,8 @@ export function describeSourceLocationFailure(text: string, original: string, pr
     return `原文在正文中匹配到 ${String(exactCount)} 处，无法确定应修改哪一处。可点击查看第 1 处并手动核对。[source-ambiguous]`;
   }
   if (previouslyMatched && exactCount === 0) {
-    return '核稿时这段原文曾唯一匹配，现在已找不到。可能是后续修订改变了引用上下文，或读取结果发生变化；请重新核稿或手动核对。[source-not-found]';
+    // User wording (2026-11-03 实测): say what happened, not how matching works.
+    return '核稿后这段原文已有改动，在正文中找不到了。请手动核对，或重新核稿。[source-not-found]';
   }
   const whitespaceCount = count(text.replace(/\s/gu, ''), original.replace(/\s/gu, ''));
   const detail = whitespaceCount > 0

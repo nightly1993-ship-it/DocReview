@@ -34,10 +34,33 @@ describe('display-only review differences', () => {
     expect(html).toContain('修改建议');
   });
 
+  it('highlights new whitespace without treating a placeholder or retained spaces as insertions', () => {
+    const added = renderToStaticMarkup(createElement(ReviewComparison, { original: '', suggested: '　' }));
+    expect(added).toContain('<ins class="docreview-diff-added">（全角空格 × 1）</ins>');
+    expect(added).not.toContain('<del');
+    const retained = renderToStaticMarkup(createElement(ReviewComparison, { original: ' ', suggested: '  ' }));
+    expect(retained).toContain('空格 × 2');
+    expect(retained).not.toMatch(/<(?:del|ins)\b/u);
+  });
+
   it('escapes suggested markup and renders insertion without interpreting HTML', () => {
     const html = renderToStaticMarkup(createElement(ReviewComparison, { original: '甲', suggested: '甲<script>alert(1)</script>' }));
     expect(html).toContain('<ins class="docreview-diff-added">');
     expect(html).toContain('&lt;script&gt;');
     expect(html).not.toContain('<script>');
+  });
+
+  // 2026-11-06 S7 实测：卡片里的软回车显示为看不见的控制字符。
+  it('draws a soft line break as a visible mark in unchanged and changed text', () => {
+    const html = renderToStaticMarkup(createElement(ReviewComparison, { original: '甲\u000b乙错', suggested: '甲\u000b乙对\u000b' }));
+    expect(html).not.toContain('\u000b');
+    expect(html.match(/软回车/gu)!.length).toBeGreaterThanOrEqual(3);
+    const reminder = renderToStaticMarkup(createElement(ReviewComparison, { original: '甲\u000b乙', suggested: '甲\u000b乙' }));
+    expect(reminder).not.toContain('\u000b');
+    expect(reminder).toContain('aria-label="软回车"');
+    const conflict = renderToStaticMarkup(createElement(ReviewComparison, { original: '冲突句', suggested: '冲突句', isReminder: false }));
+    expect(conflict).toContain('冲突句');
+    expect(reminder).toContain('docreview-comparison-note');
+    expect(conflict).not.toContain('docreview-comparison-note');
   });
 });

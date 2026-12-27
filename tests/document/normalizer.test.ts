@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   mapNormalizedRangeToRaw,
   normalizeLineEndings,
+  normalizeLineEndingsText,
 } from '../../src/document/normalizer';
 
 describe('normalizeLineEndings', () => {
@@ -148,4 +149,10 @@ describe('mapNormalizedRangeToRaw', () => {
       ),
     ).toEqual({ start: 1, end: 3 });
   });
+});
+
+
+it('text-only normalization preserves exactly the same UTF-16 text without allocating offsets', () => {
+  const cases = ['', '\r\n', '\r\r\n\n', '甲\t乙\r😀\u2028\ud800\r\n\udfff', '原文\r\n'.repeat(10000)];
+  for (const raw of cases) expect(normalizeLineEndingsText(raw)).toBe(normalizeLineEndings(raw).normalizedText);
 });

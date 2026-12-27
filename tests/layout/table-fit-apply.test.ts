@@ -10,6 +10,11 @@ function setup(count = 2) {
   const text = Array.from({ length: count }, () => '单元格\r\r').join('');
   const size = '单元格\r\r'.length;
   let currentText = text;
+  // Native positions of hidden (tracked-deleted) characters: excluded from Range.Text
+  // and the host projection, still present in the raw text.
+  const hidden = new Set<number>();
+  const visible = (pos: number, len: number) =>
+    Array.from(currentText.slice(pos, pos + len)).filter((_, k) => !hidden.has(pos + k)).join('');
   const rows = Array.from({ length: count }, (_, i) => [
     { good: true, pos: i * size, len: size - 1, prop: { nest_level: 1, para_type: 1, font: 12 } as Record<string, unknown> },
     { good: true, pos: i * size + size - 1, len: 1, prop: { nest_level: 1, para_type: 2,
@@ -17,8 +22,9 @@ function setup(count = 2) {
   ]).flat();
   const chars = Array.from({ length: count }, (_, i) => ({ good: true, pos: i * size, len: size, prop: { font: 12 } }));
   const range = (start: number, end: number) => ({ Start: start, End: end,
-    get Text() { return currentText.slice(start, end); }, Information: () => true });
-  const logic = { specHidden: { getText: (pos: number, len: number) => ({ text: currentText.slice(pos, pos + len) }) },
+    get Text() { return visible(start, end - start); }, Information: () => true });
+  const logic = { specHidden: { getText: (pos: number, len: number) => ({ text: visible(pos, len) }),
+    prime: { getText: (pos: number, len: number) => currentText.slice(pos, pos + len) } },
     collectPapxs: (pos: number, len: number) => rows.filter(r => r.pos < pos + len && r.pos + r.len > pos),
     collectChpxs: (pos: number, len: number) => chars.filter(r => r.pos < pos + len && r.pos + r.len > pos) };
   const section = { getPageWidth: () => 12000, getPageMargin: () => ({ left: 1500, right: 1500 }),
@@ -26,7 +32,7 @@ function setup(count = 2) {
   let blocked = false;
   const callbacks = new Map<string, unknown>();
   const reply: Reply = { cmdName: 'autoAdjustTable', error: 0, success: true };
-  const state = { timeout: false, reject: false, wrongWidth: false, mutate: () => {}, reply };
+  const state = { timeout: false, reject: false, wrongWidth: false, replyDelayMs: 150, mutate: () => {}, reply };
   const send = vi.fn((command: Command, callback: (reply: Reply) => void) => {
     if (state.reject) return false;
     expect(blocked).toBe(false);
@@ -40,7 +46,7 @@ function setup(count = 2) {
       callbacks.delete(command.name);
       // Real WPS releases the lock after the callback, not before it.
       setTimeout(() => { blocked = false; }, 30);
-    }, 150);
+    }, state.replyDelayMs);
     return true;
   });
   const info = Object.fromEntries(['isInTextbox', 'isTextboxSelected', 'isInHeaderFooter', 'isInFootnoteOrEndnote',
@@ -61,12 +67,90 @@ function setup(count = 2) {
   vi.useFakeTimers();
   vi.stubGlobal('APP', app); vi.stubGlobal('WPSOpenApi', api);
   vi.spyOn(performance, 'getEntriesByType').mockReturnValue(files.map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
-  const run = async (scan = true) => { const promise = executeOneShotLayoutApply(['单元格'], scan); await vi.runAllTimersAsync(); return promise; };
-  return { app, api, rows, chars, logic, info, section, send, state, callbacks, run,
-    changeText: () => { currentText = currentText.replace('单', '变'); } };
+  const run = async () => { const promise = executeOneShotLayoutApply(); await vi.runAllTimersAsync(); return promise; };
+  return { app, api, rows, chars, logic, info, section, send, state, callbacks, run, hidden,
+    changeText: () => { currentText = currentText.replace('单', '变'); },
+    changeRaw: (at: number, char: string) => { currentText = currentText.slice(0, at) + char + currentText.slice(at + 1); } };
 }
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+function inheritedPage() {
+  const f = setup(1);
+  const margins = { top: 1440, bottom: 1440, left: 1800, right: 1800 };
+  const page = { Count: 1, Item: () => ({ PageSetup: new Proxy({}, { set: () => { throw new Error('missing margin'); } }) }) };
+  Object.assign(f.api.Application.ActiveDocument, { Sections: page });
+  Object.assign(f.app.data.doc, { isCompatibilityMode: () => true });
+  Object.assign(f.section, { getPageWidth: () => 11906, getPageHeight: () => 16838,
+    getPageMargin: () => margins, sepx: { getPropVal: () => margins } });
+  const row = f.rows[1]!.prop.table_row as { rgdxa: number[] };
+  Object.assign(row, { rgdxa: [-107, 2243, 8413], defCellInnerMarginLeft: 108, defCellInnerMarginRight: 108 });
+  const state = { timeout: false, reject: false, inert: false, changeText: false };
+  let pending = false;
+  const busy = f.app.data.api.hasBlocking;
+  f.app.data.api.hasBlocking = () => pending || busy();
+  const fit = f.send.getMockImplementation()!;
+  f.send.mockImplementation((command, callback) => {
+    if (command.name !== 'formatOp') return fit(command, callback);
+    if (state.reject) return false;
+    f.callbacks.set(command.name, callback);
+    pending = true;
+    if (!state.timeout) setTimeout(() => {
+      callback({ cmdName: 'formatOp', success: true, error: 0 });
+      f.callbacks.delete(command.name);
+      setTimeout(() => {
+        if (!state.inert) {
+          for (const key of ['top', 'bottom', 'left', 'right'] as const) {
+            margins[key] = Math.floor((command.param as unknown as typeof margins)[key] * 20 + 1e-6);
+          }
+        }
+        if (state.changeText) f.changeText();
+        pending = false;
+      }, 100);
+    }, 20);
+    return true;
+  });
+  f.state.mutate = () => {
+    const width = 11906 - margins.left - margins.right;
+    row.rgdxa = [-107, 2500, width + 107];
+  };
+  return { ...f, margins, page, row, marginState: state };
+}
+
+describe('inherited page margins and compatibility table layout', () => {
+  it('sets all four in points once, waits for the model, then fits to the new text area', async () => {
+    const f = inheritedPage();
+    expect(await f.run()).toMatchObject({ ok: true, counts: {
+      pageMargins: { success: 4, mismatch: 0, skipped: 0 }, tables: { detected: 1, autofit: 1 },
+    } });
+    expect(f.send.mock.calls.map(([cmd]) => cmd.name)).toEqual(['formatOp', 'autoAdjustTable']);
+    expect(f.send.mock.calls[0]![0].param).toMatchObject({ opType: 200, unit: 0, pos: 0, len: 1, scope: 0, broadcast: true });
+    expect(f.margins).toEqual({ top: 2097, bottom: 1984, left: 1587, right: 1474 });
+    expect(f.row.rgdxa).toEqual([-107, 2500, 8952]);
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 1 } } });
+    expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['multi', 'readonly', 'control', 'callback', 'invalid'])('does not issue an unsafe margin command: %s', async mode => {
+    const f = inheritedPage();
+    if (mode === 'multi') f.page.Count = 2;
+    if (mode === 'readonly') f.app.isReadOnly = () => true;
+    if (mode === 'control') f.app.data.doc.contentControls.collect = () => [{}];
+    if (mode === 'callback') f.callbacks.set('formatOp', 'busy');
+    if (mode === 'invalid') f.margins.top = NaN;
+    expect(await f.run()).toMatchObject({ ok: true, counts: { pageMargins: { skipped: 4 } } });
+    expect(f.send).not.toHaveBeenCalled();
+    if (mode === 'callback') expect(f.callbacks.get('formatOp')).toBe('busy');
+  });
+
+  it.each(['reject', 'timeout', 'inert', 'changeText'] as const)('locks after %s without a second write', async mode => {
+    const f = inheritedPage();
+    f.marginState[mode] = true;
+    expect(await f.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'margins@0:s' });
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.callbacks.size).toBe(0);
+  });
+});
 
 describe('table fit page', () => {
   it('fits all 21 tables serially with explicit ranges and mode 0, preserving cell formatting', async () => {
@@ -90,6 +174,19 @@ describe('table fit page', () => {
     expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 1 } } });
   });
 
+  it('fits a table whose cells hold tracked-deleted (hidden) text', async () => {
+    const f = setup(1); f.hidden.add(1);
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 1 } } });
+    expect(f.send.mock.calls[0]![0].param).toEqual({ pos: 0, len: 5, mode: 0 });
+  });
+
+  it('stops when hidden deleted text changes during the fit', async () => {
+    const f = setup(1); f.hidden.add(1);
+    f.state.mutate = () => { f.changeRaw(1, '变'); };
+    expect(await f.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
   it('waits for the permission refresh after a successful reply without resending', async () => {
     const f = setup(1);
     f.state.mutate = () => {
@@ -100,7 +197,7 @@ describe('table fit page', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['build', 'scan', 'readonly', 'web', 'protect', 'offline', 'controls', 'columns', 'gutter', 'multi', 'flow', 'callback', 'text-context', 'count', 'range', 'native-text', 'structure', 'missing-chars', 'char-gap'])(
+  it.each(['build', 'readonly', 'web', 'protect', 'offline', 'controls', 'columns', 'gutter', 'multi', 'flow', 'callback', 'text-context', 'count', 'range', 'native-text', 'structure', 'missing-chars', 'char-gap'])(
     'does not dispatch on unsupported preflight: %s', async reason => {
       const f = setup(1);
       if (reason === 'build') vi.mocked(performance.getEntriesByType).mockReturnValue([]);
@@ -121,7 +218,7 @@ describe('table fit page', () => {
       if (reason === 'structure') f.rows[0]!.pos = 1;
       if (reason === 'missing-chars') f.logic.collectChpxs = () => [];
       if (reason === 'char-gap') f.chars[0]!.len -= 1;
-      expect(await f.run(reason !== 'scan')).toMatchObject({ ok: true, counts: { tables: { autofit: 0 } } });
+      expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 0 } } });
       expect(f.send).not.toHaveBeenCalled();
     },
   );
@@ -148,9 +245,107 @@ describe('table fit page', () => {
       if (reason === 'session') f.state.mutate = () => { vi.stubGlobal('APP', { ...f.app }); };
       if (reason === 'moved') f.state.mutate = () => { f.app.openApi.getTableRange = () => ({ pos: 1, len: 4 }); };
       if (reason === 'disconnected') f.state.mutate = () => { f.app.data.api.isConnected = () => false; };
-      expect(await f.run()).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+      // Audit A-01: the stop point names the first table, not the last walked paragraph Item.
+      expect(await f.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' });
       expect(f.send).toHaveBeenCalledTimes(1);
       expect(f.callbacks.size).toBe(0);
     },
   );
+
+  it('reports the second table when the first one fits and the second does not', async () => {
+    const f = setup(2);
+    // The width is set before mutate runs, so the first reply arms a wrong width for the second.
+    f.state.mutate = () => { f.state.wrongWidth = true; };
+    expect(await f.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@2:s' });
+    expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('skips tables already matching page width within 2 twips without dispatching', async () => {
+    const f = setup(2);
+    (f.rows[1]!.prop.table_row as { rgdxa: number[] }).rgdxa = [0, 4500, 9002];
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 2, autofit: 2 } } });
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(f.send.mock.calls[0]![0].param.pos).toBe(5);
+  });
+
+  it('tolerates slow server autoAdjustTable replies over 20s up to 60s, and still locks past 60s', async () => {
+    const slow = setup(1);
+    slow.state.replyDelayMs = 25_000;
+    expect(await slow.run()).toMatchObject({ ok: true, counts: { tables: { detected: 1, autofit: 1 } } });
+    expect(slow.send).toHaveBeenCalledTimes(1);
+
+    const hung = setup(1);
+    hung.state.replyDelayMs = 61_000;
+    expect(await hung.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' });
+    expect(hung.send).toHaveBeenCalledTimes(1);
+    expect(hung.callbacks.size).toBe(0);
+  });
+
+  it('reads upstream.collectChpxs to avoid styled-cache row-marker pollution, frees pooled runs, and still catches real char edits', async () => {
+    const f = setup(1);
+    const freed = vi.fn();
+    const upstreamChars = [{ good: true, pos: 0, len: 5, prop: { font: 12 } as Record<string, unknown>, free: freed }];
+    (f.logic as Record<string, unknown>).upstream = {
+      collectChpxs: vi.fn((pos: number, len: number) => upstreamChars.filter(c => c.pos < pos + len && c.pos + c.len > pos)),
+    };
+    // Simulate WPS's collectChpxs cache bug polluting styled chpx on the row marker after autoAdjustTable.
+    f.state.mutate = () => { f.chars[0]!.prop.font = 99; };
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 1, autofit: 1 } } });
+    expect(freed).toHaveBeenCalled();
+
+    // Real character-format mutation in upstream must still fail closed.
+    const f2 = setup(1);
+    const upstreamChars2 = [{ good: true, pos: 0, len: 5, prop: { font: 12 } as Record<string, unknown> }];
+    (f2.logic as Record<string, unknown>).upstream = {
+      collectChpxs: vi.fn((pos: number, len: number) => upstreamChars2.filter(c => c.pos < pos + len && c.pos + c.len > pos)),
+    };
+    f2.state.mutate = () => { upstreamChars2[0]!.prop.font = 16; };
+    expect(await f2.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' });
+    expect(f2.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for pending paragraph commands to drain before table fitting so tables are not skipped', async () => {
+    const f = setup(2);
+    let pending = true;
+    const origHasCommands = f.app.data.api.hasCommands;
+    const origHasBlocking = f.app.data.api.hasBlocking;
+    f.app.data.api.hasCommands = () => pending || origHasCommands();
+    f.app.data.api.hasBlocking = () => pending || origHasBlocking();
+    setTimeout(() => { pending = false; }, 200);
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 2, autofit: 2 } } });
+    expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a min-width clamped over-wide table as unadjusted without locking and continues remaining tables', async () => {
+    const f = setup(2);
+    // First table starts wider than pageWidth (9000) and WPS clamps it at 9200.
+    (f.rows[1]!.prop.table_row as { rgdxa: number[] }).rgdxa = [0, 5000, 10352];
+    const origMutate = f.state.mutate;
+    let calls = 0;
+    f.state.mutate = () => {
+      calls += 1;
+      if (calls === 1) (f.rows[1]!.prop.table_row as { rgdxa: number[] }).rgdxa = [0, 4600, 9200];
+      origMutate();
+    };
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 2, autofit: 1 } } });
+    expect(f.send).toHaveBeenCalledTimes(2);
+    expect(f.callbacks.size).toBe(0);
+
+    // If cell formatting changes while clamped, it must still lock.
+    const f2 = setup(1);
+    (f2.rows[1]!.prop.table_row as { rgdxa: number[] }).rgdxa = [0, 5000, 10352];
+    f2.state.mutate = () => {
+      (f2.rows[1]!.prop.table_row as { rgdxa: number[] }).rgdxa = [0, 4600, 9200];
+      f2.rows[0]!.prop.font = 16;
+    };
+    expect(await f2.run()).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' });
+  });
+
+  it('A-15: respects a tight deadlineAt instead of waiting 60s for a stalled table command', async () => {
+    const f = setup(1);
+    f.state.timeout = true;
+    const pending = executeOneShotLayoutApply({ deadlineAt: Date.now() + 120 });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await pending).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+  });
 });

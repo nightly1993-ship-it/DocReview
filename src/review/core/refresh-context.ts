@@ -3,6 +3,43 @@ import { minimalReplaceSpan } from './write-transaction';
 import { findPreferredOccurrences } from './source-locate';
 import { observeSource } from './review-diagnostics';
 import { describeSourceLocationFailure } from './source-diagnostic';
+import { locateNumberingChange, numberingWritePlan } from './numbering-context';
+
+const NUMBERING_LOST = '前一条修改改变了要修改编号的段落，无法确认位置，请重新核稿或在 WPS 中手动修改。';
+
+/** A numbering card is located by its line, not by its quote; follow the line or stop. */
+function refreshNumberingChange(issue: PresentedIssue, after: string): PresentedIssue {
+  const change = issue.numberingChange;
+  if (change === undefined || issue.manualReason !== undefined) return issue;
+  const located = locateNumberingChange(change, after);
+  return located === null ? { ...issue, manualReason: NUMBERING_LOST }
+    : { ...issue, numberingChange: { ...change, line: located.line } };
+}
+
+/**
+ * After a verified numbering conversion, typed numbers were inserted at line
+ * starts. Cards whose quote no longer occurs exactly once leave the writable
+ * set; numbering cards follow their line. Nothing is rebased.
+ */
+export function refreshAfterNumberingConversion(
+  issues: readonly PresentedIssue[],
+  input: { before: string; after: string; accepted: readonly number[]; ignored: readonly number[] },
+): readonly PresentedIssue[] {
+  const acceptedSet = new Set(input.accepted);
+  const ignoredSet = new Set(input.ignored);
+  return issues.map((issue) => {
+    if (acceptedSet.has(issue.candidateIndex) || ignoredSet.has(issue.candidateIndex)) return issue;
+    if (issue.numberingChange !== undefined) return refreshNumberingChange(issue, input.after);
+    const current = observeSource(input.after, issue.originalText);
+    const next = current.matches === 1 || issue.manualReason !== undefined ? issue : {
+      ...issue, manualReason: describeSourceLocationFailure(input.after, issue.originalText,
+        (issue.sourceEvidence?.initial ?? observeSource(input.before, issue.originalText)).matches === 1),
+    };
+    return { ...next, sourceEvidence: {
+      initial: issue.sourceEvidence?.initial ?? observeSource(input.before, issue.originalText), current, stage: 'verified-write' as const,
+    } };
+  });
+}
 
 function characterSpan(original: string, suggestion: string) {
   const span = minimalReplaceSpan(original, suggestion);
@@ -29,9 +66,15 @@ export function refreshAfterVerifiedWrite(
   const edit = characterSpan(original, suggestion);
   const editStart = start + edit.originalStart;
   const editEnd = start + edit.originalEnd;
+  const acceptedSet = new Set(input.accepted);
+  const ignoredSet = new Set(input.ignored);
   return issues.map((issue) => {
+    const isResolved = acceptedSet.has(issue.candidateIndex) || ignoredSet.has(issue.candidateIndex);
+    if (issue.numberingChange !== undefined) {
+      return isResolved ? issue : refreshNumberingChange(issue, after);
+    }
     let next = issue;
-    if (!input.accepted.includes(issue.candidateIndex) && !input.ignored.includes(issue.candidateIndex)) {
+    if (!isResolved) {
       const matches = findPreferredOccurrences(before, issue.originalText);
       if (matches.length === 1) {
         const at = matches[0]!;
@@ -81,10 +124,19 @@ export function refreshAfterVerifiedWrite(
       }
     }
     const current = observeSource(after, next.originalText);
-    if (!input.accepted.includes(issue.candidateIndex) && !input.ignored.includes(issue.candidateIndex) &&
+    if (!isResolved &&
       current.matches !== 1 && next.manualReason === undefined) {
       next = { ...next, manualReason: describeSourceLocationFailure(after, next.originalText,
         (issue.sourceEvidence?.initial ?? observeSource(before, issue.originalText)).matches === 1) };
+    } else if (!isResolved && next.manualReason === undefined && next.originalText !== next.suggestedText) {
+      // Never drop an existing guard; also detect a paragraph-start number
+      // newly exposed after an earlier write altered the context (W04).
+      const plan = numberingWritePlan(next, after);
+      if (plan.kind === 'manual') {
+        next = { ...next, manualReason: plan.reason };
+      } else if (plan.kind === 'guard' || issue.numberingGuard === true) {
+        next = { ...next, numberingGuard: true };
+      }
     }
     return { ...next, sourceEvidence: {
       initial: issue.sourceEvidence?.initial ?? observeSource(before, issue.originalText), current, stage: 'verified-write',

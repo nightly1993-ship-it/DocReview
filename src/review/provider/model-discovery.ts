@@ -11,7 +11,13 @@ import type { ProviderProfile } from './provider-profile';
  */
 
 export const CODEX_MODELS_URL =
-  'https://chatgpt.com/backend-api/codex/models?client_version=0.0.0';
+  'https://chatgpt.com/backend-api/codex/models';
+
+/** The legacy account catalog gates entries by client version. Never send 0.0.0. */
+export function codexModelsUrl(clientVersion: string): string {
+  if (!/^\d+(?:\.\d+){2,3}$/u.test(clientVersion)) throw new Error('invalid-client-version');
+  return `${CODEX_MODELS_URL}?client_version=${encodeURIComponent(clientVersion)}`;
+}
 
 /**
  * Same-origin model list for SuperGrok's API account. The GET is a plain
@@ -55,6 +61,25 @@ export type CodexModelsParseResult =
 export type ModelsDiscoveryOutcome =
   | { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean }
   | { ok: false; error: string };
+
+/** Only these local codes may reach the settings page; never upstream error text. */
+export const DISCOVERY_FAILURE_MESSAGES = {
+  'no-credential': '请先配置接入或登录订阅',
+  'no-account': '订阅账号信息不完整，请重新登录',
+  'credential-changed': '账号设置已变化，请重新更新',
+  'origin-permission-missing': '缺少网站访问权限，请点击「重新授权」',
+  'unauthorized': '登录已过期或密钥无效，请重新连接',
+  'forbidden': '当前账号没有读取目录的权限，请核对套餐与接入地址',
+  'endpoint-unsupported': '此接入地址不提供模型目录，请查看官方目录并手动填写型号',
+  'rate-limited': '请求过于频繁，请稍后重试',
+  'service-unavailable': '厂商服务暂时不可用，请稍后重试',
+  'http-error': '目录请求被拒绝，请核对接入地址',
+  'transport-failed': '网络连接失败或超时，请检查网络及本地服务',
+  'response-invalid': '返回的模型目录格式不受支持',
+  'no-models': '目录中没有可用于文本核稿的型号',
+  'profile-invalid': '接入地址或协议不支持获取模型目录',
+} as const;
+export type DiscoveryFailure = keyof typeof DISCOVERY_FAILURE_MESSAGES;
 
 function isPlainDataRecord(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -121,7 +146,8 @@ export function parseCodexModelsResponse(bodyText: string): CodexModelsParseResu
       ['display_name', 'name'],
       MAX_MODEL_LABEL_LENGTH,
     );
-    if (id === null || label === null) return { ok: false };
+    if (id === null || label === null || /\s/u.test(id) || [...id].some(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)) return { ok: false };
+    if (item.visibility !== undefined && item.visibility !== 'list') continue;
     out.push({ id, label });
   }
   return { ok: true, models: out };
@@ -179,6 +205,8 @@ export function parseXaiModelsResponse(
  * raw payload. Credential resolution stays with the caller so Codex can add
  * its account binding.
  */
+const discoveryTextEncoder = new TextEncoder();
+
 export async function runModelsDiscovery(input: {
   url: string;
   pagination?: 'google' | 'anthropic' | 'openai';
@@ -205,17 +233,19 @@ export async function runModelsDiscovery(input: {
       response = await input.getJson({ url, headers: input.headers, timeoutMs: Math.max(1, deadline - Date.now()) });
     } catch { return { ok: false, error: 'transport-failed' }; }
     if (input.isCurrent && !(await input.isCurrent())) return { ok: false, error: 'credential-changed' };
-    if (response.status !== 200) return { ok: false, error: 'unauthorized' };
-    bytes += new TextEncoder().encode(response.bodyText).byteLength;
+    if (response.status !== 200) return { ok: false, error: response.status === 401 ? 'unauthorized'
+      : response.status === 403 ? 'forbidden' : [404, 405, 501].includes(response.status) ? 'endpoint-unsupported'
+      : response.status === 429 ? 'rate-limited' : response.status >= 500 ? 'service-unavailable' : 'http-error' };
+    bytes += discoveryTextEncoder.encode(response.bodyText).byteLength;
     if (bytes > 4_194_304) return { ok: false, error: 'response-invalid' };
     const parsed = input.parse(response.bodyText);
     if (!parsed.ok) return { ok: false, error: 'response-invalid' };
     for (const model of parsed.models) if (!models.has(model.id) && models.size < MAX_DISCOVERED_MODELS) models.set(model.id, model);
-    if (!input.pagination) return { ok: true, models: [...models.values()] };
+    if (!input.pagination) return models.size ? { ok: true, models: [...models.values()] } : { ok: false, error: 'no-models' };
     const cursor = nextModelsCursor(response.bodyText, input.pagination);
     if (cursor === false) return { ok: false, error: 'response-invalid' };
     const truncated = models.size >= MAX_DISCOVERED_MODELS || !!cursor && pageCount === 4;
-    if (!cursor || truncated) return models.size ? { ok: true, models: [...models.values()], pageCount, truncated } : { ok: false, error: 'response-invalid' };
+    if (!cursor || truncated) return models.size ? { ok: true, models: [...models.values()], pageCount, truncated } : { ok: false, error: 'no-models' };
     if (seen.has(cursor)) return { ok: false, error: 'response-invalid' };
     seen.add(cursor);
     // Only a cursor is accepted from upstream. Never follow returned URLs or paths.
@@ -257,18 +287,24 @@ export function parseConfiguredModelsResponse(bodyText: string, profile: Provide
     const rawId = boundedString(row, profile.api === 'google-generative-ai' ? ['name'] : ['id'], 128);
     if (rawId === null) return { ok: false };
     const id = profile.api === 'google-generative-ai' ? rawId.replace(/^models\//u, '') : rawId;
+    if (profile.id === 'preset-claude-local' && !/(?:^|\/)claude-/u.test(id)) continue;
     if (id.length > MAX_MODEL_ID_LENGTH || [...id].some(c => c.charCodeAt(0) <= 32 || c.charCodeAt(0) === 127)) continue;
     if (profile.api === 'google-generative-ai' && (!Array.isArray(row.supportedGenerationMethods)
       || !row.supportedGenerationMethods.includes('generateContent'))) continue;
     if (/^(?:ada|babbage|curie|davinci|text-(?:ada|babbage|curie|davinci))(?:-|$)/u.test(id)) continue;
-    if (/(?:embedding|embed-|rerank|whisper|tts|transcri|moderation|dall-e|gpt-image|imagine-(?:image|video)|realtime|(?:^|[-/])(?:image|audio|speech|live|video)(?:[-/:]|$)|:batch$)/iu.test(id)) continue;
+    if (/^(?:decision-model|(?:wanx?|happyhorse|happywan|paraformer|cosyvoice|sambert|sensevoice)(?:[-.\d]|$))/iu.test(id)) continue;
+    if (/(?:embedding|embed-|rerank|whisper|tts|transcri|moderation|dall-e|gpt-image|imagine-(?:image|video)|realtime|(?:^|[-/])(?:image|audio|speech|live|video|asr|ocr|t2i|i2i|t2v|i2v|r2v|v2v)(?:[-/:]|$)|:batch$)/iu.test(id)) continue;
     const architecture = isPlainDataRecord(row.architecture) ? row.architecture : undefined;
     if (Array.isArray(architecture?.output_modalities) && !architecture.output_modalities.includes('text')) continue;
+    if (Array.isArray(row.output_modalities) && !row.output_modalities.includes('text')) continue;
+    if (row.lifecycle === 'retired' || row.visibility !== undefined && row.visibility !== 'list') continue;
     const label = boundedString(row, ['display_name', 'displayName', 'name'], MAX_MODEL_LABEL_LENGTH) ?? id;
     unique.set(id, { id, label });
   }
-  const models = [...unique.values()].sort((a, b) => a.id === profile.model ? -1 : b.id === profile.model ? 1 : a.id.localeCompare(b.id))
-    .slice(0, MAX_DISCOVERED_MODELS);
+  // Preserve the provider's order (Anthropic returns newest first).
+  const models = [...unique.values()].slice(0, MAX_DISCOVERED_MODELS);
+  const selected = unique.get(profile.model);
+  if (selected && !models.some(m => m.id === selected.id)) models[models.length - 1] = selected;
   return { ok: true, models };
 }
 
@@ -276,7 +312,7 @@ export function nextModelsCursor(body: string, kind: 'google' | 'anthropic' | 'o
   let r: unknown; try { r = JSON.parse(body); } catch { return false; }
   if (!isPlainDataRecord(r)) return false;
   const value = kind === 'google' ? r.nextPageToken : r.has_more === true ? r.last_id : undefined;
-  if (kind !== 'google' && r.has_more !== undefined && typeof r.has_more !== 'boolean') return false;
+  if (kind !== 'google' && r.has_more !== undefined && r.has_more !== null && typeof r.has_more !== 'boolean') return false;
   if (value === undefined || value === null || value === '') return kind !== 'google' && r.has_more === true ? false : null;
   return typeof value === 'string' && value.length <= 1024 && ![...value].some(c => c.charCodeAt(0) <= 32 || c.charCodeAt(0) === 127) ? value : false;
 }

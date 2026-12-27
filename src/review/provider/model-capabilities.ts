@@ -1,4 +1,6 @@
 import { usesCompletionsSse } from './api-adapters';
+import { claudeProxyEffort, claudeProxyLevels } from './claude-proxy-thinking';
+import { codexThinkingEffort, codexThinkingLevels } from './codex-thinking';
 import { getProviderPreset } from './model-catalog';
 import { authBindingOf, type ProviderProfile } from './provider-profile';
 import { modelOutputLimit } from './vendor-catalog';
@@ -20,10 +22,23 @@ export function modelCapabilities(p: ProviderProfile): ModelCapabilities {
   let levels: readonly ThinkingLevel[] = ['none'];
   let effective: (level: ThinkingLevel) => ThinkingLevel = () => 'none';
   let thinkingNote = '此接入不调整思考强度，由模型服务决定。';
-  const format = p.api === 'openai-responses' ? 'openai' : p.api === 'google-generative-ai' ? 'google'
+  const format = p.api === 'openai-codex-responses' ? 'codex'
+    : p.api === 'openai-responses' ? (p.thinkingFormat === 'openai' || p.thinkingFormat === 'glm' ? p.thinkingFormat : 'none')
+    : p.api === 'google-generative-ai' ? (p.thinkingFormat === 'google' ? 'google' : 'none')
     : p.api === 'anthropic-messages' ? ['anthropic', 'anthropic-adaptive'].includes(p.thinkingFormat) ? p.thinkingFormat : 'none'
-    : p.api === 'openai-completions' && ['deepseek', 'glm', 'openai', 'openrouter'].includes(p.thinkingFormat) ? p.thinkingFormat : 'none';
-  if (p.api !== 'openai-codex-responses') switch (format) {
+    : p.api === 'openai-completions' && ['deepseek', 'glm', 'openai', 'openrouter', 'claude-proxy', 'bailian'].includes(p.thinkingFormat) ? p.thinkingFormat : 'none';
+  switch (format) {
+    case 'codex':
+      levels = codexThinkingLevels(p.model); effective = l => codexThinkingEffort(p.model, l);
+      thinkingNote = levels.length === 1 ? '此型号的思考档位尚未核实，使用服务默认设置。'
+        : '可选低、中、高、极高、最强五档，核稿和对话均生效；服务默认由模型决定，思考强度越高通常耗时越长。'; break;
+    case 'claude-proxy':
+      levels = claudeProxyLevels(p.model); effective = l => claudeProxyEffort(p.model, l);
+      thinkingNote = levels.length === 1 ? '此型号的代理思考档位尚未核实，使用服务默认设置。'
+        : '可选低、中、高、最强四档；当前代理会把“极高”合并到“最强”。自适应思考不能在这里完全关闭，思考与回答共用输出上限。'; break;
+    case 'bailian':
+      levels = ['none', 'low', 'medium', 'high', 'xhigh', 'max']; effective = l => l === 'minimal' ? 'low' : l;
+      thinkingNote = '选择“服务默认”时不发送思考参数；低、中、高、极高、最强发送 reasoning_effort（各型号实际支持与映射由百炼服务端决定，如遇个别型号不支持请切回“服务默认”）。'; break;
     case 'deepseek':
       levels = ['none','low','medium','high','xhigh','max']; effective = l => l === 'minimal' ? 'low' : l; thinkingNote = '思考强度越高，结果通常越细致，但耗时更长。'; break;
     case 'glm':
@@ -43,6 +58,6 @@ export function modelCapabilities(p: ProviderProfile): ModelCapabilities {
       levels = THINKING_LEVELS; effective = l => l; thinkingNote = '思考强度能否生效取决于所选型号。'; break;
   }
   const streaming = p.api === 'openai-codex-responses' || usesCompletionsSse(p);
-  const structuredOutput = p.api === 'openai-completions' ? p.compat?.jsonMode === false ? 'prompt-only' : 'json-request' : p.api === 'openai-responses' || p.api === 'google-generative-ai' ? 'json-request' : 'prompt-only';
+  const structuredOutput = p.api === 'openai-completions' ? p.compat?.jsonMode === false ? 'prompt-only' : 'json-request' : p.api === 'openai-responses' ? 'json-request' : 'prompt-only';
   return { knownModel, levels, effective, thinkingNote, streaming, structuredOutput, outputLimit: modelOutputLimit(p) };
 }

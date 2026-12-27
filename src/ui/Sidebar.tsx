@@ -16,18 +16,21 @@ import type { OneShotLayoutApplyPerformance } from '../wps/one-shot-layout-apply
  */
 
 import {
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { describeReadCapacity } from '../wps/read-capacity-message';
 import type { DocumentSessionSnapshot } from '../document/document-session';
-import type { ChatTurn } from '../review/core/chat';
+import { MAX_CHAT_MESSAGE_CHARS, clipChatText, type ChatTurn } from '../review/core/chat';
 import { MAX_TEXT_UTF16 } from '../review/gateway/gateway-limits';
-import { REVIEW_THINKING_PREVIEW_CHARS } from '../review/messages';
+import { REVIEW_THINKING_PREVIEW_CHARS } from '../review/provider/thinking';
 import {
   describeIdleBlock,
+  hasBodyText,
   describeStale,
   manualReviewReason,
   displayManualReason,
@@ -35,10 +38,13 @@ import {
   IDLE_SIDEBAR_REVIEW,
   ignoredReviewIssues,
   visibleReviewIssues,
+  isVerificationReminder,
+  orderPendingIssues,
   type SidebarReviewState,
   batchAcceptCandidates,
 } from '../review/core/review-ui';
-import { ReviewComparison } from './ReviewComparison';
+import { DocumentIllustration, InterfaceIcon } from './InterfaceIcon';
+import { ReviewComparison, VisibleBreaks } from './ReviewComparison';
 import {
   copyDiagnosticText,
   formatDiagnostics,
@@ -56,6 +62,11 @@ import {
   resolveExpandedSidebarLayout,
   resolveSidebarResizeGeometry,
 } from './sidebar-layout';
+import {
+  chatDraftLengthError,
+  chatSendBlockedReason,
+  createChatSubmitController,
+} from './chat-compose';
 import {
   SIDEBAR_COLLAPSE_ARIA_LABEL,
   SIDEBAR_COLLAPSE_LABEL,
@@ -117,8 +128,32 @@ function beginPointerDrag(
     // Pointer capture may be unavailable if the pointer ended during dispatch.
   }
 
+  let pendingRaf: number | null = null;
+  let latestEvent: PointerEvent | null = null;
+  const handleMove = (moveEvent: PointerEvent): void => {
+    if (typeof requestAnimationFrame !== 'function') {
+      onMove(moveEvent);
+      return;
+    }
+    latestEvent = moveEvent;
+    if (pendingRaf !== null) return;
+    pendingRaf = requestAnimationFrame(() => {
+      pendingRaf = null;
+      if (latestEvent !== null) {
+        const next = latestEvent;
+        latestEvent = null;
+        onMove(next);
+      }
+    });
+  };
+
   const removeListeners = (): void => {
-    handle.removeEventListener('pointermove', onMove);
+    if (pendingRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(pendingRaf);
+      pendingRaf = null;
+    }
+    latestEvent = null;
+    handle.removeEventListener('pointermove', handleMove);
     handle.removeEventListener('pointerup', finish);
     handle.removeEventListener('pointercancel', finish);
     handle.removeEventListener('lostpointercapture', removeListeners);
@@ -134,7 +169,7 @@ function beginPointerDrag(
     }
   };
 
-  handle.addEventListener('pointermove', onMove);
+  handle.addEventListener('pointermove', handleMove);
   handle.addEventListener('pointerup', finish);
   handle.addEventListener('pointercancel', finish);
   handle.addEventListener('lostpointercapture', removeListeners);
@@ -155,6 +190,15 @@ function tabForNavigationKey(key: string): SidebarTab | null {
 
 export interface SidebarProps {
   onLayoutVisibilityChange?: (visible: boolean) => void;
+  /** Whether the panel is expanded (any tab); lets the page re-read a late-loading editor. */
+  onPaneVisibilityChange?: (visible: boolean) => void;
+  /** The user clicked expand or collapse; lets the page remember it for this tab. */
+  onPaneToggle?: (state: SidebarPaneState) => void;
+  /**
+   * 「查看读取的正文」 with the automatic numbers the editor shows, once they
+   * have been read for exactly this text; otherwise the plain preview is used.
+   */
+  numberedPreview?: string | null;
   layoutPerformance?: OneShotLayoutApplyPerformance | null;
   diagnosticErrors?: { review: string | null; write: string | null; writeStage?: string | null; reveal?: NumericRevealDiagnostic | null };
   /** Technical details moved out of the visible text; copied only as allowlisted values. */
@@ -165,8 +209,8 @@ export interface SidebarProps {
   listLabelsMessage?: string | null;
   onRetry: () => void;
   /**
-   * Initial pane state. Production always starts collapsed; this seam exists
-   * so tests can server-render the expanded panel.
+   * Initial pane state: collapsed unless the user left the panel expanded in
+   * this tab (the page passes that in); tests use it to render the panel.
    */
   initialPaneState?: SidebarPaneState;
   /** SSR-only seam for verifying either tab's initial semantic state. */
@@ -200,7 +244,7 @@ export interface SidebarProps {
    */
   /** Models of the latest review and chat requests, for diagnostics only. */
   modelRequests?: ModelRequests | null;
-  onSendChat?: (text: string) => void;
+  onSendChat?: (text: string, onAccepted?: () => void) => void | boolean | Promise<void | boolean>;
   /** M7 read-only GB/T 9704 layout report (page memory only). */
   layoutReport?: LayoutReport | null;
   layoutLocateMessage?: string | null;
@@ -254,6 +298,9 @@ export function Sidebar({
   listLabelsMessage = null,
   onRetry,
   onLayoutVisibilityChange,
+  onPaneVisibilityChange,
+  onPaneToggle,
+  numberedPreview = null,
   initialPaneState = 'collapsed',
   initialTab = 'layout',
   keyPresent = false,
@@ -288,16 +335,40 @@ export function Sidebar({
     onLayoutVisibilityChange?.(paneState !== 'collapsed' && activeTab === 'layout');
     return () => onLayoutVisibilityChange?.(false);
   }, [paneState, activeTab, onLayoutVisibilityChange]);
+  useEffect(() => {
+    onPaneVisibilityChange?.(paneState !== 'collapsed');
+    return () => onPaneVisibilityChange?.(false);
+  }, [paneState, onPaneVisibilityChange]);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'failed'>('idle');
   const [widthPx, setWidthPx] = useState(SIDEBAR_DEFAULT_WIDTH_PX);
   const [heightPx, setHeightPx] = useState<number | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const isReading = snapshot.status === 'reading';
   const isReady = snapshot.status === 'ready';
-  const viewportWidth =
-    typeof window === 'undefined' ? SIDEBAR_DEFAULT_WIDTH_PX : window.innerWidth;
-  const viewportHeight =
-    typeof window === 'undefined' ? 800 : window.innerHeight;
+  const hasBody = hasBodyText(snapshot.normalizedText);
+  const togglePane = (): void => {
+    const next = toggleSidebarPane(paneState);
+    setPaneState(next);
+    onPaneToggle?.(next);
+  };
+  const [viewport, setViewport] = useState(() => ({
+    width: typeof window === 'undefined' ? SIDEBAR_DEFAULT_WIDTH_PX : window.innerWidth,
+    height: typeof window === 'undefined' ? 800 : window.innerHeight,
+  }));
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = (): void => {
+      setViewport((current) =>
+        current.width === window.innerWidth && current.height === window.innerHeight
+          ? current
+          : { width: window.innerWidth, height: window.innerHeight },
+      );
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+  const viewportWidth = viewport.width;
+  const viewportHeight = viewport.height;
   const availableHeight =
     resolveExpandedSidebarLayout(viewportHeight).availableHeightPx;
   const panelWidth = isFullscreen
@@ -317,9 +388,9 @@ export function Sidebar({
         type="button"
         className="docreview-float-button"
         aria-label={SIDEBAR_FLOAT_ARIA_LABEL}
-        onClick={() => setPaneState((current) => toggleSidebarPane(current))}
+        onClick={togglePane}
       >
-        {SIDEBAR_FLOAT_LABEL}
+        <InterfaceIcon name="document" size={18} />{SIDEBAR_FLOAT_LABEL}
       </button>
     );
   }
@@ -387,23 +458,31 @@ export function Sidebar({
         }}
       />
       <header className="docreview-header">
-        <span className="docreview-title">DocReview 核稿助手 <small className="docreview-version">{runningVersion}</small></span>
+        <div className="docreview-title">
+          <span className="docreview-brand"><InterfaceIcon name="document" size={19} /></span>
+          <span>DocReview</span>
+          <span className="docreview-product">核稿助手</span>
+          <small className="docreview-version">{runningVersion}</small>
+        </div>
         <div className="docreview-header-actions">
           <button
             type="button"
             className="docreview-collapse"
+            title={isFullscreen ? '退出全屏' : '全屏'}
             aria-label={isFullscreen ? '退出全屏侧栏' : '全屏显示核稿侧栏'}
             onClick={() => setIsFullscreen((current) => !current)}
           >
-            {isFullscreen ? '还原' : '全屏'}
+            <InterfaceIcon name={isFullscreen ? 'restore' : 'expand'} size={17} />
+            <span>{isFullscreen ? '还原' : '全屏'}</span>
           </button>
           <button
             type="button"
             className="docreview-collapse"
+            title={SIDEBAR_COLLAPSE_LABEL}
             aria-label={SIDEBAR_COLLAPSE_ARIA_LABEL}
-            onClick={() => setPaneState((current) => toggleSidebarPane(current))}
+            onClick={togglePane}
           >
-            {SIDEBAR_COLLAPSE_LABEL}
+            <InterfaceIcon name="collapse" size={17} /><span>{SIDEBAR_COLLAPSE_LABEL}</span>
           </button>
         </div>
       </header>
@@ -415,7 +494,7 @@ export function Sidebar({
         )}
         {isReady && (
           <p className="docreview-status docreview-ready">
-            已读取公文，共 {snapshot.charCount} 字
+            {hasBody ? `已读取公文，共 ${String(snapshot.charCount)} 字` : '已读取公文，公文没有正文'}
           </p>
         )}
         {isReady && listLabelsMessage !== null && listLabelsMessage.length > 0 && (
@@ -452,7 +531,7 @@ export function Sidebar({
               ?.focus();
           }}
         >
-          格式检查
+          <InterfaceIcon name="layout" size={17} />格式检查
         </button>
         <button
           type="button"
@@ -478,7 +557,7 @@ export function Sidebar({
               ?.focus();
           }}
         >
-          AI 核稿
+          <InterfaceIcon name="pen" size={17} />AI 核稿
         </button>
       </div>
       <div className="docreview-panels">
@@ -511,10 +590,14 @@ export function Sidebar({
                   onToggleIgnore={onToggleIgnore}
                   mutationOwner={mutationOwner}
                 />
-                {snapshot.preview !== null && (
+                {snapshot.preview !== null && hasBody && (
                   <details className="docreview-preview">
                     <summary className="docreview-preview-label">查看读取的正文</summary>
-                    <p className="docreview-preview-text">{snapshot.preview}</p>
+                    <p className="docreview-preview-text"><VisibleBreaks text={numberedPreview ?? snapshot.preview} /></p>
+                    {/* The page keeps only the opening part for display (2026-11-03 实测：像是没读全). */}
+                    {snapshot.charCount !== null && snapshot.charCount > snapshot.preview.length && (
+                      <p className="docreview-preview-label">以上为开头部分，核稿使用全文（共 {snapshot.charCount} 字）。</p>
+                    )}
                   </details>
                 )}
               </>
@@ -522,6 +605,9 @@ export function Sidebar({
           </div>
           <ChatPanel
             keyPresent={keyPresent}
+            documentStatus={snapshot.status}
+            documentText={snapshot.normalizedText}
+            mutationBusy={mutationOwner !== null}
             currentModel={currentModel}
             chat={chat}
             chatBusy={chatBusy}
@@ -551,6 +637,7 @@ export function Sidebar({
                 mutationOwner={mutationOwner}
                 writeLocked={review.writeLocked === true}
                 onApplyLayout={onApplyLayout}
+                hasBody={!isReady || hasBody}
               />
             )}
           </div>
@@ -558,7 +645,7 @@ export function Sidebar({
       </div>
       <footer className="docreview-footer">
         <button type="button" onClick={onRetry} disabled={mutationOwner !== null}>
-          重新读取
+          <InterfaceIcon name="refresh" size={15} />重新读取
         </button>
         <button type="button" disabled={copyStatus === 'copying'} onClick={(event) => {
           const container = event.currentTarget.parentElement;
@@ -571,7 +658,7 @@ export function Sidebar({
             layoutPerformance, layoutBusy, layoutApplyBusy, layoutFailed: layoutError !== null || layoutApplyError !== null,
             layoutReport, currentModel, modelRequests, extras: diagnosticExtras });
           void copyDiagnosticText(text, container).then((copied) => setCopyStatus(copied ? 'copied' : 'failed'));
-        }}>一键复制诊断信息</button>
+        }}><InterfaceIcon name="copy" size={14} />一键复制诊断信息</button>
         <span className="docreview-copy-status" role="status">
           {copyStatus === 'copied' ? '已复制（不含正文和密钥），可发给技术支持' : copyStatus === 'failed' ? '复制失败，请检查浏览器的剪贴板权限后重试' : copyStatus === 'copying' ? '正在复制…' : ''}
         </span>
@@ -611,8 +698,9 @@ function ReviewSection({
     return (
       <div className="docreview-review-requesting">
         <p className="docreview-review-status docreview-review-pending">
-          {answerStarted ? 'AI 正在整理核稿结果…' : 'AI 正在核稿，请稍候…'}
+          {answerStarted ? 'AI 正在写出核稿结果…' : 'AI 正在阅读和分析公文…'}
         </p>
+        <ReviewElapsed startedAt={review.startedAt ?? null} />
         {!answerStarted && thinking.length > 0 ? (
           <ReviewThinkingPreview text={thinking} />
         ) : null}
@@ -665,17 +753,39 @@ function ReviewSection({
   }
 
   // idle: show the block reason or the start button.
-  const blockMessage = describeIdleBlock(keyPresent, textLength, MAX_TEXT_UTF16);
+  const blockMessage = describeIdleBlock(keyPresent, textLength, MAX_TEXT_UTF16, hasBodyText(snapshot.normalizedText));
   if (blockMessage !== null) {
     return <p className="docreview-review-status docreview-review-blocked">{blockMessage}</p>;
   }
   return (
-    <div className="docreview-review-actions">
-      <p className="docreview-review-intro">AI 会检查错别字、漏字、语病和标点等问题，并给出修改建议。</p>
+    <div className="docreview-review-actions docreview-welcome">
+      <DocumentIllustration review />
+      <h2>AI 公文核稿</h2>
+      <p className="docreview-review-intro">检查错漏字、语病和标点，逐条对照原文与修改建议。</p>
       <button type="button" className="docreview-review-start" onClick={onStartReview}>
         开始核稿
       </button>
     </div>
+  );
+}
+
+/**
+ * Elapsed time of the running review, ticking each second (2026-11-04 用户同意：
+ * 等待 1～2 分钟时只有“正在核稿”).
+ */
+function ReviewElapsed({ startedAt }: { startedAt: number | null }) {
+  const [now, setNow] = useState(() => performance.now());
+  useEffect(() => {
+    if (startedAt === null) return undefined;
+    const timer = setInterval(() => setNow(performance.now()), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  if (startedAt === null) return null;
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
+  return (
+    <p className="docreview-review-note">
+      已用 {seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`}，通常需要 1～2 分钟。
+    </p>
   );
 }
 
@@ -695,7 +805,7 @@ function batchStatusText(batch: NonNullable<SidebarReviewState['batch']>): strin
   }
 }
 
-function ReviewResults({
+const ReviewResults = memo(function ReviewResults({
   review,
   onToggleAccept,
   onAcceptAll,
@@ -713,20 +823,46 @@ function ReviewResults({
   mutationOwner: 'text' | 'layout' | 'reveal' | null;
 }) {
   const [openedIgnored, setOpenedIgnored] = useState<readonly number[]>([]);
-  const pending = visibleReviewIssues(review.issues, review.ignored);
-  const ignored = ignoredReviewIssues(review.issues, review.ignored);
-  const safeCount = batchAcceptCandidates(review).length;
+  // Suggestions first, then reminders to verify (listed apart, 2026-11-04 用户同意).
+  const { pending, suggestions, reminders, ignored, acceptedSet, remaining, acceptableLeft } = useMemo(() => {
+    const nextPending = orderPendingIssues(visibleReviewIssues(review.issues, review.ignored));
+    const nextSuggestions = nextPending.filter(issue => !isVerificationReminder(issue));
+    const nextReminders = nextPending.filter(isVerificationReminder);
+    const nextIgnored = ignoredReviewIssues(review.issues, review.ignored);
+    const nextAcceptedSet = new Set(review.accepted);
+    let nextRemaining = 0;
+    let nextAcceptableLeft = 0;
+    for (const issue of nextSuggestions) {
+      if (!nextAcceptedSet.has(issue.candidateIndex)) {
+        nextRemaining += 1;
+        if (manualReviewReason(issue) === null) nextAcceptableLeft += 1;
+      }
+    }
+    return {
+      pending: nextPending,
+      suggestions: nextSuggestions,
+      reminders: nextReminders,
+      ignored: nextIgnored,
+      acceptedSet: nextAcceptedSet,
+      remaining: nextRemaining,
+      acceptableLeft: nextAcceptableLeft,
+    };
+  }, [review.issues, review.ignored, review.accepted]);
+  const safeCount = useMemo(() => batchAcceptCandidates(review).length, [review]);
   const batch = review.batch;
   const batchRunning = batch?.status === 'running' || batch?.status === 'stopping';
-  const remaining = pending.filter((issue) => !review.accepted.includes(issue.candidateIndex)).length;
+  const manualLeft = remaining - acceptableLeft;
   const elapsed = review.timing?.finished === true && review.timing.totalMs !== null
-    ? `本次核稿用时 ${formatDuration(review.timing.totalMs)}。` : '';
+    ? `本次核稿用时 ${formatDuration(review.timing.totalMs)}` : '';
 
   if (review.issues.length === 0) {
     return (
       <div className="docreview-review-result">
-        <p className="docreview-review-summary">未发现需要修改的问题。</p>
-        {elapsed && <p className="docreview-review-note">{elapsed}</p>}
+        <div className="docreview-clear">
+          <span><InterfaceIcon name="check" size={26} /></span>
+          <p className="docreview-review-summary">未发现需要修改的问题。</p>
+        </div>
+        {elapsed && <p className="docreview-review-note">{elapsed}。</p>}
       </div>
     );
   }
@@ -736,113 +872,147 @@ function ReviewResults({
     ignored.length > 0 ? `已忽略 ${ignored.length} 条` : '',
   ].filter(Boolean).join('，');
 
+  const renderIssue = (issue: (typeof pending)[number], ordinal: number) => {
+    const isAccepted = acceptedSet.has(issue.candidateIndex);
+    const manualReason = manualReviewReason(issue);
+    const revealReason = revealReviewReason(issue);
+    const acceptDisabled =
+      isAccepted ||
+      manualReason !== null ||
+      review.writeLocked === true ||
+      review.writeStatus === 'writing' ||
+      mutationOwner !== null;
+    const acceptLabel = isAccepted
+      ? '已修改'
+      : manualReason !== null
+        ? '需手动处理'
+        : review.writeStatus === 'writing'
+          ? '正在修改…'
+          : mutationOwner === 'reveal'
+            ? '定位中…'
+            : issue.members !== undefined
+              ? '接受本段修改'
+              : '接受';
+    return (
+      <li key={issue.candidateIndex} className="docreview-issue" data-accepted={isAccepted || undefined}>
+        <button
+          type="button"
+          className="docreview-issue-locate"
+          disabled={revealReason !== null || isAccepted || review.writeStatus === 'writing' || mutationOwner !== null}
+          onClick={(event) =>
+            onRevealIssue(
+              issue.candidateIndex,
+              event.nativeEvent.isTrusted,
+            )
+          }
+        >
+          <IssueBody issue={issue} ordinal={ordinal} locatable={revealReason === null && !isAccepted} />
+        </button>
+        {/* A plain reminder is already explained next to its quote. */}
+        {manualReason !== null && !(issue.originalText === issue.suggestedText && issue.manualReason === undefined) && (
+          <p className="docreview-issue-manual">{displayManualReason(manualReason)}</p>
+        )}
+        {manualReason === null && issue.boundaryReview === true && (
+          <p className="docreview-note">这条修改涉及分段，接受前会先检查段落格式。</p>
+        )}
+        {manualReason === null && issue.numberingChange !== undefined && (
+          <p className="docreview-note">{numberingChangeNote(issue.numberingChange)}</p>
+        )}
+        {manualReason === null && issue.numberingChange === undefined && issue.numberingGuard === true && (
+          <p className="docreview-note">这条修改会在段首写入序号，接受前会先确认该段没有自动编号。</p>
+        )}
+        <div className="docreview-issue-actions">
+          {issue.basis && (
+            <details className="docreview-basis-details">
+              <summary>查看依据</summary>
+              <p className="docreview-issue-basis">{issue.basis}</p>
+            </details>
+          )}
+          <button
+            type="button"
+            className={isAccepted ? 'docreview-issue-btn active' : 'docreview-issue-btn docreview-issue-accept'}
+            disabled={acceptDisabled}
+            onClick={(event) =>
+              onToggleAccept(
+                issue.candidateIndex,
+                event.nativeEvent.isTrusted,
+              )
+            }
+          >
+            {acceptLabel}
+          </button>
+          {/* An applied suggestion cannot be ignored any more. */}
+          {!isAccepted && <button
+            type="button"
+            className="docreview-issue-btn"
+            disabled={review.writeStatus === 'writing' || mutationOwner !== null}
+            onClick={() => onToggleIgnore(issue.candidateIndex)}
+          >
+            忽略
+          </button>}
+        </div>
+      </li>
+    );
+  };
+
   return (
     <div className="docreview-review-result">
-      <p className="docreview-review-summary">
-        {remaining > 0 ? `发现 ${remaining} 条修改建议` : '建议已全部处理'}
-        {counts && <span className="docreview-review-summary-sub">（{counts}）</span>}
-      </p>
-      <p className="docreview-review-note">
-        建议按正文顺序排列，点击建议可定位到原文。接受会直接修改公文，但不会自动保存，请核对后在 OA 中保存。{elapsed}
-      </p>
+      <div className="docreview-result-head">
+        <p className="docreview-review-summary">
+          {remaining === 0 ? (suggestions.length === 0 ? '未发现需要修改的问题' : '建议已全部处理')
+            : counts && acceptableLeft === 0 ? `还有 ${remaining} 条建议需手动处理`
+              : counts ? `还有 ${remaining} 条建议待处理` : `发现 ${remaining} 条修改建议`}
+          {reminders.length > 0 && <span className="docreview-review-reminders"> 另有 {reminders.length} 处需要核实</span>}
+          {counts && <span className="docreview-review-summary-sub">（{counts}）</span>}
+        </p>
+        {(safeCount > 0 || batchRunning) && <div className="docreview-batch-actions">
+          <button type="button" className="docreview-review-start"
+            disabled={safeCount === 0 || batchRunning || mutationOwner !== null || review.writeLocked === true || review.writeStatus === 'writing'}
+            onClick={(event) => onAcceptAll(event.nativeEvent.isTrusted)}>
+            一键接受（{safeCount} 条）
+          </button>
+          {batchRunning && <button type="button" className="docreview-issue-btn"
+            disabled={batch?.status === 'stopping'} onClick={(event) => onStopAcceptAll(event.nativeEvent.isTrusted)}>
+            {batch?.status === 'stopping' ? '正在停止…' : '停止'}
+          </button>}
+        </div>}
+      </div>
+      <p className="docreview-review-note">按正文顺序排列{elapsed && ` · ${elapsed}`}</p>
       {review.revealMessage !== undefined && review.revealMessage !== null && (
         <p className="docreview-review-status docreview-review-write">
           {review.revealMessage}
         </p>
       )}
       {pending.length > 0 && (
-          <section className="docreview-issue-group">
-            <div className="docreview-batch-actions">
-              <button type="button" className="docreview-review-start"
-                disabled={safeCount === 0 || batchRunning || mutationOwner !== null || review.writeLocked === true || review.writeStatus === 'writing'}
-                onClick={(event) => onAcceptAll(event.nativeEvent.isTrusted)}>
-                一键接受（{safeCount} 条）
-              </button>
-              {batchRunning && <button type="button" className="docreview-issue-btn"
-                disabled={batch?.status === 'stopping'} onClick={(event) => onStopAcceptAll(event.nativeEvent.isTrusted)}>
-                {batch?.status === 'stopping' ? '正在停止…' : '停止'}
-              </button>}
+        <section className="docreview-issue-group">
+          {batch !== undefined && batch !== null && <p role="status" className="docreview-batch-status">
+            {batchStatusText(batch)}
+          </p>}
+          {(batch === undefined || batch === null) && safeCount > 0 &&
+            <p className="docreview-batch-status">逐条修改公文，跳过手动项，遇错即停。</p>}
+          {!batchRunning && acceptableLeft === 0 && manualLeft > 0 &&
+            <p className="docreview-batch-status">剩下的 {manualLeft} 条无法自动修改，请对照各条说明在公文中手动修改，或点「忽略」。</p>}
+          {suggestions.length > 0 && (
+            <div className="docreview-diff-legend" aria-label="修订标记">
+              <span>修订对照</span>
+              <span><del>删除</del></span>
+              <span><ins>新增</ins></span>
+              <span><b>·</b> 空格</span>
             </div>
-            {batch !== undefined && batch !== null ? <p role="status" className="docreview-batch-status">
-              {batchStatusText(batch)}
-            </p> : <p className="docreview-batch-status">会逐条修改公文；需要手动处理的建议会跳过，出错时自动停止。</p>}
-            <p className="docreview-diff-legend"><span>红色删除线：删去的文字</span><span>绿色下划线：新增的文字</span><span>“·”表示空格</span></p>
-            <ul className="docreview-issue-list">
-              {pending.map((issue, index) => {
-                const isAccepted = review.accepted.includes(issue.candidateIndex);
-                const manualReason = manualReviewReason(issue);
-                const revealReason = revealReviewReason(issue);
-                const acceptDisabled =
-                  isAccepted ||
-                  manualReason !== null ||
-                  review.writeLocked === true ||
-                  review.writeStatus === 'writing' ||
-                  mutationOwner !== null;
-                const acceptLabel = isAccepted
-                  ? '已修改'
-                  : manualReason !== null
-                    ? '需手动处理'
-                    : review.writeStatus === 'writing'
-                      ? '正在修改…'
-                      : mutationOwner === 'reveal'
-                        ? '定位中…'
-                        : issue.members !== undefined
-                          ? '接受本段修改'
-                          : '接受';
-                return (
-                  <li key={issue.candidateIndex} className="docreview-issue" data-accepted={isAccepted || undefined}>
-                    <button
-                      type="button"
-                      className="docreview-issue-locate"
-                      disabled={revealReason !== null || isAccepted || review.writeStatus === 'writing' || mutationOwner !== null}
-                      onClick={(event) =>
-                        onRevealIssue(
-                          issue.candidateIndex,
-                          event.nativeEvent.isTrusted,
-                        )
-                      }
-                    >
-                      <IssueBody issue={issue} ordinal={index + 1} />
-                      {revealReason === null && !isAccepted && (
-                        <p className="docreview-issue-locate-hint">点击定位到原文</p>
-                      )}
-                    </button>
-                    {/* A plain reminder is already explained next to its quote. */}
-                    {manualReason !== null && !(issue.originalText === issue.suggestedText && issue.manualReason === undefined) && (
-                      <p className="docreview-issue-manual">{displayManualReason(manualReason)}</p>
-                    )}
-                    {manualReason === null && issue.boundaryReview === true && (
-                      <p className="docreview-note">这条修改涉及分段，接受前会先检查段落格式。</p>
-                    )}
-                    <div className="docreview-issue-actions">
-                      <button
-                        type="button"
-                        className={isAccepted ? 'docreview-issue-btn active' : 'docreview-issue-btn docreview-issue-accept'}
-                        disabled={acceptDisabled}
-                        onClick={(event) =>
-                          onToggleAccept(
-                            issue.candidateIndex,
-                            event.nativeEvent.isTrusted,
-                          )
-                        }
-                      >
-                        {acceptLabel}
-                      </button>
-                      <button
-                        type="button"
-                        className="docreview-issue-btn"
-                        disabled={review.writeStatus === 'writing' || mutationOwner !== null}
-                        onClick={() => onToggleIgnore(issue.candidateIndex)}
-                      >
-                        忽略
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
+          )}
+          <ul className="docreview-issue-list">
+            {suggestions.map((issue, index) => renderIssue(issue, index + 1))}
+          </ul>
+          {reminders.length > 0 && (
+            <details className="docreview-reminders">
+              <summary>需要你核实的地方（{reminders.length} 条）</summary>
+              <ul className="docreview-issue-list">
+                {reminders.map((issue, index) => renderIssue(issue, suggestions.length + index + 1))}
+              </ul>
+            </details>
+          )}
+        </section>
+      )}
       {ignored.length > 0 && (
         <ul className="docreview-issue-list docreview-issue-list-ignored">
           {ignored.map((issue) => {
@@ -895,16 +1065,24 @@ function ReviewResults({
       )}
     </div>
   );
+});
+
+/** What accepting an automatic-number change does, in plain language. */
+export function numberingChangeNote(change: { oldLabel: string; newLabel: string }): string {
+  const action = change.newLabel === '' ? '删去这一处编号' : `把这一处改为「${change.newLabel}」`;
+  return `「${change.oldLabel}」是自动编号。接受后，这一段及其后同组的自动编号会转为文字编号（显示的序号不变），再${action}。这条需单独接受，不参与一键接受。`;
 }
 
 function IssueBody({
   issue,
   hideTitle = false,
+  locatable = false,
   ordinal,
 }: {
   issue: SidebarReviewState['issues'][number];
   ordinal?: number;
   hideTitle?: boolean;
+  locatable?: boolean;
 }) {
   return (
     <>
@@ -913,15 +1091,19 @@ function IssueBody({
       ) : (
         <p className="docreview-issue-title">
           {ordinal !== undefined && <span className="docreview-issue-index">{ordinal}.</span>}
-          <span>
-            {issue.title}
-            <span className="docreview-issue-basis">{issue.basis}</span>
-          </span>
+          <span>{issue.title}</span>
+          {locatable && <span className="docreview-issue-locate-hint" title="点击定位到原文">
+            <InterfaceIcon name="locate" size={14} />定位原文
+          </span>}
         </p>
       )}
-      <ReviewComparison original={issue.originalText} suggested={issue.suggestedText} />
+      <ReviewComparison
+        original={issue.originalText}
+        suggested={issue.suggestedText}
+        isReminder={isVerificationReminder(issue)}
+      />
       <div className="docreview-explanation-box">
-        <span className="docreview-issue-label">说明</span>
+        <span className="docreview-issue-label"><InterfaceIcon name="info" size={14} />说明</span>
         <p className="docreview-issue-explanation">{issue.explanation}</p>
       </div>
       {issue.members !== undefined && (
@@ -933,7 +1115,11 @@ function IssueBody({
               </p>
               <p className="docreview-issue-basis">{member.basis}</p>
               {issue.manualReason !== undefined && (
-                <ReviewComparison original={member.originalText} suggested={member.suggestedText} />
+                <ReviewComparison
+                  original={member.originalText}
+                  suggested={member.suggestedText}
+                  isReminder={member.originalText === member.suggestedText}
+                />
               )}
             </div>
           ))}
@@ -971,7 +1157,7 @@ function LayoutItem({
       {item.expected !== null && <p className="docreview-layout-item-values">应为：{item.expected}</p>}
       {item.rows.length > 0 && (
         <details className="docreview-layout-details">
-          <summary>查看段落（{item.rows.length}）</summary>
+          <summary>{item.rowsTotal === undefined ? `查看段落（${item.rows.length}）` : `查看段落（前 ${item.rows.length} 段）`}</summary>
           <ul>
             {item.rows.map(row => (
               <li key={row.paragraph}>
@@ -994,7 +1180,7 @@ function LayoutItem({
   );
 }
 
-function LayoutSection({
+const LayoutSection = memo(function LayoutSection({
   report,
   locateMessage,
   onLocate,
@@ -1007,6 +1193,7 @@ function LayoutSection({
   mutationOwner,
   writeLocked,
   onApplyLayout,
+  hasBody,
 }: {
   report: LayoutReport | null;
   locateMessage: string | null;
@@ -1020,14 +1207,21 @@ function LayoutSection({
   mutationOwner: 'text' | 'layout' | 'reveal' | null;
   writeLocked: boolean;
   onApplyLayout: (trusted: boolean) => void;
+  /** False once the document was read and has no body text: nothing to check or apply. */
+  hasBody: boolean;
 }) {
-  const view = report === null ? null : buildLayoutView(report);
+  const view = useMemo(() => (report === null ? null : buildLayoutView(report)), [report]);
   const locateDisabled = busy || applyBusy || mutationOwner !== null;
   const tone = view === null ? 'idle' : view.problems.length > 0 ? 'problem' : view.uncertain.length > 0 ? 'uncertain' : 'ok';
   return (
     <section className="docreview-layout" aria-label="格式检查">
       {view === null ? (
-        <p className="docreview-layout-intro">按 GB/T 9704-2012《党政机关公文格式》检查纸张、页边距、字体、字号、行距和缩进等格式。</p>
+        <div className="docreview-welcome">
+          <DocumentIllustration />
+          <h2>公文格式检查</h2>
+          <p className="docreview-layout-intro">依据《党政机关公文格式》检查纸张、页边距、字体、字号、行距和缩进。</p>
+          <p className="docreview-standard">GB/T 9704-2012</p>
+        </div>
       ) : (
         <div className={`docreview-layout-summary docreview-layout-summary-${tone}`} role="status">
           <p className="docreview-layout-summary-title">{view.summary}</p>
@@ -1038,7 +1232,7 @@ function LayoutSection({
         <button
           type="button"
           className={view === null ? 'docreview-layout-start' : 'docreview-layout-start docreview-layout-secondary'}
-          disabled={busy || applyBusy}
+          disabled={busy || applyBusy || mutationOwner !== null || !hasBody}
           onClick={onStartLayout}
         >
           {busy ? '正在检查…' : view === null ? '开始检查' : '重新检查'}
@@ -1046,12 +1240,13 @@ function LayoutSection({
         <button
           type="button"
           className="docreview-layout-start docreview-layout-apply"
-          disabled={applyBusy || busy || mutationOwner !== null || writeLocked}
+          disabled={applyBusy || busy || mutationOwner !== null || writeLocked || !hasBody}
           onClick={(event) => onApplyLayout(event.nativeEvent.isTrusted)}
         >
           {applyBusy ? '正在套用…' : '套用标准格式'}
         </button>
       </div>
+      {!hasBody && <p role="status" className="docreview-layout-status">公文没有正文，暂无可检查或套用的格式。</p>}
       {locateMessage && <p role="status" className="docreview-layout-status">{locateMessage}</p>}
       {error !== null && (
         <p className="docreview-layout-status docreview-layout-error">{error}</p>
@@ -1062,34 +1257,21 @@ function LayoutSection({
       {applyMessage !== null && (
         <p role="status" className="docreview-layout-status docreview-layout-apply-message">{applyMessage}</p>
       )}
-      <p className="docreview-layout-note">套用会直接修改公文，但不会自动保存，请核对后在 OA 中保存。</p>
       {view !== null && (
         <div className="docreview-layout-report">
-          {view.savedComparison !== null && (
-            <div className="docreview-layout-compare">
-              <p>{view.savedComparison.note}</p>
-              {view.savedComparison.items.length > 0 && (
-                <details className="docreview-layout-details">
-                  <summary>查看已保存版本的问题（{view.savedComparison.items.length}）</summary>
-                  <ul className="docreview-layout-list">
-                    {view.savedComparison.items.map(item => (
-                      <LayoutItem key={item.key} item={item} locateDisabled onLocate={onLocate} />
-                    ))}
-                  </ul>
-                </details>
-              )}
-            </div>
-          )}
           {view.problems.length > 0 && (
-            <ul className="docreview-layout-list" aria-label="需要调整的项目">
-              {view.problems.map(item => (
-                <LayoutItem key={item.key} item={item} locateDisabled={locateDisabled} onLocate={onLocate} />
-              ))}
-            </ul>
+            <>
+              <p className="docreview-layout-group">需要调整 <span>{view.problems.length}</span></p>
+              <ul className="docreview-layout-list" aria-label="需要调整的项目">
+                {view.problems.map(item => (
+                  <LayoutItem key={item.key} item={item} locateDisabled={locateDisabled} onLocate={onLocate} />
+                ))}
+              </ul>
+            </>
           )}
           {view.uncertain.length > 0 && (
             <>
-              <p className="docreview-layout-group">需要人工确认</p>
+              <p className="docreview-layout-group">需要人工确认 <span>{view.uncertain.length}</span></p>
               <ul className="docreview-layout-list" aria-label="需要人工确认的项目">
                 {view.uncertain.map(item => (
                   <LayoutItem key={item.key} item={item} locateDisabled={locateDisabled} onLocate={onLocate} />
@@ -1097,22 +1279,25 @@ function LayoutSection({
               </ul>
             </>
           )}
-          {(view.passed.length > 0 || view.notApplicable.length > 0) && (
+          {(view.passed.length > 0 || view.notApplicable.length > 0 || view.notes.length > 0) && (
             <details className="docreview-layout-passed">
               <summary>已符合的项目（{view.passed.length}）</summary>
               {view.passed.length > 0 && <p>{view.passed.map(item => item.label).join('、')}</p>}
               {view.notApplicable.length > 0 && <p>本文未涉及：{view.notApplicable.join('、')}</p>}
+              {view.notes.map(note => <p key={note}>{note}</p>)}
             </details>
           )}
-          <p className="docreview-layout-note">{view.sourceNote}</p>
         </div>
       )}
     </section>
   );
-}
+});
 
-function ChatPanel({
+const ChatPanel = memo(function ChatPanel({
   keyPresent,
+  documentStatus,
+  documentText,
+  mutationBusy,
   currentModel,
   chat,
   chatBusy,
@@ -1120,71 +1305,121 @@ function ChatPanel({
   onSendChat,
 }: {
   keyPresent: boolean;
+  documentStatus: DocumentSessionSnapshot['status'];
+  documentText: string | null;
+  mutationBusy: boolean;
   currentModel: { id: string; label: string } | null;
   chat: readonly ChatTurn[];
   chatBusy: boolean;
   chatError: string | null;
-  onSendChat: (text: string) => void;
+  onSendChat: (text: string, onAccepted?: () => void) => void | boolean | Promise<void | boolean>;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [draft, setDraft] = useState('');
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const availability = { keyPresent, chatBusy, documentStatus, mutationBusy };
+  const availabilityRef = useRef(availability);
+  availabilityRef.current = availability;
+  const onSendChatRef = useRef(onSendChat);
+  onSendChatRef.current = onSendChat;
+  const controllerRef = useRef<ReturnType<typeof createChatSubmitController> | null>(null);
+  if (controllerRef.current === null) {
+    controllerRef.current = createChatSubmitController({
+      getDraft: () => draftRef.current,
+      setDraft: (next) => {
+        draftRef.current = next;
+        setDraft(next);
+      },
+      getAvailability: () => availabilityRef.current,
+      onSendChat: (text, onAccepted) => onSendChatRef.current(text, onAccepted),
+    });
+  }
+  const blockedReason = chatSendBlockedReason(availability);
+  const canSend = blockedReason === null;
+  const trimmedLength = draft.trim().length;
+  const lengthError = chatDraftLengthError(draft);
   return (
     <section className="docreview-chat" aria-label="与 AI 讨论建议">
-      <p className="docreview-chat-title">
-        与 AI 讨论
-        {currentModel !== null && <span className="docreview-chat-model">模型：{currentModel.label}</span>}
-      </p>
-      <div className="docreview-chat-log">
-        {chat.length === 0 && (
-          <p className="docreview-chat-empty">可以就核稿建议提问，例如这条该不该改、怎么改更合适。对话不会修改公文。</p>
+      <button type="button" className="docreview-chat-title" aria-expanded={expanded}
+        aria-controls="docreview-chat-content" onClick={() => setExpanded(value => !value)}>
+        <InterfaceIcon name="chat" size={18} />与 AI 讨论
+        {chatBusy ? <span className="docreview-chat-model">正在回复…</span>
+          : currentModel !== null && <span className="docreview-chat-model">模型：{currentModel.label}</span>}
+        <InterfaceIcon name="chevron" />
+      </button>
+      <div className="docreview-chat-content" id="docreview-chat-content" hidden={!expanded}>
+        <div className="docreview-chat-log">
+          {chat.length === 0 && (
+            <p className="docreview-chat-empty">可以询问修改理由或其他写法。对话不会修改公文。</p>
+          )}
+          {documentStatus === 'ready' && documentText !== null && documentText.length > MAX_TEXT_UTF16 && (
+            <p className="docreview-chat-empty">
+              当前公文共 {documentText.length} 字，受传输上限限制，对话仅发送前 {clipChatText(documentText, MAX_TEXT_UTF16).length} 字。
+            </p>
+          )}
+          {chat.map((turn, index) => (
+            <p
+              key={`${turn.role}-${index}`}
+              className={
+                turn.role === 'user'
+                  ? 'docreview-chat-bubble docreview-chat-user'
+                  : 'docreview-chat-bubble docreview-chat-assistant'
+              }
+              data-failed={turn.failed === true ? 'true' : undefined}
+            >
+              {turn.text}
+              {turn.failed === true && '（发送失败）'}
+            </p>
+          ))}
+          {chatBusy && <p className="docreview-chat-empty">AI 正在回复…</p>}
+          {blockedReason !== null && !chatBusy && keyPresent && (
+            <p className="docreview-chat-empty">{blockedReason}</p>
+          )}
+          {chatError !== null && (
+            <p className="docreview-chat-error">{chatError}</p>
+          )}
+        </div>
+        {lengthError !== null && (
+          <p className="docreview-chat-error">{lengthError}</p>
         )}
-        {chat.map((turn, index) => (
-          <p
-            key={`${turn.role}-${index}`}
-            className={
-              turn.role === 'user'
-                ? 'docreview-chat-bubble docreview-chat-user'
-                : 'docreview-chat-bubble docreview-chat-assistant'
-            }
+        {trimmedLength > 0 && lengthError === null && (
+          <p className="docreview-chat-counter">{trimmedLength} / {MAX_CHAT_MESSAGE_CHARS}</p>
+        )}
+        <div className="docreview-chat-compose">
+          <textarea
+            className="docreview-chat-input"
+            aria-label="向 AI 提问"
+            rows={2}
+            disabled={!keyPresent || chatBusy}
+            placeholder={blockedReason ?? '输入问题，按回车发送'}
+            value={draft}
+            onChange={(event) => {
+              draftRef.current = event.target.value;
+              setDraft(event.target.value);
+            }}
+            onKeyDown={(event) => {
+              void controllerRef.current!.handleKeyDown({
+                key: event.key,
+                shiftKey: event.shiftKey,
+                isComposing: event.nativeEvent.isComposing,
+                keyCode: event.keyCode,
+                preventDefault: () => event.preventDefault(),
+              });
+            }}
+          />
+          <button
+            type="button"
+            className="docreview-issue-btn"
+            disabled={!canSend || trimmedLength === 0 || lengthError !== null}
+            onClick={() => {
+              void controllerRef.current!.submit();
+            }}
           >
-            {turn.text}
-          </p>
-        ))}
-        {chatBusy && <p className="docreview-chat-empty">AI 正在回复…</p>}
-        {chatError !== null && (
-          <p className="docreview-chat-error">{chatError}</p>
-        )}
-      </div>
-      <div className="docreview-chat-compose">
-        <textarea
-          className="docreview-chat-input"
-          rows={2}
-          disabled={!keyPresent || chatBusy}
-          placeholder={keyPresent ? '输入问题，按回车发送' : '请先在扩展设置中配置模型'}
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key !== 'Enter' || event.shiftKey) return;
-            event.preventDefault();
-            const text = draft.trim();
-            if (text.length === 0 || chatBusy || !keyPresent) return;
-            setDraft('');
-            onSendChat(text);
-          }}
-        />
-        <button
-          type="button"
-          className="docreview-issue-btn"
-          disabled={!keyPresent || chatBusy || draft.trim().length === 0}
-          onClick={() => {
-            const text = draft.trim();
-            if (text.length === 0) return;
-            setDraft('');
-            onSendChat(text);
-          }}
-        >
-          发送
-        </button>
+            发送
+          </button>
+        </div>
       </div>
     </section>
   );
-}
+});

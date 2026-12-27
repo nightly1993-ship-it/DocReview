@@ -39,13 +39,17 @@ const MESSAGE_CONTEXT: Readonly<Record<string, SenderContext>> = {
   'docreview-cancel-model': 'oa-page',
   'docreview-model-heartbeat': 'oa-page',
   'docreview-write': 'oa-page',
+  'docreview-numbering-read': 'oa-page',
+  'docreview-numbering-convert': 'oa-page',
   'docreview-reveal': 'oa-page',
   'docreview-wps-target': 'oa-page',
   'docreview-layout-read': 'oa-page',
   'docreview-layout-live-read': 'oa-page',
-  'docreview-list-labels-read': 'oa-page',
   'docreview-layout-apply': 'oa-page',
 };
+
+/** Every message type with a sender rule; anything else is refused. */
+export const POLICY_MESSAGE_TYPES: readonly string[] = Object.keys(MESSAGE_CONTEXT);
 
 /** The OA page identity (tab + document) of an approved page sender, else null. */
 export function oaPageTarget(

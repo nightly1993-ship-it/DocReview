@@ -101,6 +101,16 @@ describe('bounded paragraph boundary assignments', () => {
       expect(h.writes).toBe(0);
     });
 
+  it.each([
+    ['four paragraphs', '甲段\r乙段\r丙段\r丁段', '甲段乙段\n丙段\n丁段'],
+    ['2048 characters', '甲'.repeat(2046) + '\r乙', '甲'.repeat(2046) + '乙'],
+  ])('writes exactly at the cross-paragraph limit: %s', async (_name, original, suggestion) => {
+    // Audit A-05: only the refusing side of the 4-paragraph / 2048-character limit was tested.
+    const h = host(original + '\r末段');
+    expect(await write(original, suggestion)).toMatchObject({ ok: true });
+    expect(h.writes).toBe(1);
+  });
+
   it('refuses unknown paragraph encoding and mixed EOLs', async () => {
     for (const source of ['甲乙', '甲乙\r末段\n终段']) {
       const h = host(source);

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { API_ADAPTERS, consumeCompletionsSseData, createCompletionsSseAssembly, usesCompletionsSse } from '../../../src/review/provider/api-adapters';
+import { API_ADAPTERS, chatIncompleteDetail, codexSseOutputText, consumeCompletionsSseData, createCompletionsSseAssembly, usesCompletionsSse } from '../../../src/review/provider/api-adapters';
 import { authBindingOf, createDeepSeekPreset, parseStoredProfile, validateProviderDraft, type ProviderProfile } from '../../../src/review/provider/provider-profile';
 import { configuredModelsUrl, parseConfiguredModelsResponse, runModelsDiscovery } from '../../../src/review/provider/model-discovery';
 import { getProviderPreset, profileForPresetModel } from '../../../src/review/provider/model-catalog';
@@ -73,6 +73,37 @@ describe('complete answers only', () => {
     expect(API_ADAPTERS[api].extractReview(JSON.stringify(body))).toEqual({ ok: false, detail: 'length-cap' });
     expect(API_ADAPTERS[api].extractChat(JSON.stringify(body))).toBeUndefined();
   });
+  it.each([
+    ['openai-completions', { choices: [{ finish_reason: 'length', message: { content: answer } }] }, 'length-cap'],
+    ['openai-completions', { choices: [{ finish_reason: 'content_filter', message: { content: answer } }] }, 'completion-incomplete'],
+    ['openai-responses', { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [] }, 'length-cap'],
+    ['anthropic-messages', { stop_reason: 'max_tokens', content: [] }, 'length-cap'],
+    ['google-generative-ai', { candidates: [{ finishReason: 'SAFETY' }] }, 'completion-incomplete'],
+    ['openai-completions', { choices: [{ finish_reason: 'stop', message: { content: '' } }] }, undefined],
+  ] as const)('says why a %s chat answer is missing (audit A-09)', (api, body, detail) => {
+    expect(chatIncompleteDetail(api, JSON.stringify(body))).toBe(detail);
+  });
+  it('says why a raw Codex chat stream is missing (audit A-09)', () => {
+    const incomplete = `data: ${JSON.stringify({ type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } })}\n\n`;
+    expect(chatIncompleteDetail('openai-codex-responses', incomplete)).toBe('length-cap');
+    expect(chatIncompleteDetail('openai-codex-responses', 'data: {"type":"error"}\n\n')).toBe('completion-incomplete');
+  });
+  it.each([
+    ['length', undefined], ['content_filter', undefined], ['stop', answer],
+  ])('takes a raw completions stream only when it finished with stop: %s (audit A-09)', (finish, expected) => {
+    const sse = `data: ${JSON.stringify({ choices: [{ delta: { content: answer }, finish_reason: finish }] })}\n\ndata: [DONE]\n\n`;
+    expect(API_ADAPTERS['openai-completions'].extractChat(sse)?.text).toBe(expected);
+  });
+  it('does not take a raw completions stream that only says [DONE] or reports an error (audit A-09)', () => {
+    const chunk = `data: ${JSON.stringify({ choices: [{ delta: { content: answer } }] })}\n\n`;
+    expect(API_ADAPTERS['openai-completions'].extractChat(`${chunk}data: [DONE]\n\n`)).toBeUndefined();
+    const errored = `${chunk}data: ${JSON.stringify({ error: { message: 'x' } })}\n\ndata: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`;
+    expect(API_ADAPTERS['openai-completions'].extractChat(errored)).toBeUndefined();
+  });
+  it('does not take a Codex stream that ends with [DONE] but no response.completed (audit A-09)', () => {
+    const delta = `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: answer })}\n\n`;
+    expect(codexSseOutputText(`${delta}data: [DONE]\n\n`)).toBeUndefined();
+  });
   it.each(['tool_use', 'refusal', 'pause_turn'])('does not accept Anthropic %s as a completed review', stop_reason => {
     expect(API_ADAPTERS['anthropic-messages'].extractReview(JSON.stringify({ stop_reason, content: [{ type: 'text', text: answer }] })).ok).toBe(false);
   });
@@ -106,6 +137,7 @@ describe('configured same-origin model discovery', () => {
     ['preset-deepseek', 'https://api.deepseek.com/models'],
     ['preset-openrouter', 'https://openrouter.ai/api/v1/models'],
     ['preset-glm-coding-plan', 'https://open.bigmodel.cn/api/coding/paas/v4/models'],
+    ['preset-bailian-token-plan', 'https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/models'],
   ])('derives %s without adding an origin', (id, url) => {
     expect(configuredModelsUrl(getProviderPreset(id)!.profile)).toBe(url);
   });
@@ -121,7 +153,8 @@ describe('configured same-origin model discovery', () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.models).toHaveLength(512);
-      expect(result.models[0]!.id).toBe(p.model);
+      expect(result.models[0]!.id).toBe('chat-0');
+      expect(result.models.at(-1)!.id).toBe(p.model);
       expect(new Set(result.models.map(m => m.id)).size).toBe(512);
       expect(result.models.some(m => /embedding|image-only/.test(m.id))).toBe(false);
     }

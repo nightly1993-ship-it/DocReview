@@ -17,6 +17,7 @@ import type { RuleCatalog } from './rule-catalog';
 import {
   expandToUniqueSlice,
   findPreferredOccurrences,
+  MAX_SOURCE_CONTEXT,
 } from './source-locate';
 
 export interface ResolveIssuesInput {
@@ -83,6 +84,10 @@ export function resolveIssues(input: ResolveIssuesInput): ResolutionReport {
       expandedOriginal.slice(0, inner) +
       candidate.suggestedText +
       expandedOriginal.slice(inner + candidate.originalText.length);
+    if (expandedSuggested.length > MAX_SOURCE_CONTEXT) {
+      rejected.push({ candidateIndex: i, reason: 'source-ambiguous' });
+      continue;
+    }
     const normalizedRange: TextRange = expanded;
     const rawRange = mapNormalizedRangeToRaw(
       boundaryMap,

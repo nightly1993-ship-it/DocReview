@@ -206,7 +206,9 @@ describe('provider profile', () => {
       'preset-chatgpt-codex',
       'preset-supergrok',
       'preset-glm-coding-plan',
+      'preset-ark-coding-plan',
       'preset-ark-agent-plan',
+      'preset-bailian-token-plan',
     ]) {
       const profile = getProviderPreset(id)!.profile;
       expect(parseStoredProfile(profile), id).toEqual(profile);
@@ -251,5 +253,20 @@ describe('provider profile', () => {
     };
     expect(parseStoredProfile(google)).not.toBeNull();
     expect(parseStoredProfile({ ...google, chatPath: '/v1beta/generateContent' })).toBeNull();
+  });
+
+  it('rejects tampered preset-claude-local pointing to a non-loopback host in parseStoredProfile', () => {
+    const localPreset = getProviderPreset('preset-claude-local')!.profile;
+    expect(parseStoredProfile(localPreset)).not.toBeNull();
+    expect(parseStoredProfile({ ...localPreset, baseUrl: 'https://evil.example/v1' })).toBeNull();
+    expect(parseStoredProfile({ ...localPreset, apiKeyStyle: 'x-api-key' as const })).toBeNull();
+  });
+
+  it('rejects origin-hijacking chatPath values in both validateProviderDraft and parseStoredProfile', () => {
+    const base = createDeepSeekPreset();
+    for (const chatPath of ['.evil.com/v1/chat', '@evil.com/v1/chat', '//evil.com/v1/chat', '/v1/chat?host=evil']) {
+      expect(validateProviderDraft({ ...base, chatPath }).ok, chatPath).toBe(false);
+      expect(parseStoredProfile({ ...base, chatPath }), chatPath).toBeNull();
+    }
   });
 });

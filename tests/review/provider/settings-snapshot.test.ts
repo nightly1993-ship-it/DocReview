@@ -29,8 +29,14 @@ describe('batched settings snapshot', () => {
     expect((await store.getSettingsSnapshot()).connections[profiles[0]!.id]).toBeUndefined();
     memory[`providerSecretGen:${profiles[1]!.id}`] = 2;
     expect((await store.getSettingsSnapshot()).connections[profiles[1]!.id]).toBeUndefined();
-    // A storage change can invalidate initialization; it never invalidates
-    // credential generation checks or returns a persisted snapshot.
+    // A storage change can invalidate initialization; lock-free fast path re-probes
+    // without acquiring migration locks when all migrations are already complete,
+    // and re-acquires locks when a migration marker is cleared.
+    getMany.mockClear();
+    store.invalidateInitialization(); await store.getSettingsSnapshot();
+    expect(withLock).not.toHaveBeenCalled();
+    expect(getMany).toHaveBeenCalledTimes(3);
+    delete memory.modelOutputBudgetUpgradeV239;
     store.invalidateInitialization(); await store.getSettingsSnapshot();
     expect(withLock).toHaveBeenCalled();
   });

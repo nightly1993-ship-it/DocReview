@@ -13,11 +13,13 @@
 | R07–R08 | 精确多匹配与零匹配 |
 | R09–R10 | 段落边界变化与相互冲突 |
 | R11–R12 | 重复标题的唯一上下文与单元格边界 |
-| R13 | 编号未知的疑似漏号保留手动卡，普通修订继续 |
+| R13 | 编号未知的疑似漏号须写入时确认无自动编号，普通修订继续 |
 
 每个可写卡经真实生产 `protectNumberingSuggestions → organizeParagraphReview → resolveIssues → executeOneShotWrite` 函数，在模拟 WPS 上按序执行，比较完整最终文字和写入次数。其余入口测试补充可信点击、并发、旧会话、真实文本变化和恢复坐标；版式测试复用现有生产引擎合成宿主。
 
 2.1.8 用户授权自动编号保护后，R05/R11 的新增序号期望由写入调整为手动核对（输入不变），对应 A05 新验收规则；不是放宽定位检查。新增 `docx-numbering.test.ts`、`numbering-context.test.ts` 及真实入口用例已纳入统一场景命令，覆盖编号解析/样式层级/取消/模板、正文不匹配、消息白名单、各 API 协议提示和补号拒写、同段普通文字继续接受。
+
+2.1.59 用户要求 AI 能修改编号（自动编号和文字编号）：R05/R11/R13 的补号卡不再在呈现时转手动，而是带 `numberingGuard` 写入，由 MAIN 在原生模型上实时确认该段没有自动编号后才赋值。本场景宿主只有公开接口、没有已核对构建的原生模型，因此按 `unverified-editor` 在赋值前拒写，输入与期望全文均未改变（新增 `guarded` 期望）。已核对构建上的放行与拒写见 `tests/wps/native-boundary-write.test.ts`，自动编号转换见 `tests/wps/one-shot-numbering.test.ts`。
 
 局限：模拟 Range 不能证明真实 WPS 格式保持、保存落盘、协作兼容或性能；真实环境另看 `docs/pilot/acceptance.md`。拒写案例不能证明模型建议正确。
 

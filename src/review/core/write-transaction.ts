@@ -207,7 +207,7 @@ export function locateUniqueRawRange(
 
 /**
  * Read-only jump locator: first raw occurrence, including when the snippet
- * appears more than once. Accept/write still uses locateUniqueRawRange.
+ * appears more than once. Accept/write resolves unique spans via resolveIssues / source-locate.
  */
 const REVEAL_FOLD_SPACE = /[\u3000\u00a0\u2000-\u200A\u202F\u205F \t\n\r]/u;
 const REVEAL_MIN_FOLDED = 4;
@@ -289,9 +289,13 @@ export function locateRevealRawRange(
 ): { start: number; end: number; occurrenceCount: number } | null {
   if (originalText.length === 0) return null;
   const trimmed = originalText.trim();
-  for (const source of [originalText, trimmed]) {
+  const sources = trimmed !== originalText && trimmed.length > 0 ? [originalText, trimmed] : [originalText];
+  const seenRawNeedles = new Set<string>();
+  for (const source of sources) {
     if (source.length === 0) continue;
     for (const needle of originalTextNeedles(source)) {
+      if (seenRawNeedles.has(needle)) continue;
+      seenRawNeedles.add(needle);
       const positions = findPreferredOccurrences(rawText, needle);
       if (positions.length === 0) continue;
       let start = positions[0]!;
@@ -311,10 +315,13 @@ export function locateRevealRawRange(
     }
   }
   const snapshot = normalizeLineEndings(rawText);
-  for (const source of [originalText, trimmed]) {
+  const seenNormNeedles = new Set<string>();
+  for (const source of sources) {
     if (source.length === 0) continue;
     for (const needle of originalTextNeedles(source)) {
       const normalizedNeedle = needle.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      if (seenNormNeedles.has(normalizedNeedle)) continue;
+      seenNormNeedles.add(normalizedNeedle);
       const positions = findPreferredOccurrences(
         snapshot.normalizedText,
         normalizedNeedle,
@@ -346,6 +353,35 @@ export function locateRevealRawRange(
     }
   }
   return locateFoldedRevealRange(rawText, originalText);
+}
+
+/**
+ * A layout locator for a paragraph whose text is not unique carries its
+ * neighbours (“前文\n本段\n后文”). Once the whole locator matched once,
+ * narrows the range to the paragraph itself; a blank paragraph, or one that
+ * cannot be found exactly inside the match, keeps the whole range.
+ */
+export function focusLayoutAnchorRange(
+  rawText: string,
+  range: { start: number; end: number },
+  anchor: string,
+): { start: number; end: number } {
+  const parts = anchor.split('\n');
+  const own = parts[1];
+  if (parts.length !== 3 || own === undefined || own.trim() === '') return range;
+  const matched = rawText.slice(range.start, range.end);
+  const lead = parts[0]!;
+  let searchFrom = lead.length;
+  if (lead.length > 0) {
+    const brk = /\r\n|\r|\n/u.exec(matched.slice(lead.length));
+    if (brk !== null) searchFrom = lead.length + brk.index + brk[0].length;
+  } else {
+    const brk = /^(?:\r\n|\r|\n)/u.exec(matched);
+    if (brk !== null) searchFrom = brk[0].length;
+  }
+  const at = matched.indexOf(own, searchFrom);
+  if (at < 0) return range;
+  return { start: range.start + at, end: range.start + at + own.length };
 }
 
 export function isRestoreVerified(

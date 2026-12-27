@@ -9,6 +9,8 @@ export default defineConfig(
     'coverage/**',
     'node_modules/**',
     'experiments/wps-probe/**',
+    // 开发用实测样本工具：注入浏览器执行的脚本与本机小工具，不属于产品代码。
+    'experiments/live-fixtures/**',
     'docs/archive/**',
   ]),
   eslint.configs.recommended,
@@ -60,6 +62,8 @@ export default defineConfig(
         console: 'readonly',
         process: 'readonly',
         URL: 'readonly',
+        fetch: 'readonly',
+        AbortSignal: 'readonly',
       },
     },
   },

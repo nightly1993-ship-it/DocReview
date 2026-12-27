@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   expectedAfterNormalized,
+  focusLayoutAnchorRange,
   isRestoreVerified,
   isReviewedSessionCurrent,
   isWriteVerified,
@@ -71,6 +72,25 @@ describe('locateUniqueRawRange', () => {
 
   it('returns null when the original appears twice', () => {
     expect(locateUniqueRawRange('是是', '是')).toBeNull();
+  });
+});
+
+describe('focusLayoutAnchorRange', () => {
+  // 2026-11-03 实测：落款“深圳湾科技发展有限公司”也是标题开头，单凭本段文字定位不唯一。
+  const text = '深圳湾科技发展有限公司关于报告\r正文。\r \r深圳湾科技发展有限公司\r2026年10月29日\r';
+  it('selects only the paragraph once its neighbours made the locator unique', () => {
+    const anchor = ' \n深圳湾科技发展有限公司\n2026年10月29日';
+    const match = locateRevealRawRange(text, anchor)!;
+    expect(match.occurrenceCount).toBe(1);
+    const focused = focusLayoutAnchorRange(text, match, anchor);
+    expect(text.slice(focused.start, focused.end)).toBe('深圳湾科技发展有限公司');
+    expect(focused.start).toBe(text.lastIndexOf('深圳湾'));
+  });
+  it('keeps the whole range for a blank paragraph or a plain locator', () => {
+    const blank = { start: 16, end: 23 };
+    expect(focusLayoutAnchorRange(text, blank, '正文。\n\n深圳湾')).toBe(blank);
+    expect(focusLayoutAnchorRange(text, blank, '正文。')).toBe(blank);
+    expect(focusLayoutAnchorRange(text, { start: 0, end: 5 }, 'x\n不在范围内\ny')).toEqual({ start: 0, end: 5 });
   });
 });
 

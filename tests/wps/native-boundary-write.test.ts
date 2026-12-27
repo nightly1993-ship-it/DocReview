@@ -88,6 +88,7 @@ function editor(text: string, options: {
     },
   };
   const native = {
+    contentControls: { collect: () => state.counts.ContentControls === 0 ? [] : [{}] },
     getMainTextLength: () => cells.length,
     getDataLogic: () => logic,
     viewSettings: { utils: {
@@ -173,10 +174,13 @@ describe('native §4.1 gate on verified builds', () => {
     expect(h.raw()).toContain('旧');
   });
 
-  it('still refuses an edit span that would consume hidden deleted text', async () => {
-    const h = editor('甲段\r旧乙段内容\r末段\r', { deleted: [[3, 4]] });
-    expect(await write(h, '甲段\r乙段内容', '甲段丙段内容')).toMatchObject({ ok: false, stage: 'revision-overlap' });
-    expect(h.state.writes).toHaveLength(0);
+  // 2.1.67（用户 2026-11-04 决定）：覆盖已删除修订的修改以一次赋值写入，被删文字仍为删除。
+  it('writes an edit span that covers hidden deleted text, keeping it deleted', async () => {
+    const h = editor('甲段\r旧乙段内容\r末段\r', { deleted: [[3, 4]], tracked: true });
+    expect(await write(h, '甲段\r乙段内容', '甲段丙段内容')).toMatchObject({ ok: true });
+    expect(h.state.writes).toHaveLength(1);
+    expect(h.visible()).toBe('甲段丙段内容\r末段\r');
+    expect(h.raw()).toContain('旧');
   });
 
   it('splits under track changes', async () => {
@@ -258,6 +262,42 @@ describe('refuses before any assignment, with the reason', () => {
 });
 
 describe('verifies the result against a fresh native snapshot', () => {
+  it.each(['bold', 'controls', 'view'] as const)('A-04: locks if %s changes after the assignment', async change => {
+    const h = editor('第一段\r第二段\r末段\r', { tracked: true });
+    h.state.afterWrite = () => {
+      if (change === 'bold') h.cells().find(cell => cell.c === '二')!.char.bold = true;
+      if (change === 'controls') h.state.counts.ContentControls = 1;
+      if (change === 'view') h.state.hiddenMode = false;
+    };
+    expect(await write(h, '第一段\r第二段', '第一段第二段')).toEqual({ ok: false, errorCode: 'verify-failed' });
+    expect(h.state.writes).toHaveLength(1);
+  });
+
+  it('A-04: rejects a simultaneous change of both sides of a join during final range lookup', async () => {
+    const h = editor('第一段\r第二段\r末段\r');
+    const d = h.api.Application.ActiveDocument;
+    const range = d.Range;
+    d.Range = (a, b) => {
+      if (a === 2 && b === 4) {
+        h.cells()[2]!.char.bold = true;
+        h.cells()[4]!.char.bold = true;
+      }
+      return range(a, b);
+    };
+    expect(await write(h, '第一段\r第二段', '第一段第二段'))
+      .toMatchObject({ ok: false, errorCode: 'boundary-unsupported', reason: 'character-format' });
+    expect(h.state.writes).toHaveLength(0);
+  });
+
+  it('A-20: verifies a split and restores the CRLF source', async () => {
+    const h = editor('甲乙\r\n丙\r\n');
+    const result = await write(h, '甲乙', '甲\n乙');
+    expect(result).toMatchObject({ ok: true, restoreRange: { start: 0, end: 4 } });
+    expect(h.visible()).toBe('甲\r\n乙\r\n丙\r\n');
+    expect(await restore(result, '甲乙', '甲\n乙')).toMatchObject({ ok: true });
+    expect(h.visible()).toBe('甲乙\r\n丙\r\n');
+  });
+
   it('locks when the editor changes the merged paragraph format', async () => {
     const h = editor('第一段的文字\r第二段文字\r末段\r');
     h.state.afterWrite = () => {
@@ -281,5 +321,71 @@ describe('verifies the result against a fresh native snapshot', () => {
       if (mark?.paragraph) mark.paragraph.list_id = 5;
     };
     expect(await write(h, '第一段的文字\r第二段文字', '第一段的文字第二段文字')).toEqual({ ok: false, errorCode: 'verify-failed' });
+  });
+});
+
+describe('numbering guard for a typed paragraph-start number (2.1.59)', () => {
+  const guarded = (h: Editor, originalText: string, suggestedText: string) => {
+    const at = h.visible().indexOf(originalText);
+    return executeOneShotWrite({ phase: 'write', rawStart: at, rawEnd: at + originalText.length,
+      originalText, suggestedText, numberingGuard: true });
+  };
+
+  it('writes the number when the paragraph has no automatic number', async () => {
+    const h = editor('投资后评价工作总体情况\r国风投项目由\r');
+    expect(await guarded(h, '投资后评价工作总体情况', '一、投资后评价工作总体情况')).toMatchObject({ ok: true });
+    expect(h.visible()).toBe('一、投资后评价工作总体情况\r国风投项目由\r');
+  });
+
+  it('refuses before writing when the editor shows an automatic number there', async () => {
+    const h = editor('投资后评价工作总体情况\r国风投项目由\r', {
+      paragraph: (index) => (index === 0 ? { list_id: 3210745659, autoNum: true } : {}),
+    });
+    expect(await guarded(h, '投资后评价工作总体情况', '一、投资后评价工作总体情况'))
+      .toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'numbering' });
+    expect(h.state.writes).toEqual([]);
+  });
+
+  it('refuses on an editor whose native model cannot confirm it', async () => {
+    const h = editor('投资后评价工作总体情况\r国风投项目由\r');
+    vi.stubGlobal('performance', { getEntriesByType: () => [{ name: 'https://wps.example/other.js' }] });
+    expect(await guarded(h, '投资后评价工作总体情况', '一、投资后评价工作总体情况'))
+      .toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'unverified-editor' });
+    expect(h.state.writes).toEqual([]);
+  });
+
+  it('A-04: refuses boundary write if character bold changes during final async Range read', async () => {
+    const h = editor('第一段的文字\r第二段文字\r');
+    const doc = h.api.Application.ActiveDocument;
+    const origRange = doc.Range;
+    let mutated = false;
+    doc.Range = (start: number, end: number) => {
+      const rangeObj = origRange(start, end);
+      return {
+        ContentControls: rangeObj.ContentControls,
+        get Text() {
+          if (!mutated && start === 5 && end === 7) {
+            mutated = true;
+            h.cells()[5]!.char = { ...h.cells()[5]!.char, bold: true };
+          }
+          return rangeObj.Text;
+        },
+        set Text(value: string) {
+          rangeObj.Text = value;
+        },
+      };
+    };
+    const result = await write(h, '第一段的文字\r第二段文字', '第一段的文字第二段文字');
+    expect(mutated).toBe(true);
+    expect(result).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: 'character-format' });
+    expect(h.state.writes).toEqual([]);
+  });
+
+  it('A-20: verifies CRLF boundary join using raw normalized span offsets', async () => {
+    const h = editor('第一段\r\n第二段\r\n');
+    const original = '第一段\r\n第二段';
+    const result = await write(h, original, '第一段第二段');
+    expect(result).toMatchObject({ ok: true });
+    expect(h.visible()).toBe('第一段第二段\r\n');
   });
 });

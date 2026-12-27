@@ -70,25 +70,53 @@ export function expandToUniqueSlice(
   maxExtra: number = MAX_UNIQUE_EXPAND,
 ): { start: number; end: number } | null {
   if (start < 0 || end > haystack.length || end <= start) return null;
-  let left = start;
-  let right = end;
-  if (occursOnce(haystack, left, right)) return { start: left, end: right };
-  let extra = 0;
-  while (extra < maxExtra && right - left < MAX_SOURCE_CONTEXT) {
-    let grew = false;
-    if (left > 0) {
-      left -= 1;
-      extra += 1;
-      grew = true;
-      if (occursOnce(haystack, left, right)) return { start: left, end: right };
+  if (occursOnce(haystack, start, end)) return { start, end };
+
+  const stepLeft = (pos: number, stopAtLineBreak: boolean): number | null => {
+    if (pos <= 0) return null;
+    const prev = haystack.charCodeAt(pos - 1);
+    if (prev === 7 || (stopAtLineBreak && (prev === 10 || prev === 13))) return null;
+    // Keep UTF-16 surrogate pairs indivisible.
+    if (prev >= 0xdc00 && prev <= 0xdfff && pos >= 2) {
+      const high = haystack.charCodeAt(pos - 2);
+      if (high >= 0xd800 && high <= 0xdbff) return pos - 2;
     }
-    if (right < haystack.length && right - left < MAX_SOURCE_CONTEXT) {
-      right += 1;
-      extra += 1;
-      grew = true;
-      if (occursOnce(haystack, left, right)) return { start: left, end: right };
+    return pos - 1;
+  };
+  const stepRight = (pos: number, stopAtLineBreak: boolean): number | null => {
+    if (pos >= haystack.length) return null;
+    const next = haystack.charCodeAt(pos);
+    if (next === 7 || (stopAtLineBreak && (next === 10 || next === 13))) return null;
+    if (next >= 0xd800 && next <= 0xdbff && pos + 1 < haystack.length) {
+      const low = haystack.charCodeAt(pos + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) return pos + 2;
     }
-    if (!grew) break;
+    return pos + 1;
+  };
+
+  // Prefer staying within the same paragraph first; only cross line breaks if needed (never \u0007).
+  for (const stopAtLineBreak of [true, false]) {
+    let left = start;
+    let right = end;
+    let extra = 0;
+    while (extra < maxExtra && right - left < MAX_SOURCE_CONTEXT) {
+      let grew = false;
+      const nextLeft = stepLeft(left, stopAtLineBreak);
+      if (nextLeft !== null && right - nextLeft <= MAX_SOURCE_CONTEXT) {
+        extra += left - nextLeft;
+        left = nextLeft;
+        grew = true;
+        if (occursOnce(haystack, left, right)) return { start: left, end: right };
+      }
+      const nextRight = stepRight(right, stopAtLineBreak);
+      if (nextRight !== null && nextRight - left <= MAX_SOURCE_CONTEXT) {
+        extra += nextRight - right;
+        right = nextRight;
+        grew = true;
+        if (occursOnce(haystack, left, right)) return { start: left, end: right };
+      }
+      if (!grew) break;
+    }
   }
   return null;
 }

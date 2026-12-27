@@ -72,7 +72,16 @@ export default defineContentScript({
     const ownOrigin = window.location.origin;
     const isTopFrame = window === window.top;
     const ownInstanceId = createSecureRandomId();
-    const api = (window as { WPSOpenApi?: unknown }).WPSOpenApi;
+    // The host may expose or replace the API after document_idle. Capture one
+    // current reference per read, never a page-lifetime snapshot of the API.
+    function readCurrentDocument(maxTextLength: number): ReturnType<typeof readActiveDocumentText> {
+      try {
+        return readActiveDocumentText((window as { WPSOpenApi?: unknown }).WPSOpenApi, maxTextLength);
+      } catch {
+        // A host getter can throw while its API is being initialized.
+        return Promise.resolve({ ok: false, errorCode: 'unknown' });
+      }
+    }
 
     function postToTop(message: unknown, targetOrigin: string): void {
       const top = window.top;
@@ -155,7 +164,8 @@ export default defineContentScript({
         // the browser). Becoming visible restarts the fast window.
         restartAnnouncing();
         document.addEventListener('visibilitychange', () => {
-          if (!document.hidden) restartAnnouncing();
+          if (document.hidden) stopAnnouncing();
+          else restartAnnouncing();
         });
         window.addEventListener('pagehide', () => {
           stopAnnouncing();
@@ -194,7 +204,7 @@ export default defineContentScript({
           responseOrigin: event.origin,
           frameInstanceId: ownInstanceId,
           ledger,
-          read: (maxTextLength) => readActiveDocumentText(api, maxTextLength),
+          read: readCurrentDocument,
           postToTop,
         });
       });
@@ -215,6 +225,9 @@ export default defineContentScript({
     let settleTimer: number | null = null;
     let quietTimer: number | null = null;
     let hasReadySnapshot = false;
+    // Only a completed successful read proves this registry epoch settled.
+    // This caches topology readiness, never document text or a read result.
+    let settledRegistryEpoch: number | null = null;
 
     function clearTimers(): void {
       if (settleTimer !== null) {
@@ -227,15 +240,17 @@ export default defineContentScript({
       }
     }
 
-    function finishRead(requestId: string, outcome: ReadOutcome): void {
+    function finishRead(requestId: string, outcome: ReadOutcome, completedEpoch: number | null): void {
       if (activeRequestId !== requestId) return;
       clearTimers();
       activeRequestId = null;
       aggregator.clear();
       if (outcome.status === 'ready') {
+        settledRegistryEpoch = completedEpoch;
         hasReadySnapshot = true;
         postToSelf(createFinalReadResultOk(requestId, outcome.text));
       } else {
+        settledRegistryEpoch = null;
         postToSelf(createFinalReadResultFail(requestId, outcome.errorCode));
       }
     }
@@ -248,6 +263,7 @@ export default defineContentScript({
       activeRequestId = null;
       aggregator.clear();
       hasReadySnapshot = false;
+      settledRegistryEpoch = null;
       postToSelf(createFinalReadResultFail(requestId, errorCode));
     }
 
@@ -266,6 +282,7 @@ export default defineContentScript({
      * was published, invalidate it so the Isolated coordinator drops it.
      */
     function onRegistryChanged(): void {
+      settledRegistryEpoch = null;
       if (registry.isCapacityExhausted) {
         failActiveRead('capacity-exhausted');
         invalidateReadySnapshot();
@@ -286,15 +303,17 @@ export default defineContentScript({
     function maybeSettleWhenComplete(requestId: string): void {
       if (activeRequestId !== requestId) return;
       if (!aggregator.isActive || !aggregator.isComplete) return;
+      const epoch = aggregator.frozenEpoch;
       const outcome = aggregator.settleWhenComplete();
-      if (outcome !== null) finishRead(requestId, outcome);
+      if (outcome !== null) finishRead(requestId, outcome, epoch);
     }
 
     function settleAtDeadline(requestId: string): void {
       settleTimer = null;
       if (activeRequestId !== requestId) return;
+      const epoch = aggregator.frozenEpoch;
       const outcome = aggregator.settleAtDeadline();
-      if (outcome !== null) finishRead(requestId, outcome);
+      if (outcome !== null) finishRead(requestId, outcome, epoch);
     }
 
     function dispatchRead(requestId: string, maxTextLength: number): void {
@@ -313,7 +332,7 @@ export default defineContentScript({
       );
 
       // Local branch (this top frame).
-      void readActiveDocumentText(api, maxTextLength).then((attempt) => {
+      void readCurrentDocument(maxTextLength).then((attempt) => {
         aggregator.receive({
           source: window,
           origin: ownOrigin,
@@ -368,17 +387,26 @@ export default defineContentScript({
         postToSelf(createFinalReadResultFail(requestId, 'read-limit-exceeded'));
         return;
       }
-      // Bounded registration quiet period before freezing the snapshot, so
-      // late announces are absorbed; a frame announcing after the freeze is
-      // handled as a registry change (document-changed).
-      quietTimer = setTimeout(
-        () => dispatchRead(requestId, maxTextLength),
-        QUIET_PERIOD_MS,
-      );
+      // After a successful read in this unchanged registry, dispatch a NEW
+      // read immediately. Every branch still re-reads and all result/epoch
+      // guards apply. First reads and topology changes keep the quiet period;
+      // an announce after freezing still invalidates the read or ready result.
+      if (settledRegistryEpoch === registry.currentEpoch) {
+        dispatchRead(requestId, maxTextLength);
+      } else {
+        quietTimer = setTimeout(
+          () => dispatchRead(requestId, maxTextLength),
+          QUIET_PERIOD_MS,
+        );
+      }
     }
 
     window.addEventListener('message', (event: MessageEvent) => {
       if (event.source === null) return;
+      const data: unknown = event.data;
+      if (typeof data !== 'object' || data === null) return;
+      const ns = Object.getOwnPropertyDescriptor(data, 'ns');
+      if (ns === undefined || ns.value !== 'docreview') return;
       const source = event.source as object;
       if (!isApprovedOrigin(event.origin)) return;
 

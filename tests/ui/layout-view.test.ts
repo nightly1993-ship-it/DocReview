@@ -13,11 +13,6 @@ function live(id: string, status: LayoutFinding['status'], observed: string, det
     ...(status === 'unchecked' ? { reason: 'api-unsupported' as const } : {}) };
 }
 
-function saved(id: string, status: LayoutFinding['status'], extra: Partial<LayoutFinding> = {}): LayoutFinding {
-  return { id, label: id, expected: '标准值', observed: '字体：仿宋_GB2312，对齐：两端对齐', status, source: 'saved-docx',
-    ...(status === 'unchecked' ? { reason: 'api-unsupported' as const } : {}), ...extra };
-}
-
 const liveTechnical = [
   live('font-names', 'unchecked', '仿宋_GB2312、黑体'),
   live('font-resources', 'unchecked', '字体2种：就绪2，错误0，未知0，疑似替代0'),
@@ -27,7 +22,7 @@ const liveTechnical = [
   live('state', 'unchecked', '本次复查12段；复用30段；空段2；隐藏修订0字；读取4ms；队列空闲'),
 ];
 
-function liveReport(fontStatus: LayoutFinding['status'], savedBody: LayoutFinding['status']): LayoutReport {
+function liveReport(fontStatus: LayoutFinding['status']): LayoutReport {
   return { ...base, items: [
     live('font', fontStatus, fontStatus === 'mismatch' ? '符合10段；不符2段；无法确认0段；表格跳过3段；不符段号2、5' : '符合12段；不符0段；无法确认0段；表格跳过3段',
       fontStatus === 'mismatch' ? [
@@ -41,13 +36,12 @@ function liveReport(fontStatus: LayoutFinding['status'], savedBody: LayoutFindin
     live('sections', 'match', '节1；不符0节；无法确认0节'),
     ...liveTechnical,
     paper, page,
-    saved('body', savedBody), saved('h1', 'match'), saved('h4', 'unchecked', { reason: 'not-probed', observed: null }),
   ] };
 }
 
-describe('layout view: live results are primary, saved duplicates are merged', () => {
+describe('layout view: live results only', () => {
   it('shows each check once, problems first, with plain wording and next step', () => {
-    const view = buildLayoutView(liveReport('mismatch', 'mismatch'));
+    const view = buildLayoutView(liveReport('mismatch'));
     expect(view.source).toBe('live');
     expect(view.summary).toBe('发现 1 项需要调整');
     expect(view.nextStep).toContain('套用标准格式');
@@ -58,32 +52,12 @@ describe('layout view: live results are primary, saved duplicates are merged', (
     expect(view.problems[0]!.rows.map(row => [row.paragraph, row.anchor])).toEqual([[2, '第二段文字'], [5, '第五段文字']]);
     expect(view.passed.map(item => item.label)).toEqual(['纸张与页边距', '字号']);
     expect(view.notApplicable).toEqual(['孤行控制']);
-    // Same conclusion in both sources: the saved cards are not repeated.
-    expect(view.savedComparison).toBeNull();
-    const labels = [...view.problems, ...view.uncertain, ...view.passed].map(item => item.label);
-    expect(labels).not.toContain('正文');
-    expect(labels).not.toContain('一级标题（一、）');
     const shown = JSON.stringify(view);
     for (const hidden of ['实时', '复用', '网格', '同页', '就绪', 'docx']) expect(shown).not.toContain(hidden);
   });
 
-  it('adds one short note when the saved version still has problems', () => {
-    const view = buildLayoutView(liveReport('match', 'mismatch'));
-    expect(view.problems).toEqual([]);
-    expect(view.savedComparison?.note).toContain('已保存的版本还有 1 项不符合');
-    expect(view.savedComparison?.items.map(item => item.label)).toEqual(['正文']);
-  });
-
-  it('does not add a note when only the current content has problems', () => {
-    // The live check covers rules the saved-file parser cannot see, so this
-    // difference is expected and does not change what the user should do.
-    const view = buildLayoutView(liveReport('mismatch', 'match'));
-    expect(view.problems.map(item => item.label)).toEqual(['字体']);
-    expect(view.savedComparison).toBeNull();
-  });
-
   it('surfaces suspicious numbering and failed fonts, hides the rest', () => {
-    const report = liveReport('match', 'match');
+    const report = liveReport('match');
     const items = report.items.map(item => item.id === 'live-numbering'
       ? { ...item, observed: '编号5段；层级未知1；重启0；疑似重复0；疑似跳号2；计数未知0' }
       : item.id === 'live-font-resources' ? { ...item, status: 'mismatch' as const, observed: '字体2种：就绪1，错误1，未知0，疑似替代0' } : item);
@@ -117,52 +91,44 @@ describe('layout view: paper and margins', () => {
       current: '第 2 节：352.8 × 297 毫米；上 37、左 28、下 35、右 26 毫米' })]);
   });
 
-  it('falls back to a full editor PageSetup reading but never to the saved file', () => {
+  it('falls back to a full editor PageSetup reading', () => {
     const unknown = live('sections', 'unchecked', '节1；不符0节；无法确认1节');
     expect(pageOf(buildLayoutView(report(unknown, [paper, page])))).toMatchObject({ status: 'match' });
-    const savedCards = [{ ...paper, source: 'saved-docx' as const }, { ...page, source: 'saved-docx' as const }];
-    expect(pageOf(buildLayoutView(report(unknown, savedCards)))).toMatchObject({
+    expect(pageOf(buildLayoutView(report(unknown, unreadable)))).toMatchObject({
       status: 'unchecked', problem: '有 1 节的页面设置无法读取，请人工核对' });
-    expect(pageOf(buildLayoutView(report(unknown, unreadable)))).toMatchObject({ status: 'unchecked' });
-  });
-
-  it('asks to save when only the saved file has different margins', () => {
-    const savedPage = { ...page, source: 'saved-docx' as const, status: 'mismatch' as const, observed: '天头 25.4 mm，订口 31.8 mm' };
-    const view = buildLayoutView(report(live('sections', 'match', conforming), [{ ...paper, source: 'saved-docx' }, savedPage]));
-    expect(view.problems).toEqual([]);
-    expect(view.savedComparison?.items.map(item => [item.label, item.current])).toEqual([
-      ['纸张与页边距', '210.0 × 297.0 毫米；上 25.4 毫米，左 31.8 毫米']]);
   });
 });
 
-describe('layout view: saved version as the only source', () => {
-  it('explains why live checking is unavailable and merges identical file errors', () => {
-    const report: LayoutReport = { ...base, items: [
-      { id: 'live-state', label: '当前编辑器格式', expected: '读取当前有效格式', observed: '当前编辑器版本尚未核对，请使用已保存文件检查',
-        status: 'unchecked', reason: 'api-unsupported', source: 'live-editor' },
-      paper, page,
-      { id: 'doc-title', label: '公文标题', expected: 'x', observed: null, status: 'unchecked', reason: 'network' },
-      { id: 'body', label: '正文', expected: 'y', observed: null, status: 'unchecked', reason: 'network' },
-    ] };
-    const view = buildLayoutView(report);
-    expect(view.source).toBe('saved');
-    expect(view.sourceNote).toContain('当前编辑器版本暂不支持实时检查');
-    expect(view.summary).toBe('未发现需要调整的项目，另有 1 项需要人工确认');
-    expect(view.uncertain).toHaveLength(1);
-    expect(view.uncertain[0]).toMatchObject({ label: '公文标题、正文', problem: '无法读取已保存的公文文件' });
+describe('layout view: the current editor cannot be read', () => {
+  const unavailable = (observed: string): LayoutReport => ({ ...base, items: [
+    { id: 'live-state', label: '当前编辑器格式', expected: '读取当前有效格式', observed,
+      status: 'unchecked', reason: 'api-unsupported', source: 'live-editor' },
+    paper, page,
+  ] });
+
+  it('says why instead of falling back to the saved version', () => {
+    const view = buildLayoutView(unavailable('当前编辑器版本尚未核对，暂不支持实时检查'));
+    expect(view.source).toBe('unavailable');
+    expect(view.summary).toBe('暂时无法检查当前公文的段落格式');
+    expect(view.uncertain).toEqual([expect.objectContaining({ label: '段落格式', problem: '当前编辑器版本尚未核对，暂不支持检查段落格式。' })]);
+    // Paper and margins come from the same editor and may still decide.
     expect(view.passed.map(item => item.label)).toEqual(['纸张与页边距']);
+    expect(JSON.stringify(view)).not.toContain('已保存');
   });
 
-  it('keeps the numbering notice text as the problem line', () => {
-    const notice = '有 2 段自动编号无法确认层级，请手动核对。';
-    const view = buildLayoutView({ ...base, items: [saved('h1', 'unchecked', { observed: notice }), saved('body', 'unchecked', { observed: notice })] });
-    expect(view.uncertain).toEqual([expect.objectContaining({ label: '一级标题（一、）、正文', problem: notice, current: null })]);
+  it.each([
+    ['读取期间格式发生变化，请重新检查', '读取时公文内容正在变化'],
+    ['当前格式读取失败，请稍后重新检查', '暂时无法读取当前编辑内容'],
+  ])('asks for a later re-check when %s', (observed, problem) => {
+    const view = buildLayoutView(unavailable(observed));
+    expect(view.uncertain[0]?.problem).toContain(problem);
+    expect(view.uncertain[0]?.problem).toContain('重新检查');
   });
 });
 
 describe('layout diagnostics', () => {
   it('keeps parsed numbers, ids and reasons only', () => {
-    const report = liveReport('mismatch', 'mismatch');
+    const report = liveReport('mismatch');
     const result = JSON.stringify(layoutDiagnostics(report));
     for (const secret of ['第二段文字', '第五段文字', '宋体', '仿宋_GB2312', '黑体']) expect(result).not.toContain(secret);
     expect(layoutDiagnostics(report)).toMatchObject({
@@ -181,6 +147,28 @@ describe('layout diagnostics', () => {
   it('records why the live path is unavailable as a fixed code', () => {
     const report: LayoutReport = { ...base, items: [{ id: 'live-state', label: '当前编辑器格式', expected: 'x',
       observed: '读取期间格式发生变化，请重新检查', status: 'unchecked', source: 'live-editor' }] };
-    expect(layoutDiagnostics(report)).toMatchObject({ source: 'saved', liveUnavailable: 'changed-format', live: null });
+    expect(layoutDiagnostics(report)).toMatchObject({ source: 'unavailable', liveUnavailable: 'changed-format', live: null });
   });
+
+  // 2026-11-03 实测：“40 段不符合”下只列出 30 段，标签不说明只列了前 30 段。
+  it('says when the paragraph list holds only the first rows', () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({ paragraph: i + 1, observed: '开启', expected: '关闭', status: 'mismatch' as const }));
+    const report: LayoutReport = { ...base, items: [paper, page,
+      live('widow', 'mismatch', '符合2段；不符40段；无法确认0段；表格跳过0段；不符段号1、2、3、4、5、6', rows),
+      live('font', 'mismatch', '符合10段；不符2段；无法确认0段；表格跳过3段；不符段号2、5', rows.slice(0, 2)), ...liveTechnical] };
+    const view = buildLayoutView(report);
+    const widow = view.problems.find(item => item.key === 'live-widow')!;
+    expect(widow.rows).toHaveLength(30);
+    expect(widow.rowsTotal).toBe(40);
+    expect(view.problems.find(item => item.key === 'live-font')!.rowsTotal).toBeUndefined();
+  });
+});
+
+// 2026-11-04 用户同意：读不到的编号字体只作提示，不计入“需要人工确认”。
+it('turns an unreadable number font into a note instead of an item to confirm', () => {
+  const report: LayoutReport = { ...liveReport('match'), items: [...liveReport('match').items,
+    live('number-font', 'unchecked', '序号3段；独立字体可读0段；不符0段；无法确认3段；正文匹配不代替序号检查')] };
+  const view = buildLayoutView(report);
+  expect(view.uncertain.map(item => item.label)).not.toContain('编号字体');
+  expect(view.notes).toEqual(['3 处自动编号的字体无法自动读取，如有疑问请在 WPS 中核对。']);
 });

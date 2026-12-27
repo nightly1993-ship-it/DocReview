@@ -1,11 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { automaticHeading } from '../../src/layout/automatic-heading';
-import { parseDocxParagraphMetrics } from '../../src/layout/docx-paragraph-metrics';
 import { parseDocxNumbering } from '../../src/layout/docx-numbering';
-import { buildLayoutReport, mergeDocxParagraphMetrics } from '../../src/layout/report';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
 import { parseLayoutApplyResponse } from '../../src/review/messages';
-import { numberedP, numberingDocx, NUMBERING_XML, WORD_NS } from '../fixtures/numbering-fixtures';
+import { numberedP, numberingDocx } from '../fixtures/numbering-fixtures';
 
 const files = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
   'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
@@ -13,7 +10,7 @@ function host(labels = ['一、']) {
   let offset = 0;
   const rows = labels.map((label, i) => {
     const text = `合成段落${String(i)}\r`;
-    const row = { pos: offset, len: text.length, text, label,
+    const row = { pos: offset, len: text.length, text, label, good: true,
       prop: { list_id: 7, list_level: 0 } as Record<string, unknown> };
     offset += text.length;
     return row;
@@ -45,12 +42,6 @@ function host(labels = ['一、']) {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('automatic heading classification', () => {
-  it.each([['一、', 'h1'], ['（一）', 'h2'], ['(十二)', 'h2'], ['1.', 'h3'], ['１．', 'h3'], ['（1）', 'h4'], ['(2)', 'h4']])('%s matches the whole label', (label, kind) => {
-    expect(automaticHeading(label!)).toBe(kind);
-  });
-  it.each(['1.1', '1.1.', 'A.', '•', '', '一、正文', '（一）正文', '%1、'])('does not invent a heading for %s', label => {
-    expect(automaticHeading(label)).toBeUndefined();
-  });
   it('reads all four kinds from live labels without rewriting text or list metadata', async () => {
     const f = host(['一、', '（一）', '1.', '（1）']);
     const before = JSON.stringify(f.rows);
@@ -93,7 +84,9 @@ describe('automatic heading classification', () => {
   });
   it('skips table paragraphs before reading numbering', async () => {
     const f = host();
-    expect(await executeOneShotLayoutApply([f.rows[0]!.text.trim()], true)).toMatchObject({ ok: true, applied: 0 });
+    // The current editor's own table marker decides (2.1.60), not a saved-file prefix.
+    f.rows[0]!.prop.nest_level = 1;
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true, applied: 0 });
     expect(f.service.getAutoNumNodeByPos).not.toHaveBeenCalled();
     expect(f.ranges[0]!.Font).toEqual({});
   });
@@ -113,98 +106,35 @@ describe('automatic heading classification', () => {
       if (index === 2 && ++reads === 2) f.rows[1]!.prop.list_id = 7;
       return item(index);
     };
-    expect(await executeOneShotLayoutApply([], true)).toMatchObject({ ok: true });
+    expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true });
     expect(f.ranges[1]!.Font).toEqual({});
     expect(f.ranges[2]!.Font.NameFarEast).toBe('仿宋_GB2312');
   });
 });
 
-describe('saved automatic numbering in format checks', () => {
-  it('classifies a level-zero Chinese parenthesized list as h2, keeping original text', async () => {
-    const parsed = await parseDocxParagraphMetrics(numberingDocx(numberedP('工作要求')));
-    expect(parsed).toMatchObject({ paragraphs: [{ prefix: '工作要求', numberingKind: 'h2' }] });
-    if ('error' in parsed) throw new Error('fixture');
-    const report = mergeDocxParagraphMetrics(buildLayoutReport({}), parsed.paragraphs, false);
-    expect(report.items.find(i => i.id === 'h2')?.observed).not.toBeNull();
-    expect(report.items.find(i => i.id === 'body')?.status).toBe('unchecked');
-    expect(JSON.stringify(report)).not.toContain('工作要求');
-  });
-  it('uses the current numPr and ignores historical pPrChange, without relaxing AI text projection', async () => {
+describe('saved numbering for the AI review fallback', () => {
+  it('uses the current numPr and ignores historical pPrChange', async () => {
     const bytes = numberingDocx(numberedP('工作要求', '<w:numPr><w:numId w:val="7"/></w:numPr><w:pPrChange><w:pPr><w:numPr><w:numId w:val="8"/></w:numPr></w:pPr></w:pPrChange>'));
-    expect(await parseDocxParagraphMetrics(bytes)).toMatchObject({ paragraphs: [{ numberingKind: 'h2' }] });
-    expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: false, detail: 'complex-content' });
+    expect(await parseDocxNumbering(bytes)).toEqual({ ok: true, paragraphs: [
+      { text: '工作要求', numbering: { level: 0, pattern: '（%1）', label: '（一）' } },
+    ] });
   });
-  it('keeps paragraph correlation across moved-from and deleted text, without relaxing AI text projection', async () => {
-    // Saved paragraphs drop tracked history; the numbering side must project the same text.
+  it('fails closed on moved text', async () => {
     const moved = '<w:p><w:moveFrom w:id="1" w:author="a"><w:r><w:t>移走</w:t><w:softHyphen/></w:r></w:moveFrom><w:r><w:t>正文段落</w:t></w:r></w:p>';
-    const deleted = '<w:p><w:del w:id="2" w:author="a"><w:r><w:noBreakHyphen/><w:delText>删去</w:delText></w:r></w:del><w:r><w:t>另一段</w:t></w:r></w:p>';
-    const bytes = numberingDocx(numberedP('工作要求') + moved + deleted);
-    const parsed = await parseDocxParagraphMetrics(bytes);
-    if ('error' in parsed) throw new Error('fixture');
-    expect(parsed.paragraphs.map(p => [p.prefix, p.numberingKind])).toEqual([
-      ['工作要求', 'h2'], ['正文段落', undefined], ['另一段', undefined],
-    ]);
-    expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: false, detail: 'complex-content' });
-  });
-  it('keeps paragraph correlation across empty, self-closing and table paragraphs', async () => {
-    const bytes = numberingDocx('<w:p/>' + numberedP('工作要求') + '<w:tbl><w:tr><w:tc>' + numberedP('表内编号') + '</w:tc></w:tr></w:tbl>');
-    const parsed = await parseDocxParagraphMetrics(bytes);
-    expect(parsed).toMatchObject({ paragraphs: [{ prefix: '' }, { prefix: '工作要求', numberingKind: 'h2' }, { prefix: '表内编号', numberingKind: 'h2', inTable: true }] });
+    expect(await parseDocxNumbering(numberingDocx(numberedP('工作要求') + moved))).toMatchObject({ ok: false, detail: 'complex-content' });
   });
   it.each([
     ['noBreakHyphen', '\u2011', true],
     ['noBreakHyphen', '\u2011', false],
     ['softHyphen', '\u00ad', true],
     ['softHyphen', '\u00ad', false],
-  ] as const)('keeps numbering correlation for %s (%s, self-closing: %s)', async (element, character, selfClosing) => {
+  ] as const)('keeps %s (%s, self-closing: %s) in the projected text', async (element, character, selfClosing) => {
     const token = selfClosing ? `<w:${element}/>` : `<w:${element}></w:${element}>`;
     const withHyphen = (properties?: string) => numberedP('占位', properties)
       .replace('<w:t>占位</w:t>', `<w:t>前&amp;文</w:t>${token}<w:t>后文</w:t>`);
     const bytes = numberingDocx(withHyphen() + withHyphen('') + numberedP('下一标题'));
-    const parsed = await parseDocxParagraphMetrics(bytes);
-    if ('error' in parsed) throw new Error(parsed.error);
-    expect(parsed.paragraphs.map(p => [p.prefix, p.numberingKind])).toEqual([
-      [`前&文${character}后文`, 'h2'], [`前&文${character}后文`, undefined], ['下一标题', 'h2'],
-    ]);
     expect(await parseDocxNumbering(bytes)).toMatchObject({ ok: true, paragraphs: [
       { text: `前&文${character}后文` }, { text: `前&文${character}后文` }, { text: '下一标题' },
     ] });
-  });
-  it.each([
-    ['noBreakHyphen', '\u2011'], ['softHyphen', '\u00ad'],
-  ])('counts %s toward the 24-character prefix without losing numbering', async (element, character) => {
-    const before = '甲'.repeat(23);
-    const body = numberedP('占位').replace('<w:t>占位</w:t>',
-      `<w:t>${before}</w:t><w:${element}/><w:t>后文</w:t>`);
-    expect(await parseDocxParagraphMetrics(numberingDocx(body))).toMatchObject({
-      paragraphs: [{ prefix: `${before}${character}`, numberingKind: 'h2' }],
-    });
-  });
-  it('inherits a numbering style and honors numId=0 cancellation', async () => {
-    const styles = `<w:styles xmlns:w="${WORD_NS}"><w:style w:type="paragraph" w:styleId="List"><w:pPr><w:numPr><w:numId w:val="7"/></w:numPr></w:pPr></w:style><w:style w:type="paragraph" w:styleId="Child"><w:basedOn w:val="List"/></w:style></w:styles>`;
-    const parsed = await parseDocxParagraphMetrics(numberingDocx(numberedP('继承', '<w:pStyle w:val="Child"/>') + numberedP('取消', '<w:pStyle w:val="Child"/><w:numPr><w:numId w:val="0"/></w:numPr>'), styles));
-    if ('error' in parsed) throw new Error('fixture');
-    expect(parsed.paragraphs[0]?.numberingKind).toBe('h2');
-    expect(parsed.paragraphs[1]?.numberingKind).toBeUndefined();
-  });
-  it('does not report unresolved definitions or multilevel labels as compliant body text', async () => {
-    for (const xml of [NUMBERING_XML.replace('（%1）', '%1.%2'), `<w:numbering xmlns:w="${WORD_NS}"/>`]) {
-      const parsed = await parseDocxParagraphMetrics(numberingDocx(numberedP('工作要求'), undefined, xml));
-      if ('error' in parsed) throw new Error('fixture');
-      expect(parsed.paragraphs[0]?.numberingKind).toBe('unknown');
-      const report = mergeDocxParagraphMetrics(buildLayoutReport({}), parsed.paragraphs, false);
-      expect(report.items.find(i => i.id === 'h1')).toMatchObject({ status: 'unchecked', observed: expect.stringContaining('自动编号') });
-    }
-  });
-  it('honors legal decimal numbering and rejects hidden/picture/legacy labels', async () => {
-    const legal = NUMBERING_XML.replace('<w:start w:val="1"/>', '<w:isLgl/><w:start w:val="1"/>');
-    expect(await parseDocxParagraphMetrics(numberingDocx(numberedP('要求'), undefined, legal)))
-      .toMatchObject({ paragraphs: [{ numberingKind: 'h4' }] });
-    for (const xml of [
-      NUMBERING_XML.replace('<w:lvlText w:val="（%1）"/>', '<w:lvlText w:val="（%1）" w:null="1"/>'),
-      NUMBERING_XML.replace('<w:start w:val="1"/>', '<w:lvlPicBulletId w:val="1"/><w:start w:val="1"/>'),
-      NUMBERING_XML.replace('<w:start w:val="1"/>', '<w:legacy/><w:start w:val="1"/>'),
-    ]) expect(await parseDocxParagraphMetrics(numberingDocx(numberedP('要求'), undefined, xml)))
-      .toMatchObject({ paragraphs: [{ numberingKind: 'unknown' }] });
   });
 });

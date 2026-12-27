@@ -149,8 +149,17 @@ describe('Sidebar (static render, expanded)', () => {
     );
     // Inactive content remains mounted so local child state survives tab changes.
     expect(html).toContain('查看读取的正文');
+    expect(html).not.toContain('以上为开头部分');
     expect(html).toContain('与 AI 讨论');
     expect(html).toContain('aria-label="格式检查"');
+  });
+
+  it('says the read-text preview shows only the opening part of a longer document', () => {
+    const html = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: { ...READY_SNAPSHOT, charCount: 2528, preview: '开头'.repeat(100) },
+      onRetry: noop, initialPaneState: 'expanded', initialTab: 'review',
+    }));
+    expect(html).toContain('以上为开头部分，核稿使用全文（共 2528 字）。');
   });
 
   it('renders the expanded panel below the fixed top toolbar with the max z-index and a consistent viewport-adaptive layout', () => {
@@ -204,5 +213,75 @@ describe('Sidebar (static render, expanded)', () => {
       }),
     );
     expect(html).toContain('没有找到公文编辑器');
+  });
+
+  // 2026-11-11 用户同意的提示优化（S8a 空公文、S4 预览不带编号、S7 软回车）。
+  it('says an empty document has no body and offers neither review nor apply', () => {
+    const empty = { ...READY_SNAPSHOT, rawText: '\r', normalizedText: '\n', charCount: 1, preview: '\n' };
+    const review = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: empty, onRetry: noop, initialPaneState: 'expanded', initialTab: 'review', keyPresent: true }));
+    expect(review).toContain('已读取公文，公文没有正文');
+    expect(review).not.toContain('共 1 字');
+    expect(review).toContain('公文没有正文，无法核稿。');
+    expect(review).not.toContain('开始核稿');
+    expect(review).not.toContain('查看读取的正文');
+    const layout = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: empty, onRetry: noop, initialPaneState: 'expanded', initialTab: 'layout' }));
+    expect(layout).toContain('公文没有正文，暂无可检查或套用的格式。');
+    expect(layout.match(/<button[^>]*disabled=""[^>]*>(?:开始检查|套用标准格式)</gu)).toHaveLength(2);
+  });
+
+  it('keeps both layout buttons available while a document with body text is shown', () => {
+    const html = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: READY_SNAPSHOT, onRetry: noop, initialPaneState: 'expanded', initialTab: 'layout' }));
+    expect(html).not.toContain('公文没有正文');
+    expect(html.match(/<button[^>]*disabled=""[^>]*>(?:开始检查|套用标准格式)</gu)).toBeNull();
+  });
+
+  it('shows the preview with automatic numbers once they are known, and soft line breaks as a visible mark', () => {
+    const snapshot = { ...READY_SNAPSHOT, normalizedText: '总体要求\n甲\u000b乙\n', charCount: 9, preview: '总体要求\n甲\u000b乙\n' };
+    const plain = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot, onRetry: noop, initialPaneState: 'expanded', initialTab: 'review' }));
+    expect(plain).toContain('<p class="docreview-preview-text">总体要求\n甲<span>');
+    expect(plain).toContain('aria-label="软回车"');
+    expect(plain).not.toContain('\u000b');
+    const numbered = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot, onRetry: noop, initialPaneState: 'expanded', initialTab: 'review', numberedPreview: '一、总体要求\n甲乙\n' }));
+    expect(numbered).toContain('<p class="docreview-preview-text">一、总体要求');
+  });
+
+  it('W10/W08/W09: keeps chat editable but disables Send while reading/failed, discloses >20,000 truncation, and marks failed turns', () => {
+    for (const [snapshot, expectedReason] of [
+      [READING_SNAPSHOT, '正在读取公文，请稍候再发送'],
+      [FAILED_SNAPSHOT, '公文尚未读取成功，请先重新读取后再发送'],
+    ] as const) {
+      const html = renderToStaticMarkup(createElement(Sidebar, {
+        snapshot, onRetry: noop, initialPaneState: 'expanded', initialTab: 'review', keyPresent: true,
+      }));
+      const textarea = html.match(/<textarea[^>]*class="docreview-chat-input"[^>]*>/u)?.[0] ?? '';
+      expect(textarea).not.toBe('');
+      expect(textarea).not.toContain('disabled');
+      expect(html).toContain(expectedReason);
+      expect(html).toMatch(/<button[^>]*disabled=""[^>]*>发送<\/button>/u);
+    }
+
+    const longText = '文'.repeat(20_005);
+    const longHtml = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: { ...READY_SNAPSHOT, rawText: longText, normalizedText: longText, charCount: longText.length, preview: longText.slice(0, 100) },
+      onRetry: noop,
+      initialPaneState: 'expanded',
+      initialTab: 'review',
+      keyPresent: true,
+      chat: [{ role: 'user', text: '之前发送失败的问题', failed: true }],
+    }));
+    expect(longHtml).toContain('当前公文共 20005 字，受传输上限限制，对话仅发送前 20000 字');
+    const pair = '文'.repeat(19_999) + '𠀀末';
+    const pairHtml = renderToStaticMarkup(createElement(Sidebar, {
+      snapshot: { ...READY_SNAPSHOT, rawText: pair, normalizedText: pair },
+      onRetry: noop, initialPaneState: 'expanded', initialTab: 'review', keyPresent: true,
+    }));
+    expect(pairHtml).toContain('对话仅发送前 19999 字');
+    expect(longHtml).toContain('data-failed="true"');
+    expect(longHtml).toContain('之前发送失败的问题（发送失败）');
   });
 });

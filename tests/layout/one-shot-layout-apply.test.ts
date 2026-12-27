@@ -124,6 +124,26 @@ describe('executeOneShotLayoutApply', () => {
     expect(await runWith(api)).toMatchObject({ ok: true, applied: 3 });
   });
 
+  it('stops the walk at the 10000-paragraph safety cap when Item never misses', async () => {
+    // Audit A-05: LAYOUT_PARAGRAPH_SAFETY_CAP had no test.
+    let highest = 0;
+    const api = {
+      Application: {
+        ActiveDocument: {
+          Content: {
+            Paragraphs: {
+              Count: 3,
+              // A fresh holder without a Range each time: never a miss, never a repeat.
+              Item: (index: number) => { highest = Math.max(highest, index); return {}; },
+            },
+          },
+        },
+      },
+    };
+    expect(await runWith(api)).toMatchObject({ ok: true, applied: 0 });
+    expect(highest).toBe(10000);
+  });
+
   it('defers pure-format settles to every third paragraph and at the end', async () => {
     const api = createFakeWpsApi({
       paragraphs: [
@@ -233,7 +253,7 @@ describe('executeOneShotLayoutApply', () => {
     expect(paragraphFormat).toMatchObject({ Alignment: 1, CharacterUnitFirstLineIndent: 0, LineSpacing: 28 });
   });
 
-  it('applies h1 black font and left alignment', async () => {
+  it('applies h1 black font and justify alignment', async () => {
     const font: Record<string, unknown> = {};
     const paragraphFormat: Record<string, unknown> = {};
     const result = await runWith(makeApi('一、总体要求', font, paragraphFormat));
@@ -242,7 +262,7 @@ describe('executeOneShotLayoutApply', () => {
     expect(font.Name).toBe('黑体');
     expect(font.NameFarEast).toBe('黑体');
     expect(font.Size).toBe(16);
-    expect(paragraphFormat.Alignment).toBe(0);
+    expect(paragraphFormat.Alignment).toBe(3);
     expect(paragraphFormat.CharacterUnitFirstLineIndent).toBe(2);
   });
 
@@ -261,7 +281,7 @@ describe('executeOneShotLayoutApply', () => {
 
     expect(result).toMatchObject({ ok: true, applied: 1 });
     expect(setAlignment).toHaveBeenCalledTimes(1);
-    expect(setAlignment).toHaveBeenCalledWith(1);
+    expect(setAlignment).toHaveBeenCalledWith(4);
     expect(setFixedLineSpacing).toHaveBeenCalledTimes(1);
     expect(setFixedLineSpacing).toHaveBeenCalledWith(28, 0);
     expect(result).toMatchObject({
@@ -418,7 +438,7 @@ describe('executeOneShotLayoutApply', () => {
         alignment: { success: 1, propLive: 0, propSnap: 1, propBoth: 0 },
       },
     });
-    expect(paragraphFormat.Alignment).toBe(0);
+    expect(paragraphFormat.Alignment).toBe(3);
   });
 
   it('assigns alignment through both fake ParagraphFormat layers', async () => {
@@ -448,8 +468,8 @@ describe('executeOneShotLayoutApply', () => {
       },
     });
     expect(paragraph.alignmentAssignments).toEqual([
-      { layer: 'live', value: 0 },
-      { layer: 'snapshot', value: 0 },
+      { layer: 'live', value: 3 },
+      { layer: 'snapshot', value: 3 },
     ]);
     expect(paragraph.paragraphFormatAssignments.map(({ layer, property }) => `${layer}:${property}`)).toEqual([
       'live:CharacterUnitFirstLineIndent',
@@ -475,7 +495,7 @@ describe('executeOneShotLayoutApply', () => {
       'snapshot:Alignment',
     ]);
     const paragraphFormat = await fakeParagraphFormat(api);
-    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(0);
+    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(3);
     expect(await fakeValue(paragraphFormat, 'LineSpacing')).toBe(28);
   });
 
@@ -641,7 +661,7 @@ describe('executeOneShotLayoutApply', () => {
       },
     });
     const paragraphFormat = await fakeParagraphFormat(api);
-    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(0);
+    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(3);
     expect(await fakeValue(paragraphFormat, 'LineSpacing')).toBeUndefined();
     expect(await fakeValue(paragraphFormat, 'LineSpacingRule')).toBeUndefined();
   });
@@ -669,7 +689,7 @@ describe('executeOneShotLayoutApply', () => {
       },
     });
     const paragraphFormat = await fakeParagraphFormat(api);
-    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(1);
+    expect(await fakeValue(paragraphFormat, 'Alignment')).toBe(4);
     expect(await fakeValue(paragraphFormat, 'LineSpacing')).toBe(28);
     expect(await fakeValue(paragraphFormat, 'LineSpacingRule')).toBe(0);
   });
@@ -737,9 +757,9 @@ describe('executeOneShotLayoutApply', () => {
       },
     });
     expect(setAlignment).toHaveBeenCalledTimes(1);
-    expect(setAlignment).toHaveBeenCalledWith(1);
+    expect(setAlignment).toHaveBeenCalledWith(4);
     expect(setFixedLineSpacing).toHaveBeenCalledTimes(2);
-    expect(paragraphFormat.Alignment).toBe(0);
+    expect(paragraphFormat.Alignment).toBe(3);
     expect(paragraphFormat).not.toHaveProperty('LineSpacing');
   });
 
@@ -1001,7 +1021,7 @@ describe('executeOneShotLayoutApply', () => {
     expect(title.alignment).toBe(1);
     expect(title.firstLineIndent).toBe(0);
     expect(recipient.fontName).toBe('仿宋_GB2312');
-    expect(recipient.alignment).toBe(0);
+    expect(recipient.alignment).toBe(3);
     expect(recipient.firstLineIndent).toBe(0);
     expect(body.firstLineIndent).toBe(2);
     expect(body.alignment).toBe(3);
@@ -1042,7 +1062,7 @@ describe('executeOneShotLayoutApply', () => {
     );
     expect(result).toMatchObject({ ok: true, applied: 3 });
     expect(recipient.firstLineIndent).toBe(0);
-    expect(recipient.alignment).toBe(0);
+    expect(recipient.alignment).toBe(3);
     expect(body.firstLineIndent).toBe(2);
   });
 
@@ -1227,50 +1247,6 @@ describe('executeOneShotLayoutApply', () => {
     expect(result).toMatchObject({ ok: true, applied: 2 });
     expect(recipient.text).toBe('各有关单位：\r');
     expect(title.text).toBe('关于做好年度工作的通知\r');
-  });
-
-  it('skips paragraphs whose prefix is supplied as a table prefix', async () => {
-    const title = {
-      text: '关于做好年度工作的通知\r',
-      fontName: '宋体',
-      nameFarEast: '宋体',
-      size: 16,
-      alignment: 0,
-      firstLineIndent: 0,
-      paragraphFormatAssignments: [],
-    };
-    const cell = {
-      text: '表格单元格内容较长一些\r',
-      fontName: '宋体',
-      nameFarEast: '宋体',
-      size: 12,
-      alignment: 0,
-      firstLineIndent: 0,
-      paragraphFormatAssignments: [],
-    };
-    const body = {
-      text: '正文第一段内容较长一些。\r',
-      fontName: '宋体',
-      nameFarEast: '宋体',
-      size: 16,
-      alignment: 0,
-      firstLineIndent: 0,
-      paragraphFormatAssignments: [],
-    };
-    const runtime = globalThis as { WPSOpenApi?: unknown };
-    const previous = runtime.WPSOpenApi;
-    runtime.WPSOpenApi = createFakeWpsApi({ paragraphs: [title, cell, body] });
-    try {
-      const result = await executeOneShotLayoutApply(['表格单元格内容较长一些']);
-      expect(result).toMatchObject({ ok: true, applied: 2 });
-      expect(cell.fontName).toBe('宋体');
-      expect(cell.size).toBe(12);
-      expect(cell.paragraphFormatAssignments).toEqual([]);
-      expect(body.fontName).toBe('仿宋_GB2312');
-    } finally {
-      if (previous === undefined) delete runtime.WPSOpenApi;
-      else runtime.WPSOpenApi = previous;
-    }
   });
 
   it('preserves table paragraphs without guessing an unsupported table method', async () => {
@@ -1629,8 +1605,9 @@ describe('executeOneShotLayoutApply', () => {
       });
       expect(recipient.text).toBe('各有关单位（变更）：\r');
       expect(recipient.writeLog).not.toContain('Text');
-      // 守卫拒绝插入后不重试；样式仍写入当前主送段。
-      expect(recipient.firstLineIndent).toBe(0);
+      // The new addressee was never selected for formatting.
+      expect(recipient.firstLineIndent).toBe(2);
+      expect(result).toMatchObject({ summary: expect.stringContaining('抬头空行:未调整') });
     } finally {
       vi.useRealTimers();
     }
@@ -1763,7 +1740,7 @@ describe('executeOneShotLayoutApply', () => {
       createFakeWpsApi({ paragraphs: [paragraph, next], formatOnDocRange: true }),
     );
 
-    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'leading-spaces@1:s' });
     expect(paragraph.text).toBe('  正文\r');
     expect(next.nameFarEast).toBe('宋体');
   });
@@ -1830,7 +1807,7 @@ describe('executeOneShotLayoutApply', () => {
     const result = await runWith({ Application: { ActiveDocument: {
       Content: { Paragraphs: { Count: 1, Item: () => ({ Range: range }) } },
     } } });
-    expect(result).toEqual({ ok: false, errorCode: 'apply-failed' });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'leading-spaces@1:s' });
     expect(writes).toBe(1);
   });
 
@@ -1922,7 +1899,7 @@ describe('executeOneShotLayoutApply', () => {
       counts: { title: { detected: 1 }, recipient: { detected: 1 } },
     });
     expect(recipient.firstLineIndent).toBe(0);
-    expect(recipient.alignment).toBe(0);
+    expect(recipient.alignment).toBe(3);
     expect(body.firstLineIndent).toBe(2);
     expect(body.alignment).toBe(3);
     expect(docNumber.firstLineIndent).toBe(2);
@@ -2320,7 +2297,7 @@ describe('executeOneShotLayoutApply', () => {
       counts: { recipient: { detected: 1 } },
     });
     expect(host.state.get('title')).toMatchObject({ indent: 0, alignment: 1 });
-    expect(host.state.get('recipient')).toMatchObject({ indent: 0, alignment: 0 });
+    expect(host.state.get('recipient')).toMatchObject({ indent: 0, alignment: 3 });
     expect(host.state.get('body1')).toMatchObject({ indent: 2, alignment: 3 });
     expect(host.state.get('body2')).toMatchObject({ indent: 2, alignment: 3 });
     // 主送与标题同一基线：缩进在行距之前、只写 live 首层，snapshot 不写。
@@ -2329,7 +2306,7 @@ describe('executeOneShotLayoutApply', () => {
     const zeroIndex = recipientOrder.indexOf('indent(0)');
     expect(zeroIndex).toBeGreaterThanOrEqual(0);
     expect(spacingIndex).toBeGreaterThan(zeroIndex);
-    expect(recipientOrder.lastIndexOf('alignment(0)')).toBeGreaterThan(spacingIndex);
+    expect(recipientOrder.lastIndexOf('alignment(3)')).toBeGreaterThan(spacingIndex);
     expect(host.order.get('recipient:snapshot') ?? []).not.toContain('indent(0)');
     const titleOrder = host.order.get('title:live') ?? [];
     expect(titleOrder.indexOf('indent(0)')).toBeGreaterThanOrEqual(0);

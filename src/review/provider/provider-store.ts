@@ -13,6 +13,7 @@
  */
 
 import { getProviderPreset } from './model-catalog';
+import { modelOutputLimit } from './vendor-catalog';
 import { DEEPSEEK_KEY_STORAGE_KEY, type LocalStorageAdapter } from './key-store';
 import {
   ACTIVE_PROVIDER_ID_KEY,
@@ -62,6 +63,10 @@ export interface ActiveCredentialContext {
   accountId?: string;
 }
 
+export class ProviderProfileChangedError extends Error {
+  constructor() { super('provider-profile-changed'); }
+}
+
 export interface ProviderStore {
   /** UI metadata only; never exposes credentials or authorizes a request. */
   getSettingsSnapshot(): Promise<{
@@ -75,7 +80,8 @@ export interface ProviderStore {
   getActiveCredentialRecord(): Promise<ActiveCredentialRecord | null>;
   getActiveCredentialContext(): Promise<ActiveCredentialContext | null>;
   setActive(id: string): Promise<void>;
-  upsert(profile: ProviderProfile): Promise<ProviderProfile>;
+  /** Optional snapshot checked under the registry lock. null requires a new profile. */
+  upsert(profile: ProviderProfile, expected?: ProviderProfile | null): Promise<ProviderProfile>;
   remove(id: string): Promise<void>;
   getSecret(id: string): Promise<string | null>;
   /** Full bound credential (with optional accountId) for a stored profile. */
@@ -165,19 +171,67 @@ export function createProviderStore(
   const credentialLockId = (id: string): string => `credential:${id}`;
   let initialization: Promise<void> | undefined;
 
+  const OUTPUT_BUDGET_MARKER = 'modelOutputBudgetUpgradeV239';
+  const CLAUDE_PROXY_MARKER = 'claudeProxyThinkingUpgradeV258';
+  const BAILIAN_THINKING_MARKER = 'bailianThinkingUpgradeV269';
+  const OUTPUT_LIMIT_CLAMP_MARKER = 'modelOutputLimitClampV269';
+
   function initialize(): Promise<void> {
     if (initialization) return initialization;
     const pending = (async () => {
-      await ensureInitialized();
-      await maybeMigrateLegacy();
-      await maybeMigrateGlmCodingPlan();
-      await maybeUpgradeOutputBudgets();
+      // Lock-free fast path: one batched read proves whether any migration needs a lock.
+      const probe = await readMany([
+        PROVIDER_PROFILES_KEY,
+        DEEPSEEK_KEY_STORAGE_KEY,
+        OUTPUT_BUDGET_MARKER,
+        CLAUDE_PROXY_MARKER,
+        BAILIAN_THINKING_MARKER,
+        OUTPUT_LIMIT_CLAMP_MARKER,
+      ]);
+      const hasProfiles = Object.hasOwn(probe, PROVIDER_PROFILES_KEY);
+      if (!hasProfiles) {
+        await ensureInitialized();
+      }
+      const legacyKey = probe[DEEPSEEK_KEY_STORAGE_KEY];
+      if (typeof legacyKey === 'string' && legacyKey.trim().length > 0) {
+        await maybeMigrateLegacy();
+      }
+      if (hasProfiles && rawNeedsGlmMigration(probe[PROVIDER_PROFILES_KEY])) {
+        await maybeMigrateGlmCodingPlan();
+      }
+      if (probe[OUTPUT_BUDGET_MARKER] !== true) {
+        await maybeUpgradeOutputBudgets();
+      }
+      if (probe[CLAUDE_PROXY_MARKER] !== true) {
+        await maybeUpgradeClaudeProxyThinking();
+      }
+      if (probe[BAILIAN_THINKING_MARKER] !== true) {
+        await maybeUpgradeBailianThinking();
+      }
+      if (probe[OUTPUT_LIMIT_CLAMP_MARKER] !== true) {
+        await maybeClampKnownOutputLimits();
+      }
     })().catch(error => {
       if (initialization === pending) initialization = undefined;
       throw error;
     });
     initialization = pending;
     return pending;
+  }
+
+  function rawNeedsGlmMigration(rawList: unknown): boolean {
+    if (!Array.isArray(rawList)) return false;
+    return rawList.some(
+      (item) =>
+        item !== null &&
+        typeof item === 'object' &&
+        !Array.isArray(item) &&
+        (item as { id?: unknown }).id === GLM_CODING_PLAN_PRESET_ID &&
+        ((item as { maxTokens?: unknown }).maxTokens === 16384 ||
+          (item as { baseUrl?: unknown }).baseUrl !== GLM_CODING_PLAN_CURRENT_BASE_URL ||
+          (item as { chatPath?: unknown }).chatPath !== GLM_CODING_PLAN_CURRENT_CHAT_PATH ||
+          (item as { api?: unknown }).api !== 'openai-completions'),
+    );
   }
 
   async function readMany(keys: readonly string[]): Promise<Record<string, unknown>> {
@@ -237,6 +291,51 @@ export function createProviderStore(
         const deepseekAlias = p.id === DEEPSEEK_PRESET_ID && ['deepseek-v4-flash', 'deepseek-v4-flash-vision-exp'].includes(p.model);
         const budget = model?.maxTokens ?? (deepseekAlias ? 131072 : p.maxTokens);
         return budget > p.maxTokens ? { ...p, maxTokens: budget } : p;
+      });
+      await storage.set({ [PROVIDER_PROFILES_KEY]: updated, [marker]: true });
+    });
+  }
+
+  /** Parameter-only repair of the original local preset; auth binding is unchanged. */
+  async function maybeUpgradeClaudeProxyThinking(): Promise<void> {
+    const marker = 'claudeProxyThinkingUpgradeV258';
+    if ((await storage.get(marker))[marker] === true) return;
+    await lock.withLock(REGISTRY_LOCK_ID, async () => {
+      if ((await storage.get(marker))[marker] === true) return;
+      const profiles = await readProfilesNoMutation();
+      if (profiles.length === 0) return;
+      // Strict profile parsing already enforces this preset's loopback/API/Bearer boundary.
+      const updated = profiles.map(p => p.id === 'preset-claude-local' && p.thinkingFormat === 'none'
+        ? { ...p, thinkingFormat: 'claude-proxy' as const } : p);
+      await storage.set({ [PROVIDER_PROFILES_KEY]: updated, [marker]: true });
+    });
+  }
+
+  /** One-time upgrade for saved Bailian Token Plan profiles from none to bailian; preserves Key, budget and model. */
+  async function maybeUpgradeBailianThinking(): Promise<void> {
+    const marker = BAILIAN_THINKING_MARKER;
+    if ((await storage.get(marker))[marker] === true) return;
+    await lock.withLock(REGISTRY_LOCK_ID, async () => {
+      if ((await storage.get(marker))[marker] === true) return;
+      const profiles = await readProfilesNoMutation();
+      if (profiles.length === 0) return;
+      const updated = profiles.map(p => p.id === 'preset-bailian-token-plan' && p.thinkingFormat === 'none'
+        ? { ...p, thinkingFormat: 'bailian' as const } : p);
+      await storage.set({ [PROVIDER_PROFILES_KEY]: updated, [marker]: true });
+    });
+  }
+
+  /** One-time clamp for saved profiles whose budget exceeds a newly recorded model output cap (2026-12-17). */
+  async function maybeClampKnownOutputLimits(): Promise<void> {
+    const marker = OUTPUT_LIMIT_CLAMP_MARKER;
+    if ((await storage.get(marker))[marker] === true) return;
+    await lock.withLock(REGISTRY_LOCK_ID, async () => {
+      if ((await storage.get(marker))[marker] === true) return;
+      const profiles = await readProfilesNoMutation();
+      if (profiles.length === 0) return;
+      const updated = profiles.map(p => {
+        const limit = modelOutputLimit(p);
+        return limit !== undefined && p.maxTokens > limit ? { ...p, maxTokens: limit } : p;
       });
       await storage.set({ [PROVIDER_PROFILES_KEY]: updated, [marker]: true });
     });
@@ -381,8 +480,11 @@ export function createProviderStore(
     },
 
     async getActive() {
-      const profiles = await readAll();
-      const bag = await storage.get(ACTIVE_PROVIDER_ID_KEY);
+      await initialize();
+      const bag = await readMany([PROVIDER_PROFILES_KEY, ACTIVE_PROVIDER_ID_KEY]);
+      const profiles = Object.hasOwn(bag, PROVIDER_PROFILES_KEY)
+        ? parseStoredProfiles(bag[PROVIDER_PROFILES_KEY])
+        : [];
       const activeId =
         typeof bag[ACTIVE_PROVIDER_ID_KEY] === 'string'
           ? bag[ACTIVE_PROVIDER_ID_KEY]
@@ -394,11 +496,31 @@ export function createProviderStore(
     async getActiveCredentialRecord() {
       const first = await this.getActive();
       if (first === null) return null;
-      const credential = await readCredential(first.id);
+      const credBag = await readMany([secretStorageKey(first.id), secretGenKey(first.id)]);
+      const credential = parseCredential(first.id, credBag[secretStorageKey(first.id)]);
       if (credential === null) return null;
       if (credential.binding !== authBindingOf(first)) return null;
-      if ((await readGen(first.id)) !== credential.generation) return null;
-      const second = await this.getActive();
+      const firstGenRaw = credBag[secretGenKey(first.id)];
+      const firstGen =
+        typeof firstGenRaw === 'number' && Number.isInteger(firstGenRaw) && firstGenRaw > 0
+          ? firstGenRaw
+          : 0;
+      if (firstGen !== credential.generation) return null;
+      // Single batched re-check: active profile, credential and generation together.
+      const verify = await readMany([
+        PROVIDER_PROFILES_KEY,
+        ACTIVE_PROVIDER_ID_KEY,
+        secretStorageKey(first.id),
+        secretGenKey(first.id),
+      ]);
+      const profiles = Object.hasOwn(verify, PROVIDER_PROFILES_KEY)
+        ? parseStoredProfiles(verify[PROVIDER_PROFILES_KEY])
+        : [];
+      const activeId =
+        typeof verify[ACTIVE_PROVIDER_ID_KEY] === 'string'
+          ? verify[ACTIVE_PROVIDER_ID_KEY]
+          : null;
+      const second = activeId === null ? null : (profiles.find((item) => item.id === activeId) ?? null);
       if (
         second === null ||
         second.id !== first.id ||
@@ -406,15 +528,18 @@ export function createProviderStore(
       ) {
         return null;
       }
-      // Re-read after the active-profile check. A clear/login/refresh between
-      // the first reads must not leave the caller holding the stale token.
-      const latest = await readCredential(first.id);
+      const latest = parseCredential(first.id, verify[secretStorageKey(first.id)]);
+      const latestGenRaw = verify[secretGenKey(first.id)];
+      const latestGen =
+        typeof latestGenRaw === 'number' && Number.isInteger(latestGenRaw) && latestGenRaw > 0
+          ? latestGenRaw
+          : 0;
       if (
         latest === null ||
         latest.binding !== credential.binding ||
         latest.generation !== credential.generation ||
         latest.value !== credential.value ||
-        (await readGen(first.id)) !== credential.generation
+        latestGen !== credential.generation
       ) {
         return null;
       }
@@ -442,7 +567,7 @@ export function createProviderStore(
       });
     },
 
-    async upsert(profile) {
+    async upsert(profile, expected) {
       // `upsert` is a public runtime boundary, not merely a typed UI helper.
       // Validate before initialization or any credential/profile mutation so
       // a bypassing caller cannot persist one malformed entry and invalidate
@@ -453,11 +578,19 @@ export function createProviderStore(
           : `p-${Math.random().toString(36).slice(2, 10)}`;
       const saved = parseStoredProfile({ ...profile, id: nextId });
       if (saved === null) throw new Error('provider-profile-invalid');
+      // Compare parsed profiles only. Capture the expected state before the first await.
+      const baseline = expected == null ? expected : parseStoredProfile(expected);
+      if (expected != null && baseline === null) throw new Error('provider-profile-invalid');
       await ensureInitialized();
       return lock.withLock(REGISTRY_LOCK_ID, () =>
         lock.withLock(credentialLockId(nextId), async () => {
           const profiles = await readProfilesNoMutation();
           const existing = profiles.find((item) => item.id === nextId);
+          // A different tab can save or delete this profile after the UI's last
+          // read. Refuse before touching the registry or rotating credentials.
+          if (baseline !== undefined && JSON.stringify(existing ?? null) !== JSON.stringify(baseline)) {
+            throw new ProviderProfileChangedError();
+          }
           const bindingChanged =
             existing !== undefined &&
             authBindingOf(existing) !== authBindingOf(saved);
@@ -504,13 +637,20 @@ export function createProviderStore(
     },
 
     async getCredentialRecord(id) {
-      const profile = (await readAll()).find((item) => item.id === id);
+      await initialize();
+      const bag = await readMany([PROVIDER_PROFILES_KEY, secretStorageKey(id), secretGenKey(id)]);
+      const profiles = Object.hasOwn(bag, PROVIDER_PROFILES_KEY)
+        ? parseStoredProfiles(bag[PROVIDER_PROFILES_KEY])
+        : [];
+      const profile = profiles.find((item) => item.id === id);
       if (profile === undefined) return null;
-      const credential = await readCredential(id);
+      const credential = parseCredential(id, bag[secretStorageKey(id)]);
+      const genRaw = bag[secretGenKey(id)];
+      const gen = typeof genRaw === 'number' && Number.isInteger(genRaw) && genRaw > 0 ? genRaw : 0;
       if (
         credential === null ||
         credential.binding !== authBindingOf(profile) ||
-        credential.generation !== (await readGen(id))
+        credential.generation !== gen
       ) {
         return null;
       }
@@ -518,14 +658,7 @@ export function createProviderStore(
     },
 
     async hasCredential(id) {
-      const profile = (await readAll()).find((item) => item.id === id);
-      if (profile === undefined) return false;
-      const credential = await readCredential(id);
-      return (
-        credential !== null &&
-        credential.binding === authBindingOf(profile) &&
-        credential.generation === (await readGen(id))
-      );
+      return (await this.getCredentialRecord(id)) !== null;
     },
 
     async getCredentialGeneration(id) {

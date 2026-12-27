@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
+import handlerSource from '../../src/review/background-handler.ts?raw';
+
 import {
   OA_PAGE_ORIGIN,
+  POLICY_MESSAGE_TYPES,
   isMessageAllowed,
   oaPageTarget,
   senderContext,
@@ -23,7 +26,7 @@ const SETTINGS = ['docreview-oauth', 'docreview-device-auth', 'docreview-list-mo
 const PAGE = [
   'docreview-has-key', 'docreview-review', 'docreview-chat', 'docreview-cancel-model',
   'docreview-model-heartbeat', 'docreview-write', 'docreview-reveal', 'docreview-wps-target', 'docreview-layout-read',
-  'docreview-layout-live-read', 'docreview-list-labels-read', 'docreview-layout-apply',
+  'docreview-layout-live-read', 'docreview-layout-apply', 'docreview-numbering-read', 'docreview-numbering-convert',
 ];
 
 describe('sender policy', () => {
@@ -72,6 +75,14 @@ describe('sender policy', () => {
       expect(isMessageAllowed({ type }, popup, ID)).toBe(false);
       expect(isMessageAllowed({ type }, options, ID)).toBe(false);
     }
+  });
+
+  it('has a rule for exactly the listed types and for every type the background parses', () => {
+    // Audit A-05: numbering read/convert (a write) were missing from this test.
+    expect([...POLICY_MESSAGE_TYPES].sort()).toEqual([...SETTINGS, ...PAGE].sort());
+    const parsed = new Set([...handlerSource.matchAll(/record\.type === '(docreview-[a-z-]+)'/gu)].map(m => m[1]!));
+    expect(parsed.size).toBeGreaterThan(10);
+    for (const type of parsed) expect(POLICY_MESSAGE_TYPES).toContain(type);
   });
 
   it('rejects unknown, inherited and malformed message types', () => {

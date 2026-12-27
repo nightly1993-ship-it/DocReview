@@ -4,12 +4,12 @@ import type { RequestId } from '../../src/domain/review';
 import {
   isBackgroundResponse,
   isCredentialsChangedMessage,
+  parseChatRequest,
   parseChatResponse,
   parseDeviceAuthResponse,
   parseHasKeyResponse,
   parseLayoutApplyResponse,
   parseLayoutReportResponse,
-  parseListLabelsResponse,
   parseListModelsResponse,
   parseReviewRequest,
   parseReviewResponse,
@@ -209,6 +209,14 @@ describe('parseListModelsResponse', () => {
     { id: 'gpt-5.6-sol', label: 'GPT-5.6 Sol' },
   ];
 
+  it('A-21: returns only a non-negative safe credential generation', () => {
+    const response = { ok: true, models, credentialGeneration: 2 };
+    expect(parseListModelsResponse(response)).toEqual(response);
+    for (const credentialGeneration of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '2', null]) {
+      expect(parseListModelsResponse({ ...response, credentialGeneration })).toBeNull();
+    }
+  });
+
   it('accepts an exact bounded ok+models response', () => {
     expect(parseListModelsResponse({ ok: true, models })).toEqual({
       ok: true,
@@ -377,8 +385,8 @@ describe('parseChatResponse', () => {
     expect(parseChatResponse({ ok: true, text: '答复', requestedModel: 'grok-4.5', servedModel: 'grok-4.5-0601' }))
       .toEqual({ ok: true, text: '答复', requestedModel: 'grok-4.5', servedModel: 'grok-4.5-0601' });
     expect(parseChatResponse({ ok: true, text: '答复', requestedModel: 'bad\nmodel' })).toBeNull();
-    expect(parseReviewResponse({ ok: true, value: {}, requestedModel: 'deepseek-flash' }))
-      .toEqual({ ok: true, value: {}, requestedModel: 'deepseek-flash' });
+    expect(parseReviewResponse({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] }, requestedModel: 'deepseek-flash' }))
+      .toEqual({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] }, requestedModel: 'deepseek-flash' });
   });
 
   it('rejects ok:false, non-objects, empty/overlong text, and extra keys', () => {
@@ -405,19 +413,19 @@ describe('parseChatResponse', () => {
 
 describe('parseReviewResponse', () => {
   it('accepts a plain value and a bounded optional servedModel', () => {
-    expect(parseReviewResponse({ ok: true, value: { schemaVersion: 1 } })).toEqual({
+    expect(parseReviewResponse({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] } })).toEqual({
       ok: true,
-      value: { schemaVersion: 1 },
+      value: { schemaVersion: 1, requestId: 'r', issues: [] },
     });
     expect(
       parseReviewResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'grok-4.5',
       }),
     ).toEqual({
       ok: true,
-      value: { schemaVersion: 1 },
+      value: { schemaVersion: 1, requestId: 'r', issues: [] },
       servedModel: 'grok-4.5',
     });
   });
@@ -426,19 +434,19 @@ describe('parseReviewResponse', () => {
     expect(parseReviewResponse({ ok: true })).toBeNull();
     expect(parseReviewResponse({ ok: true, value: 42 })).toBeNull();
     expect(
-      parseReviewResponse({ ok: true, value: { schemaVersion: 1 }, secret: 'x' }),
+      parseReviewResponse({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] }, secret: 'x' }),
     ).toBeNull();
     expect(
       parseReviewResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'x'.repeat(129),
       }),
     ).toBeNull();
     expect(
       parseReviewResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'grok-4.5\nhostile',
       }),
     ).toBeNull();
@@ -462,7 +470,7 @@ describe('isBackgroundResponse', () => {
       }),
     ).toBe(true);
     expect(isBackgroundResponse({ ok: true, hasKey: false })).toBe(true);
-    expect(isBackgroundResponse({ ok: true, value: { schemaVersion: 1 } })).toBe(true);
+    expect(isBackgroundResponse({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] } })).toBe(true);
     expect(isBackgroundResponse({ ok: true, outcome: { ok: true, textAfter: 'x' } })).toBe(true);
     expect(isBackgroundResponse({ ok: true, reveal: { ok: true } })).toBe(true);
     expect(
@@ -665,7 +673,7 @@ describe('isBackgroundResponse', () => {
     };
     expect(isBackgroundResponse({ ...panel, text: 'junk' })).toBe(false);
     expect(isBackgroundResponse({ ...panel, hasKey: true })).toBe(false);
-    expect(isBackgroundResponse({ ...panel, value: { schemaVersion: 1 } })).toBe(false);
+    expect(isBackgroundResponse({ ...panel, value: { schemaVersion: 1, requestId: 'r', issues: [] } })).toBe(false);
     expect(isBackgroundResponse({ ...panel, outcome: { ok: true, textAfter: 'x' } })).toBe(false);
   });
 
@@ -684,7 +692,7 @@ describe('isBackgroundResponse', () => {
     expect(
       isBackgroundResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'grok-4.5',
       }),
     ).toBe(true);
@@ -708,20 +716,46 @@ describe('isBackgroundResponse', () => {
     expect(
       isBackgroundResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'a\nb',
       }),
     ).toBe(false);
     expect(
       isBackgroundResponse({
         ok: true,
-        value: { schemaVersion: 1 },
+        value: { schemaVersion: 1, requestId: 'r', issues: [] },
         servedModel: 'm',
         secret: 'must-not-pass',
       }),
     ).toBe(false);
     expect(isBackgroundResponse({ ok: true, text: '' })).toBe(false);
     expect(isBackgroundResponse({ ok: true, value: 42 })).toBe(false);
+  });
+
+  it('A-26: requires a complete gateway response and never invokes envelope or array getters', () => {
+    for (const value of [{ junk: 1 }, { schemaVersion: 1 }, { schemaVersion: 1, requestId: 'r', issues: [{}] }]) {
+      expect(parseReviewResponse({ ok: true, value })).toBeNull();
+      expect(isBackgroundResponse({ ok: true, value })).toBe(false);
+    }
+    const get = () => { throw new Error('must not run'); };
+    expect(isBackgroundResponse(Object.defineProperty({ ok: true }, 'value', { get }))).toBe(false);
+    expect(parseChatRequest(Object.defineProperty([], 0, { get }))).toEqual({ ok: false });
+  });
+
+  it('A-26: rejects non-plain prototypes and accessor properties on review responses and chat requests', () => {
+    class CustomBox {
+      ok = true;
+      value = { schemaVersion: 1, requestId: 'r', issues: [] };
+    }
+    expect(parseReviewResponse(new CustomBox())).toBeNull();
+    expect(parseReviewResponse(new Date())).toBeNull();
+    const withGetterValue = { ok: true, value: {} };
+    Object.defineProperty(withGetterValue.value, 'schemaVersion', { get: () => 1, enumerable: true });
+    expect(parseReviewResponse(withGetterValue)).toBeNull();
+    const chatWithGetter = {};
+    Object.defineProperty(chatWithGetter, 'role', { get: () => 'user', enumerable: true });
+    Object.defineProperty(chatWithGetter, 'content', { value: 'hi', enumerable: true });
+    expect(parseChatRequest([chatWithGetter])).toEqual({ ok: false });
   });
 
   it('rejects garbage so the content script fails closed', () => {
@@ -819,35 +853,14 @@ describe('layout report response parsing', () => {
     expect(parsed?.items[0]).toMatchObject({ id: 'top-margin', status: 'match' });
   });
 
-  it('accepts saved-docx source and bounded channel failure reasons', () => {
-    const parsed = parseLayoutReportResponse({
-      ok: true,
-      layout: {
-        templateVersion: 'GBT-9704-2012',
-        unit: 'mm',
-        source: 'saved-docx',
-        items: [
-          { ...FINDING, source: 'saved-docx' },
-          { ...FINDING, id: 'body', observed: null, status: 'unchecked', reason: 'http-404' },
-        ],
-      },
-    });
-    expect(parsed).not.toBeNull();
-    expect(parsed?.source).toBe('saved-docx');
-    expect(parsed?.items[0]?.source).toBe('saved-docx');
-    expect(parsed?.items[1]?.reason).toBe('http-404');
-    expect(
-      parseLayoutReportResponse({
-        ...REPORT,
-        layout: { ...REPORT.layout, truncated: true },
-      })?.truncated,
-    ).toBe(true);
-    expect(
-      parseLayoutReportResponse({
-        ...REPORT,
-        layout: { ...REPORT.layout, truncated: 'yes' },
-      }),
-    ).toBeNull();
+  it('rejects saved-file sources and reasons, which the check no longer produces (2.1.60)', () => {
+    for (const layout of [
+      { ...REPORT.layout, source: 'saved-docx' },
+      { ...REPORT.layout, truncated: true },
+      { ...REPORT.layout, items: [{ ...FINDING, source: 'saved-docx' }] },
+      { ...REPORT.layout, items: [{ ...FINDING, observed: null, status: 'unchecked', reason: 'http-404' }] },
+      { ...REPORT.layout, items: [{ ...FINDING, observed: null, status: 'unchecked', reason: 'network' }] },
+    ]) expect(parseLayoutReportResponse({ ...REPORT, layout })).toBeNull();
   });
 
   it('accepts an unchecked finding with a reason', () => {
@@ -912,25 +925,10 @@ describe('layout report response parsing', () => {
     ).toBeNull();
   });
 
-  it('parses the exact list-labels probe envelope', () => {
-    expect(
-      parseListLabelsResponse({
-        ok: true,
-        listLabels: { scanned: 4, labeled: 2, samples: ['（一）', '（二）'] },
-      }),
-    ).toEqual({ scanned: 4, labeled: 2, samples: ['（一）', '（二）'] });
-    expect(
-      parseListLabelsResponse({
-        ok: true,
-        listLabels: { scanned: 4, labeled: 2, samples: ['（一）\n'] },
-      }),
-    ).toBeNull();
-    expect(
-      parseListLabelsResponse({
-        ok: true,
-        listLabels: { scanned: 4, labeled: 2, samples: ['（一）'], extra: 1 },
-      }),
-    ).toBeNull();
+  it('rejects the retired list-labels probe envelope', () => {
+    // Audit A-10: the channel was removed; its envelope is never a valid response.
+    expect(isBackgroundResponse({ ok: true, listLabels: { scanned: 4, labeled: 2, samples: ['（一）'] } })).toBe(false);
+    expect(isBackgroundResponse({ ok: true, text: '回复', listLabels: {} })).toBe(false);
   });
 
   it('parses the exact layout-apply success envelope and optional bounded counters', () => {
@@ -1058,7 +1056,7 @@ describe('layout report response parsing', () => {
     const layout = REPORT.layout;
     expect(isBackgroundResponse({ ok: true, hasKey: false, layout })).toBe(false);
     expect(isBackgroundResponse({ ok: true, text: '答复', layout })).toBe(false);
-    expect(isBackgroundResponse({ ok: true, value: { schemaVersion: 1 }, layout })).toBe(false);
+    expect(isBackgroundResponse({ ok: true, value: { schemaVersion: 1, requestId: 'r', issues: [] }, layout })).toBe(false);
     expect(isBackgroundResponse({ ok: true, outcome: { ok: true, textAfter: 'x' }, layout })).toBe(false);
   });
 
@@ -1071,5 +1069,42 @@ describe('layout report response parsing', () => {
     expect(isBackgroundResponse({ ok: false, error: 'target-ambiguous' })).toBe(true);
     expect(isBackgroundResponse({ ok: false, error: 'inject-failed' })).toBe(true);
     expect(isBackgroundResponse({ ok: false, error: 'api-unsupported' })).toBe(true);
+  });
+});
+
+describe('numbering response envelopes (2.1.59)', () => {
+  it('accepts only exact, bounded numbering results', async () => {
+    const { isBackgroundResponse } = await import('../../src/review/messages');
+    const { parseNumberingConvertOutcome, parseNumberingReadOutcome } = await import('../../src/review/numbering-messages');
+    expect(isBackgroundResponse({ ok: true, numberingRead: { ok: true, paragraphs: [{ line: 2, level: 0, label: '一、', pattern: '%1、' }] } })).toBe(true);
+    expect(isBackgroundResponse({ ok: true, numberingConvert: { ok: true, converted: [{ line: 1, label: '' }, { line: 3, label: '二、' }] } })).toBe(true);
+    expect(isBackgroundResponse({ ok: true, numberingConvert: { ok: false, errorCode: 'numbering-unsupported', reason: 'follow' } })).toBe(true);
+    // 2026-11-11: optional ascending table lines, strictly bounded.
+    expect(parseNumberingReadOutcome({ ok: true, paragraphs: [], tableLines: [2, 3, 9] })).toEqual({ ok: true, paragraphs: [], tableLines: [2, 3, 9] });
+    expect(isBackgroundResponse({ ok: true, numberingRead: { ok: true, paragraphs: [], tableLines: [] } })).toBe(true);
+    for (const bad of [
+      { ok: true, paragraphs: [], tableLines: [3, 2] },
+      { ok: true, paragraphs: [], tableLines: [0] },
+      { ok: true, paragraphs: [], tableLines: [1.5] },
+      { ok: true, paragraphs: [], tableLines: '2' },
+      { ok: true, paragraphs: [], tableLines: [1], extra: true },
+    ]) expect(parseNumberingReadOutcome(bad)).toBeNull();
+    for (const bad of [
+      { ok: true, paragraphs: [{ line: 2, level: 0, label: '一、', listId: 7 }] },
+      { ok: true, paragraphs: [{ line: 2, level: 0, label: '一、' }, { line: 2, level: 0, label: '二、' }] },
+      { ok: true, paragraphs: [{ line: 2, level: 9, label: '一、' }] },
+      { ok: true, paragraphs: [{ line: 2, level: 0, label: '一\n' }] },
+      { ok: false, errorCode: 'something-else' },
+    ]) expect(parseNumberingReadOutcome(bad)).toBeNull();
+    for (const bad of [
+      { ok: true, converted: [] },
+      { ok: true, converted: [{ line: 3, label: '二、' }, { line: 1, label: '一、' }] },
+      { ok: true, converted: [{ line: 1, label: '\t' }] },
+      { ok: false, errorCode: 'numbering-unsupported', reason: 'unknown-reason' },
+      { ok: false, errorCode: 'numbering-unsupported' },
+      { ok: false, errorCode: 'verify-failed', stage: 'x' },
+    ]) expect(parseNumberingConvertOutcome(bad)).toBeNull();
+    // A numbering envelope cannot double as a write outcome.
+    expect(isBackgroundResponse({ ok: true, numberingConvert: { ok: true, converted: [{ line: 1, label: '一、' }] }, outcome: { ok: true, textAfter: '' } })).toBe(false);
   });
 });

@@ -1,10 +1,24 @@
 import { modelCapabilities } from '../../src/review/provider/model-capabilities';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { browser } from 'wxt/browser';
+import { InterfaceIcon } from '../../src/ui/InterfaceIcon';
 import { VendorCatalog, type DiscoveryState } from '../../src/ui/VendorCatalog';
 import { modelOutputLimit, profileForSelection } from '../../src/review/provider/vendor-catalog';
 import { createAsyncActionGate } from '../../src/ui/async-action';
+import { reconcileProfileDraft } from '../../src/ui/profile-draft';
+import {
+  captureSecretSubmission,
+  clearSecretDraftState,
+  createSecretDraftState,
+  isSecretSubmissionValid,
+  matchesSubmittedPersistedBinding,
+  transitionSecretDraft,
+  updateSecretDraftValue,
+  visibleSecretDraftValue,
+  type SecretDraftState,
+} from '../../src/ui/secret-draft';
 import { createModelDiscoveryCache } from '../../src/review/provider/model-discovery-cache';
+import { createModelListStore } from '../../src/review/provider/model-list-store';
 
 import type { LocalStorageAdapter } from '../../src/review/provider/key-store';
 import {
@@ -27,7 +41,7 @@ import {
   profileForModelId,
   type ProviderPreset,
 } from '../../src/review/provider/model-catalog';
-import type { DiscoveredModel } from '../../src/review/provider/model-discovery';
+import type { DiscoveredModel, DiscoveryFailure } from '../../src/review/provider/model-discovery';
 import { requiredUrlsForProfile } from '../../src/review/provider/origin-pruning';
 import {
   applyDeviceStartResponse,
@@ -35,7 +49,8 @@ import {
   createDeviceOperationEpoch,
   isDeviceCodeProfile,
 } from '../../src/review/auth/device-panel';
-import { createProviderStore } from '../../src/review/provider/provider-store';
+import { createProviderStore, ProviderProfileChangedError } from '../../src/review/provider/provider-store';
+import { createStorageRestriction } from '../../src/review/provider/storage-access';
 import {
   parseDeviceAuthResponse,
   type DeviceAuthResponse,
@@ -51,20 +66,31 @@ import {
   POPUP_TABS,
   POPUP_TAB_LABELS,
   apiSecretLabelFor,
+  credentialSetupHint,
+  thinkingLevelLabelFor,
   settingsFieldsFor,
   type PopupTab,
   type SettingsField,
 } from '../../src/review/provider/settings-fields';
 
+// Settings writes keys too: refuse them while storage.local is still
+// readable by content scripts (audit A-06).
+const ensureStorageRestricted = createStorageRestriction(
+  browser.storage.local as unknown as Parameters<typeof createStorageRestriction>[0],
+);
 const storageAdapter: LocalStorageAdapter = {
   get: (key) => browser.storage.local.get(key),
   getMany: (keys) => browser.storage.local.get([...keys]),
-  set: (values) => browser.storage.local.set(values),
+  set: async (values) => {
+    await ensureStorageRestricted();
+    await browser.storage.local.set(values);
+  },
   remove: (key) => browser.storage.local.remove(key),
 };
 
 const providers = createProviderStore(storageAdapter);
 const thinkingStore = createThinkingStore(storageAdapter);
+const savedModelLists = createModelListStore(storageAdapter);
 
 const EMPTY_DRAFT: ProviderProfile = {
   id: '',
@@ -86,6 +112,7 @@ const EMPTY_DRAFT: ProviderProfile = {
 
 const AUTH_FAILURE_TEXT: Readonly<Record<string, string>> = {
   'authorization-denied': '授权被拒绝或已过期',
+  expired: '登录已过期',
   'transport-failed': '网络连接失败',
   'response-invalid': '服务返回的信息无法识别',
   'binding-changed': '登录过程中设置被修改',
@@ -94,14 +121,18 @@ const AUTH_FAILURE_TEXT: Readonly<Record<string, string>> = {
   unauthorized: '登录凭据无效',
 };
 
-/** Plain-language login failure; unknown codes are shown only as a short reference. */
+/** Plain-language login failure; never echo raw codes into user-facing text (A-23). */
 function authFailureText(code: string | undefined): string {
   if (code === undefined || code.length === 0) return '登录未完成';
-  return AUTH_FAILURE_TEXT[code] ?? `登录未完成（错误代码：${code.slice(0, 40)}）`;
+  return AUTH_FAILURE_TEXT[code] ?? '登录未完成，请稍后重试';
 }
 
 function deviceFailureText(parsed: DeviceAuthResponse | null): string {
-  return authFailureText(parsed === null || parsed.kind !== 'error' ? 'response-invalid' : parsed.error);
+  return authFailureText(
+    parsed === null || parsed.kind !== 'error'
+      ? 'response-invalid'
+      : (parsed.detail ?? parsed.error),
+  );
 }
 
 /** Same URL set the Background uses to decide which grants are still needed. */
@@ -132,60 +163,178 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
   const [list, setList] = useState<readonly ProviderProfile[]>([]);
   const [activeId, setActiveId] = useState('');
   const [connectedIds, setConnectedIds] = useState<ReadonlySet<string>>(new Set());
-  // Connection-time model discovery, Popup memory only: providerId → bounded
-  // id/label list. Never persisted and never used to change the active
-  // provider; the card dropdown falls back to the static catalog when absent.
+  // Connected services without their site access (2026-11-04 实测：扩展重新加载后授权丢失，卡片仍显示已连接).
+  const [accessMissingIds, setAccessMissingIds] = useState<ReadonlySet<string>>(new Set());
+  // Manually refreshed model lists: providerId → bounded id/label list. The
+  // last successful list is restored from storage.local (2.1.69) and only
+  // replaced by the user's 「手动更新模型列表」; it never changes the active
+  // provider, and the card falls back to the static catalog when absent.
   const [discoveredModels, setDiscoveredModels] = useState<
     Readonly<Record<string, readonly DiscoveredModel[]>>
   >({});
-  const [draft, setDraft] = useState<ProviderProfile>(createDeepSeekPreset());
-  const [secretInput, setSecretInput] = useState('');
+  const [draft, setDraftState] = useState<ProviderProfile>(() => createDeepSeekPreset());
+  const draftRef = useRef<ProviderProfile>(draft);
+  const baseDraftRef = useRef<ProviderProfile | null>(null);
+  const [secretDraft, setSecretDraftState] = useState<SecretDraftState>(() => createSecretDraftState());
+  const secretDraftRef = useRef<SecretDraftState>(secretDraft);
+  const storageMutationVersionRef = useRef(0);
+  const oauthDiscoveryRef = useRef<Set<string>>(new Set());
+
+  const commitSecretDraft = useCallback((next: SecretDraftState): void => {
+    secretDraftRef.current = next;
+    setSecretDraftState(next);
+  }, []);
+
+  const clearSecretDraft = useCallback((): void => {
+    commitSecretDraft(clearSecretDraftState(secretDraftRef.current));
+  }, [commitSecretDraft]);
+
+  const applyDraft = useCallback((
+    nextDraft: ProviderProfile,
+    options?: { forceResetSecret?: boolean },
+  ): void => {
+    const previousDraft = draftRef.current;
+    draftRef.current = nextDraft;
+    setDraftState(nextDraft);
+    const nextSecret = transitionSecretDraft(
+      secretDraftRef.current,
+      previousDraft,
+      nextDraft,
+      { forceReset: options?.forceResetSecret },
+    );
+    if (nextSecret !== secretDraftRef.current) {
+      commitSecretDraft(nextSecret);
+    }
+  }, [commitSecretDraft]);
+
+  const updateSecretInput = useCallback((value: string): void => {
+    commitSecretDraft(updateSecretDraftValue(secretDraftRef.current, value, draftRef.current));
+  }, [commitSecretDraft]);
+
   const [thinkingLevel, setThinkingLevel] = useState<ThinkingLevel>('none');
   const [status, setStatus] = useState('');
   const [operationBusy, setOperationBusy] = useState(false);
-  const runAction = useRef(createAsyncActionGate(setOperationBusy, () => {
-    setStatus('操作未完成，请稍后重试。');
-  })).current;
+  const pendingReloadRef = useRef(false);
+  const pendingSyncRef = useRef(false);
+  const reloadRef = useRef<(selectId?: string, options?: { forceResetSecret?: boolean; syncExternalProfiles?: boolean }) => Promise<void>>(async () => undefined);
+  const actionGateRef = useRef<ReturnType<typeof createAsyncActionGate> | null>(null);
+  if (actionGateRef.current === null) {
+    actionGateRef.current = createAsyncActionGate(setOperationBusy, () => {
+      setStatus('操作未完成，请稍后重试。');
+    });
+  }
+  const runAction = useCallback(async (action: () => Promise<unknown>): Promise<void> => {
+    const gate = actionGateRef.current!;
+    await gate(action);
+    while (pendingReloadRef.current || pendingSyncRef.current) {
+      if (pendingReloadRef.current) {
+        pendingReloadRef.current = false;
+        pendingSyncRef.current = false;
+        await gate(() => reloadRef.current(undefined, { forceResetSecret: true }));
+      } else {
+        pendingSyncRef.current = false;
+        await gate(() => reloadRef.current(undefined, { syncExternalProfiles: true }));
+      }
+    }
+  }, []);
   const [deviceInfo, setDeviceInfo] = useState<DeviceInfo | null>(null);
   // Pure-UI tab switch: never changes storage keys or permissions.
   const [tab, setTab] = useState<PopupTab>('select');
   // Unified operation epoch: every provider switch / Device start / reload
   // advances it synchronously so a late status or start response can never
   // overwrite the current (possibly non-Device) panel (see device-panel.ts).
-  const deviceEpoch = useRef(createDeviceOperationEpoch()).current;
+  const deviceEpochRef = useRef<ReturnType<typeof createDeviceOperationEpoch> | null>(null);
+  if (deviceEpochRef.current === null) {
+    deviceEpochRef.current = createDeviceOperationEpoch();
+  }
+  const deviceEpoch = deviceEpochRef.current;
 
   const [discovery, setDiscovery] = useState<Readonly<Record<string, DiscoveryState>>>({});
-  const [refreshed, setRefreshed] = useState<Readonly<Record<string, { at: number; truncated: boolean; pages: number }>>>({});
+  const [refreshed, setRefreshed] = useState<Readonly<Record<string, { at: number; truncated: boolean; pages: number; unchanged?: boolean; saved?: boolean }>>>({});
+  const [discoveryFailures, setDiscoveryFailures] = useState<Readonly<Record<string, DiscoveryFailure>>>({});
   const discoveryEpoch = useRef(0);
-  const discoverySequence = useRef(new Map<string, number>());
-  const modelCache = useRef(createModelDiscoveryCache(providerId =>
-    browser.runtime.sendMessage({ type: 'docreview-list-models', providerId }))).current;
+  const discoverySequenceRef = useRef<Map<string, number> | null>(null);
+  if (discoverySequenceRef.current === null) {
+    discoverySequenceRef.current = new Map<string, number>();
+  }
+  const discoverySequence = discoverySequenceRef.current;
+  const modelCacheRef = useRef<ReturnType<typeof createModelDiscoveryCache> | null>(null);
+  if (modelCacheRef.current === null) {
+    modelCacheRef.current = createModelDiscoveryCache(providerId =>
+      browser.runtime.sendMessage({ type: 'docreview-list-models', providerId }));
+  }
+  const modelCache = modelCacheRef.current;
+  const activeIdRef = useRef('');
+  const accessCheckGenRef = useRef(0);
+  const operationBusyRef = useRef(false);
+  operationBusyRef.current = operationBusy;
+  activeIdRef.current = activeId;
 
-  async function reload(selectId?: string): Promise<void> {
+  async function reload(selectId?: string, options?: { forceResetSecret?: boolean; syncExternalProfiles?: boolean }): Promise<void> {
     // Synchronously invalidate any in-flight device operation before the first
     // await, so a late status/start cannot slip in while this reload reads.
-    const previousId = activeId ?? '';
+    const previousId = activeIdRef.current;
     const reloadEpoch = deviceEpoch.mark(previousId);
     const { profiles, active, connections } = await providers.getSettingsSnapshot();
     const level = await thinkingStore.getLevel();
     if (!deviceEpoch.canApply(reloadEpoch, previousId)) return;
     const keys = new Map(profiles.filter(p => Object.hasOwn(connections, p.id)).map(p =>
       [p.id, JSON.stringify([authBindingOf(p), p.chatPath, connections[p.id]])]));
-    const invalidated = modelCache.sync(keys);
+    const invalidated = modelCache.sync(keys, oauthDiscoveryRef.current);
     for (const id of invalidated) {
-      discoverySequence.current.set(id, (discoverySequence.current.get(id) ?? 0) + 1);
+      discoverySequence.set(id, (discoverySequence.get(id) ?? 0) + 1);
       setDiscoveredModels(current => { const next = { ...current }; delete next[id]; return next; });
       setRefreshed(current => { const next = { ...current }; delete next[id]; return next; });
       setDiscovery(current => { const next = { ...current }; delete next[id]; return next; });
+    }
+    // Restore the last manually refreshed lists that still belong to the same
+    // account/Key/endpoint; anything else is dropped from storage. A list this
+    // page already holds (e.g. just refreshed) is never replaced.
+    try {
+      const saved = await savedModelLists.loadMatching(keys);
+      if (!deviceEpoch.canApply(reloadEpoch, previousId)) return;
+      for (const [id, entry] of saved) {
+        modelCache.remember(id, entry.key, entry.models);
+        setDiscoveredModels(current => current[id] ? current : { ...current, [id]: entry.models });
+        setRefreshed(current => current[id] ? current : { ...current, [id]: { at: entry.at, truncated: entry.truncated, pages: entry.pageCount, saved: true } });
+        setDiscovery(current => current[id] ? current : { ...current, [id]: 'ready' });
+      }
+    } catch {
+      // Unreadable saved lists only mean the built-in reference list is shown.
     }
     setList(profiles);
     setConnectedIds(
       new Set(Object.keys(connections)),
     );
+    void checkAccess(profiles, new Set(Object.keys(connections)));
     setActiveId(active?.id ?? '');
-    const selected =
-      profiles.find((item) => item.id === selectId) ?? active ?? profiles[0];
-    if (selected !== undefined) setDraft(selected);
+    if (options?.syncExternalProfiles === true) {
+      const currentId = draftRef.current.id;
+      const latest = currentId.length > 0 ? profiles.find((item) => item.id === currentId) : undefined;
+      if (latest !== undefined && baseDraftRef.current?.id === latest.id) {
+        const reconciled = reconcileProfileDraft(baseDraftRef.current, draftRef.current, latest);
+        if (reconciled.conflicts.length === 0) {
+          baseDraftRef.current = latest;
+          applyDraft(reconciled.merged, { forceResetSecret: reconciled.authBindingChanged });
+        } else {
+          setStatus('其他设置页已修改该配置，当前存在冲突项，请重新确认后再保存。');
+        }
+      } else if (currentId.length > 0 && latest === undefined) {
+        const fallback = active ?? profiles[0];
+        baseDraftRef.current = fallback ?? null;
+        if (fallback !== undefined) applyDraft(fallback, { forceResetSecret: true });
+        else clearSecretDraft();
+      }
+    } else {
+      const selected =
+        profiles.find((item) => item.id === selectId) ?? active ?? profiles[0];
+      baseDraftRef.current = selected ?? null;
+      if (selected !== undefined) {
+        applyDraft(selected, { forceResetSecret: options?.forceResetSecret });
+      } else if (options?.forceResetSecret) {
+        clearSecretDraft();
+      }
+    }
     setThinkingLevel(level);
     // Restore the device code panel whenever the active profile is a built-in
     // Device Code provider: a start already set it active, so returning from
@@ -222,118 +371,243 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
     );
   }
 
+  reloadRef.current = reload;
+
   useEffect(() => {
-    void runAction(() => reload());
+    void runAction(() => reloadRef.current());
     const changed = (changes: Record<string, unknown>, area: string) => {
       if (area !== 'local') return;
-      if ('providerProfiles' in changes || 'deepseekApiKey' in changes || 'modelOutputBudgetUpgradeV239' in changes) {
+      if (
+        'providerProfiles' in changes ||
+        'deepseekApiKey' in changes ||
+        'modelOutputBudgetUpgradeV239' in changes ||
+        'claudeProxyThinkingUpgradeV258' in changes ||
+        'bailianThinkingUpgradeV269' in changes ||
+        'modelOutputLimitClampV269' in changes
+      ) {
         providers.invalidateInitialization();
       }
       const ids = new Set<string>();
       const profileChange = changes.providerProfiles as { oldValue?: unknown; newValue?: unknown } | undefined;
+      const bindingChangedIds = new Set<string>();
       if (profileChange) {
         const bindings = (value: unknown) => new Map((Array.isArray(value) ? value : []).flatMap(raw => {
           const p = parseStoredProfile(raw);
           return p ? [[p.id, JSON.stringify([authBindingOf(p), p.chatPath])]] : [];
         }));
         const before = bindings(profileChange.oldValue), after = bindings(profileChange.newValue);
-        for (const [id, key] of before) if (after.get(id) !== key) ids.add(id);
+        for (const [id, key] of before) if (after.get(id) !== key) { ids.add(id); bindingChangedIds.add(id); }
       }
+      const removedSecretIds = new Set<string>();
       for (const key of Object.keys(changes)) {
         const id = key.startsWith('providerSecret:') ? key.slice('providerSecret:'.length)
           : key.startsWith('providerSecretGen:') ? key.slice('providerSecretGen:'.length) : null;
-        if (id !== null) ids.add(id);
+        if (id !== null) {
+          ids.add(id);
+          const change = changes[key] as { newValue?: unknown } | undefined;
+          if (key.startsWith('providerSecret:') && (change === undefined || change.newValue === undefined)) {
+            removedSecretIds.add(id);
+          }
+        }
       }
       for (const id of ids) {
-        modelCache.invalidate(id);
-        discoverySequence.current.set(id, (discoverySequence.current.get(id) ?? 0) + 1);
+        // Never retain the previous catalog on a credential change. Only an
+        // OAuth request may survive until its response generation is verified.
         setDiscoveredModels(current => { const next = { ...current }; delete next[id]; return next; });
         setRefreshed(current => { const next = { ...current }; delete next[id]; return next; });
+        if (
+          oauthDiscoveryRef.current.has(id) &&
+          !bindingChangedIds.has(id) &&
+          !removedSecretIds.has(id)
+        ) {
+          continue;
+        }
+        oauthDiscoveryRef.current.delete(id);
+        modelCache.invalidate(id);
+        discoverySequence.set(id, (discoverySequence.get(id) ?? 0) + 1);
         setDiscovery(current => { const next = { ...current }; delete next[id]; return next; });
+      }
+      const relevantStorageMutation =
+        'providerProfiles' in changes ||
+        'activeProviderId' in changes ||
+        ids.size > 0;
+      if (relevantStorageMutation) {
+        storageMutationVersionRef.current += 1;
+      }
+      // A token refresh rotates the credential generation while discovery is
+      // pending. Re-sync connections so a discarded result cannot leave a card idle.
+      if (ids.size > 0 || 'activeProviderId' in changes) {
+        if (operationBusyRef.current) pendingReloadRef.current = true;
+        else void runAction(() => reloadRef.current(undefined, { forceResetSecret: true }));
+      } else if ('providerProfiles' in changes) {
+        if (operationBusyRef.current) pendingSyncRef.current = true;
+        else void runAction(() => reloadRef.current(undefined, { syncExternalProfiles: true }));
       }
     };
     browser.storage.onChanged.addListener(changed);
     return () => { browser.storage.onChanged.removeListener(changed); modelCache.clear(); discoveryEpoch.current++; };
-  }, []);
+  }, [discoverySequence, modelCache, runAction]);
 
-  // When a configured account is connected, refresh its
-  // same-origin model list on open/connection/profile changes. On any
-  // failure the cached result stays empty and the card renders the static
-  // catalog; this never changes the active provider or any stored profile.
+  // Refresh a connected account's same-origin model list. Only the card's
+  // 「手动更新模型列表」 calls this (2.1.69: no automatic refresh on open). A
+  // success is saved for the next visit; a failure keeps the last list (or
+  // the static catalog). Never changes the active provider or any profile.
   const refreshModelList = useCallback(async (providerId: string, force = true): Promise<void> => {
-    if (!connectedIds.has(providerId) || !list.some(p => p.id === providerId)) return;
+    const profile = list.find(p => p.id === providerId);
+    if (!connectedIds.has(providerId) || !profile) return;
     const epoch = discoveryEpoch.current;
-    const sequence = (discoverySequence.current.get(providerId) ?? 0) + 1;
-    discoverySequence.current.set(providerId, sequence);
-    const isCurrent = () => discoveryEpoch.current === epoch && discoverySequence.current.get(providerId) === sequence;
+    const sequence = (discoverySequence.get(providerId) ?? 0) + 1;
+    discoverySequence.set(providerId, sequence);
+    const isCurrent = () => discoveryEpoch.current === epoch && discoverySequence.get(providerId) === sequence;
     setDiscovery(current => !force && current[providerId] === 'ready' ? current : ({ ...current, [providerId]: 'loading' }));
+    if (profile.authDriver === 'oauth-pkce' || profile.authDriver === 'openai-codex-device' || profile.authDriver === 'xai-device') {
+      oauthDiscoveryRef.current.add(providerId);
+    }
     try {
       const cached = await modelCache.load(providerId, force);
-      if (!isCurrent() || cached === undefined) return;
+      if (!isCurrent()) return;
+      if (cached === undefined) {
+        setDiscovery(current => {
+          if (current[providerId] !== 'loading') return current;
+          const next = { ...current };
+          delete next[providerId];
+          return next;
+        });
+        return;
+      }
       const parsed = cached.value;
       if (parsed) {
+        // The background reports the public generation that actually fetched
+        // this list. Never relabel a late result using a newer account or Key.
+        let version = storageMutationVersionRef.current;
+        let snap = await providers.getSettingsSnapshot();
+        if (!isCurrent()) return;
+        if (version !== storageMutationVersionRef.current) {
+          // A delayed storage notification can overlap the first snapshot.
+          version = storageMutationVersionRef.current;
+          snap = await providers.getSettingsSnapshot();
+          if (!isCurrent()) return;
+        }
+        const latest = snap.profiles.find(p => p.id === providerId);
+        if (version !== storageMutationVersionRef.current || !latest ||
+            authBindingOf(latest) !== authBindingOf(profile) || latest.chatPath !== profile.chatPath ||
+            parsed.credentialGeneration === undefined || snap.connections[providerId] !== parsed.credentialGeneration) {
+          modelCache.invalidate(providerId);
+          setDiscoveryFailures(current => ({ ...current, [providerId]: 'credential-changed' }));
+          setDiscovery(current => ({ ...current, [providerId]: 'failed' }));
+          return;
+        }
+        const key = JSON.stringify([authBindingOf(latest), latest.chatPath, parsed.credentialGeneration]);
+        modelCache.rekey(providerId, key);
         setDiscoveredModels(current => ({ ...current, [providerId]: parsed.models }));
-        setRefreshed(current => ({ ...current, [providerId]: { at: cached.at, truncated: parsed.truncated ?? false, pages: parsed.pageCount ?? 1 } }));
+        setRefreshed(current => ({ ...current, [providerId]: { at: cached.at, truncated: parsed.truncated ?? false, pages: parsed.pageCount ?? 1, unchanged: cached.unchanged ?? false } }));
+        void savedModelLists.save(providerId, { key, models: parsed.models, at: cached.at, pageCount: parsed.pageCount ?? 1, truncated: parsed.truncated ?? false }).catch(() => undefined);
       } else {
-        setDiscoveredModels(current => { const next = { ...current }; delete next[providerId]; return next; });
-        setRefreshed(current => { const next = { ...current }; delete next[providerId]; return next; });
+        // A transient failure must not replace a previously fetched catalog with
+        // an older bundled list. Account changes clear both via the binding key.
+        setDiscoveryFailures(current => ({ ...current, [providerId]: cached.error ?? 'response-invalid' }));
       }
       setDiscovery(current => ({ ...current, [providerId]: parsed ? 'ready' : 'failed' }));
     } catch {
-      if (isCurrent()) setDiscovery(current => ({ ...current, [providerId]: 'failed' }));
+      if (isCurrent()) {
+        modelCache.invalidate(providerId);
+        setDiscoveryFailures(current => ({ ...current, [providerId]: 'transport-failed' }));
+        setDiscovery(current => ({ ...current, [providerId]: 'failed' }));
+      }
+    } finally {
+      if (isCurrent()) oauthDiscoveryRef.current.delete(providerId);
     }
   }, [connectedIds, list, modelCache]);
 
-  useEffect(() => {
-    discoveryEpoch.current += 1;
-    if (fullPage) for (const { id } of list) void refreshModelList(id, false);
-    return () => { discoveryEpoch.current += 1; };
-  }, [list, refreshModelList, fullPage]);
-
   function edit<K extends keyof ProviderProfile>(key: K, value: ProviderProfile[K]): void {
-    setDraft((current) => {
-      const next = { ...current, [key]: value };
-      if (key === 'api' && value !== 'openai-completions') delete next.compat;
-      return next;
-    });
+    const next = { ...draftRef.current, [key]: value };
+    if (key === 'api' && value !== 'openai-completions') delete next.compat;
+    applyDraft(next);
+  }
+
+  async function persistProfile(next: ProviderProfile, baseline: ProviderProfile | null): Promise<ProviderProfile | null> {
+    try {
+      return await providers.upsert(next, baseline);
+    } catch (error) {
+      if (!(error instanceof ProviderProfileChangedError)) throw error;
+      clearSecretDraft();
+      pendingSyncRef.current = true;
+      setStatus('其他设置页已修改或删除该配置，本次未保存。请重新确认后再操作。');
+      return null;
+    }
   }
 
   async function setPresetModel(preset: ProviderPreset, modelId: string): Promise<void> {
     // Discovered (or hand-typed) ids reuse the preset protocol/auth fields;
     // only catalog ids carry per-model overrides. A dead stored slug is never
     // auto-switched here — the user explicitly picks from the dropdown.
-    const next = profileForSelection(preset, modelId, list.find(item => item.id === preset.id));
+    const existing = list.find(item => item.id === preset.id);
+    const next = profileForSelection(preset, modelId, existing);
     if (next === null) return;
-    // Synchronous: invalidate in-flight device operations and hide any old code
+    // Synchronous: invalidate in-flight device operations and any unsaved key
     // before the first await of this provider switch.
     deviceEpoch.mark(next.id);
     setDeviceInfo(null);
-    const saved = await providers.upsert(next);
+    clearSecretDraft();
+    const saved = await persistProfile(next, existing ?? null);
+    if (!saved) return;
     await providers.setActive(saved.id);
-    setSecretInput('');
-    await reload(saved.id);
+    await reload(saved.id, { forceResetSecret: true });
     setStatus('已切换模型。该模型请求失败时，插件不会自动换用其他模型。');
   }
 
-  async function preparePreset(preset: ProviderPreset): Promise<ProviderProfile> {
+  async function preparePreset(preset: ProviderPreset): Promise<ProviderProfile | null> {
     const existing = list.find((item) => item.id === preset.id);
     const selectedModel = existing?.model ?? preset.profile.model;
     // Rebuild every built-in from catalog data so edited/tampered auth or API
     // destinations cannot receive a subscription token. A discovered model id
     // keeps the preset protocol/auth fields with its own model id.
-    const selected = profileForModelId(preset, selectedModel) ?? preset.profile;
-    const saved = await providers.upsert(selected);
+    // The loopback proxy uses the user's configured port; it has no vendor OAuth token.
+    const selected = preset.id === 'preset-claude-local' && existing ? existing
+      : profileForModelId(preset, selectedModel) ?? preset.profile;
+    clearSecretDraft();
+    const saved = await persistProfile(selected, existing ?? null);
+    if (!saved) return null;
     await providers.setActive(saved.id);
-    setDraft(saved);
-    setSecretInput('');
-    await reload(saved.id);
+    baseDraftRef.current = saved;
+    applyDraft(saved, { forceResetSecret: true });
+    await reload(saved.id, { forceResetSecret: true });
     return saved;
   }
 
   async function saveProfile(): Promise<void> {
-    const limit = modelOutputLimit(draft);
-    if (limit !== undefined && draft.maxTokens > limit) { setStatus(`该型号的输出上限最多为 ${limit} tokens，请调低后再保存。`); return; }
-    const parsed = validateProviderDraft(draft);
+    const submittedDraft = draftRef.current;
+    const baseDraft = baseDraftRef.current;
+    const resolveEffectiveDraft = (profiles: readonly ProviderProfile[]) => {
+      const latest = profiles.find(item => item.id === submittedDraft.id) ?? null;
+      if (submittedDraft.id === '' || (latest === null && baseDraft === null)) {
+        return { draft: submittedDraft, latest: null };
+      }
+      if (latest && baseDraft?.id === latest.id) {
+        const reconciled = reconcileProfileDraft(baseDraft, submittedDraft, latest);
+        if (reconciled.conflicts.length === 0 && !reconciled.authBindingChanged) {
+          return { draft: reconciled.merged, latest };
+        }
+        if (reconciled.authBindingChanged) clearSecretDraft();
+      }
+      setStatus('其他设置页已修改或删除该配置，存在冲突，未保存。请重新确认后再保存。');
+      return null;
+    };
+    const captured = captureSecretSubmission(secretDraftRef.current, submittedDraft);
+    if (!captured.ok) {
+      clearSecretDraft();
+      setStatus('凭据归属已变化，未保存。请确认当前模型后重新输入 Key。');
+      return;
+    }
+    const submission = captured.submission;
+    // Request permissions within the click handler. Read storage after the grant,
+    // then check the very same profile again under the registry lock.
+    const precheck = resolveEffectiveDraft(list);
+    if (!precheck) return;
+    const candidateDraft = precheck.draft;
+    const limit = modelOutputLimit(candidateDraft);
+    if (limit !== undefined && candidateDraft.maxTokens > limit) { setStatus(`该型号的输出上限最多为 ${limit} tokens，请调低后再保存。`); return; }
+    const parsed = validateProviderDraft(candidateDraft);
     if (!parsed.ok) {
       setStatus(parsed.error);
       return;
@@ -342,6 +616,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
       setStatus('此订阅请在「模型选择」页点击卡片上的「登录订阅」。');
       return;
     }
+    const storageVersionBeforeGrant = storageMutationVersionRef.current;
     // Synchronous: invalidate in-flight device operations before saving/switching.
     deviceEpoch.mark(parsed.value.id);
     setDeviceInfo(null);
@@ -350,24 +625,69 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
       setStatus('未获得访问该服务网址的权限，设置未保存。请在浏览器提示中点击“允许”。');
       return;
     }
-    const saved = await providers.upsert(parsed.value);
-    if (secretInput.trim().length > 0) {
-      const secretSaved = await providers.setSecret(
-        saved.id,
-        secretInput,
-        authBindingOf(saved),
-      );
-      if (!secretSaved) {
+    if (
+      !isSecretSubmissionValid(submission, secretDraftRef.current, draftRef.current) ||
+      storageMutationVersionRef.current !== storageVersionBeforeGrant
+    ) {
+      clearSecretDraft();
+      setStatus('等待授权期间当前配置已变化，未保存。请重新确认后再保存。');
+      return;
+    }
+    const postcheck = resolveEffectiveDraft(await providers.list());
+    if (!postcheck) return;
+    const finalLimit = modelOutputLimit(postcheck.draft);
+    if (finalLimit !== undefined && postcheck.draft.maxTokens > finalLimit) {
+      setStatus(`该型号的输出上限最多为 ${finalLimit} tokens，请调低后再保存。`);
+      return;
+    }
+    const finalParsed = validateProviderDraft(postcheck.draft);
+    if (!finalParsed.ok) {
+      setStatus(finalParsed.error);
+      return;
+    }
+    if (authBindingOf(parsed.value) !== authBindingOf(finalParsed.value) ||
+      !isSecretSubmissionValid(submission, secretDraftRef.current, draftRef.current)) {
+      clearSecretDraft();
+      setStatus('授权配置已变化，未保存。请重新确认。');
+      return;
+    }
+    const saved = await persistProfile(finalParsed.value, postcheck.latest);
+    if (!saved) return;
+    if (submission.hasSecret) {
+      if (
+        !isSecretSubmissionValid(submission, secretDraftRef.current, draftRef.current) ||
+        !matchesSubmittedPersistedBinding(finalParsed.value, saved)
+      ) {
+        clearSecretDraft();
         setStatus('保存失败：设置在保存过程中被修改，请重试。');
         return;
       }
-      setSecretInput('');
+      const secretSaved = await providers.setSecret(
+        saved.id,
+        submission.secret,
+        authBindingOf(saved),
+      );
+      if (!secretSaved) {
+        clearSecretDraft();
+        setStatus('保存失败：设置在保存过程中被修改，请重试。');
+        return;
+      }
+      clearSecretDraft();
     }
+    baseDraftRef.current = saved;
     await providers.setActive(saved.id);
-    await reload(saved.id);
+    await reload(saved.id, { forceResetSecret: true });
+    if (!(await providers.hasCredential(saved.id))) {
+      setStatus(credentialSetupHint(saved, false));
+      return;
+    }
     setStatus(
       saved.id === 'preset-glm-coding-plan'
         ? '已保存 GLM Coding Plan 套餐专属 Key（智谱开放平台的普通 API Key 不能用于此套餐）。'
+        : saved.id === 'preset-ark-coding-plan'
+        ? '已保存方舟 API Key，将按 Coding Plan 套餐额度调用（不走按量计费的普通方舟 API）。'
+        : saved.id === 'preset-bailian-token-plan'
+        ? '已保存阿里云百炼 Token Plan 专属 Key，将按套餐额度调用（不走按量付费接口）。请切回「模型选择」并在卡片上点击「手动更新模型列表」同步当前套餐可用模型。'
         : saved.authDriver === 'agent-plan-key'
         ? '已保存 Agent Plan 套餐专属 Key（普通方舟 Key 不能用于此套餐）。'
         : '已保存。Key 只保存在本机浏览器中。',
@@ -375,7 +695,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
   }
 
   async function startOAuth(): Promise<void> {
-    const parsed = validateProviderDraft({ ...draft, authDriver: 'oauth-pkce' });
+    const parsed = validateProviderDraft({ ...draftRef.current, authDriver: 'oauth-pkce' });
     if (!parsed.ok) {
       setStatus(parsed.error);
       return;
@@ -383,17 +703,29 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
     // Synchronous: invalidate in-flight device operations before the OAuth launch.
     deviceEpoch.mark(parsed.value.id);
     setDeviceInfo(null);
+    clearSecretDraft();
     if (!(await requestOrigins(urlsForProfile(parsed.value)))) {
       setStatus('未获得登录所需网址的访问权限，请在浏览器提示中点击“允许”。');
       return;
     }
-    const saved = await providers.upsert(parsed.value);
-    const response = (await browser.runtime.sendMessage({
+    const saved = await persistProfile(parsed.value, baseDraftRef.current);
+    if (!saved) return;
+    const raw = (await browser.runtime.sendMessage({
       type: 'docreview-oauth',
       providerId: saved.id,
-    })) as { ok?: boolean; error?: string; detail?: string };
-    if (!response.ok) {
-      setStatus(`登录失败：${authFailureText(response.error)}，请重试。`);
+    })) as unknown;
+    const response =
+      raw !== null && typeof raw === 'object' && !Array.isArray(raw)
+        ? (raw as { ok?: unknown; error?: unknown; detail?: unknown })
+        : null;
+    if (response === null || response.ok !== true) {
+      const code =
+        typeof response?.detail === 'string' && response.detail.length > 0
+          ? response.detail
+          : typeof response?.error === 'string'
+            ? response.error
+            : 'response-invalid';
+      setStatus(`登录失败：${authFailureText(code)}，请重试。`);
       return;
     }
     await providers.setActive(saved.id);
@@ -417,6 +749,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
       return;
     }
     const saved = await preparePreset(preset);
+    if (!saved) return;
     // Bind this start's own result to the current epoch right before the
     // start message: only this start may apply, never a stale status/start.
     const startEpochId = deviceEpoch.mark(saved.id);
@@ -493,18 +826,52 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
     }
   }
 
+  async function checkAccess(profiles: readonly ProviderProfile[], connected: ReadonlySet<string>): Promise<void> {
+    const generation = ++accessCheckGenRef.current;
+    const checks = profiles
+      .filter((profile) => connected.has(profile.id))
+      .map(async (profile): Promise<string | null> => {
+        const origins = [...new Set(urlsForProfile(profile).map(originPatternFromUrl).filter((item): item is string => item !== null))];
+        if (origins.length === 0) return null;
+        try {
+          return (await browser.permissions.contains({ origins })) ? null : profile.id;
+        } catch {
+          return profile.id;
+        }
+      });
+    const results = await Promise.all(checks);
+    if (generation !== accessCheckGenRef.current) return;
+    setAccessMissingIds(new Set(results.filter((id): id is string => id !== null)));
+  }
+
+  function reauthorize(preset: ProviderPreset): void {
+    const profile = list.find((item) => item.id === preset.id);
+    if (profile === undefined) return;
+    // Directly under the click: an earlier await would consume the user activation.
+    const permissionRequest = requestOrigins(urlsForProfile(profile));
+    void runAction(async () => {
+      let granted: boolean;
+      try {
+        granted = await permissionRequest;
+      } catch {
+        setStatus('授权未完成，请重试。');
+        return;
+      }
+      if (!granted) {
+        setStatus('未获得访问该服务网址的权限，请在浏览器提示中点击“允许”。');
+        return;
+      }
+      await reloadRef.current(profile.id);
+      setStatus('已重新授权，可以继续使用该模型。');
+    });
+  }
+
   function configurePreset(preset: ProviderPreset): void {
     const existing = list.find((item) => item.id === preset.id);
-    setDraft(existing ?? preset.profile);
-    setSecretInput('');
+    baseDraftRef.current = existing ?? null;
+    applyDraft(existing ?? preset.profile, { forceResetSecret: true });
     setTab('settings');
-    setStatus(
-      preset.id === 'preset-glm-coding-plan'
-        ? '请输入 GLM Coding Plan 套餐专属 Key（智谱开放平台的普通 API Key 不能用于此套餐）。'
-        : preset.id === 'preset-ark-agent-plan'
-        ? '请输入 Agent Plan 套餐专属 Key（普通方舟 Key 不能用于此套餐）。'
-        : '请输入 API Key 并保存。',
-    );
+    setStatus(credentialSetupHint(existing ?? preset.profile, connectedIds.has(preset.id)));
   }
 
   function renderSettingsField(field: SettingsField) {
@@ -536,7 +903,6 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
               disabled={draft.authDriver === 'openai-codex-device' || draft.authDriver === 'xai-device'}
               onChange={(event) => {
                 edit('authDriver', event.target.value as AuthDriver);
-                setSecretInput('');
               }}
             >
               <option value="api-key">API Key</option>
@@ -622,7 +988,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
           <>
             <label className="field-label" htmlFor="thinking-format">思考参数格式</label>
             <select id="thinking-format" className="field-input" value={draft.thinkingFormat} onChange={(event) => edit('thinkingFormat', event.target.value as ThinkingFormat)}>
-              {THINKING_FORMATS.map((format) => <option key={format} value={format}>{format}</option>)}
+              {THINKING_FORMATS.map((format) => <option key={format} value={format}>{format === 'claude-proxy' ? 'Claude 本地代理（四档思考）' : format === 'bailian' ? '阿里云百炼（reasoning_effort）' : format}</option>)}
             </select>
             {draft.thinkingFormat === 'anthropic-adaptive' && <p className="field-note">自适应思考无法完全关闭思考。</p>}
           </>
@@ -631,7 +997,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
         return (
           <>
             <label className="field-label" htmlFor="api-secret">{apiSecretLabelFor(draft)}</label>
-            <input id="api-secret" className="field-input" type="password" autoComplete="off" value={secretInput} placeholder={connectedIds.has(draft.id) ? '已保存，留空则不修改' : '尚未填写'} onChange={(event) => setSecretInput(event.target.value)} />
+            <input id="api-secret" className="field-input" type="password" autoComplete="off" value={visibleSecretDraftValue(secretDraft, draft)} placeholder={connectedIds.has(draft.id) ? '已保存，留空则不修改' : '尚未填写'} onChange={(event) => updateSecretInput(event.target.value)} />
           </>
         );
       case 'authorize-url':
@@ -671,15 +1037,20 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
 
   return (
     <main className="app">
-      <p className="eyebrow">DocReview</p>
-      <h1>{fullPage ? '模型与接入设置' : '核稿模型'}</h1>
-      <p className="status">
-        {fullPage ? '选择用于核稿和对话的模型：先在下方连接厂商，再点击「使用此模型」。' : '切换已连接的模型；添加厂商或调整参数请打开完整设置。'}
-      </p>
+      <header className="app-header">
+        <span className="brand-icon"><InterfaceIcon name="document" size={22} /></span>
+        <span className="brand-name">DocReview</span>
+        <h1>{fullPage ? '模型与接入设置' : '核稿模型'}</h1>
+        {!fullPage && (
+          <button className="btn open-settings" type="button" disabled={operationBusy}
+            onClick={() => void browser.runtime.openOptionsPage()}>
+            <InterfaceIcon name="settings" />打开完整设置 ↗
+          </button>
+        )}
+      </header>
 
       {operationBusy && <p className="status" role="status">处理中，请稍候…</p>}
       <fieldset className="popup-controls" disabled={operationBusy} aria-label="模型设置">
-      {!fullPage && <button className="btn primary open-settings" type="button" onClick={() => void browser.runtime.openOptionsPage()}>打开完整设置 ↗</button>}
       {fullPage && <nav className="popup-tabs" role="tablist" aria-label="模型页面">
         {POPUP_TABS.map((item) => (
           <button
@@ -690,6 +1061,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
             className={tab === item ? 'popup-tab active' : 'popup-tab'}
             onClick={() => setTab(item)}
           >
+            <InterfaceIcon name={item === 'select' ? 'search' : 'settings'} size={17} />
             {POPUP_TAB_LABELS[item]}
           </button>
         ))}
@@ -713,8 +1085,7 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
             </section>
           )}
 
-          <section className="settings">
-            <h2>当前使用</h2>
+          <section className="active-model">
             <label className="field-label" htmlFor="active-provider">当前模型</label>
             <select
               id="active-provider"
@@ -722,25 +1093,29 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
               value={activeId}
               onChange={(event) => {
                 const id = event.target.value;
-                // Synchronous: invalidate in-flight device operations and hide any
-                // old code before switching the active provider.
+                // Synchronous: invalidate in-flight device operations and any
+                // unsaved secret before switching the active provider.
                 deviceEpoch.mark(id);
                 setDeviceInfo(null);
-                void runAction(async () => { await providers.setActive(id); await reload(id); });
+                clearSecretDraft();
+                void runAction(async () => { await providers.setActive(id); await reload(id, { forceResetSecret: true }); });
               }}
             >
               <option value="">请选择</option>
               {list.filter(item => fullPage || connectedIds.has(item.id) || item.id === activeId).map((item) => <option key={item.id} value={item.id}>{item.name} · {item.model}</option>)}
             </select>
-            {!fullPage && <p className="field-note">这里只列出已连接的模型。</p>}
+            <p className="field-note">{fullPage
+              ? '核稿和对话共用此模型。切换到新服务时，请先连接厂商，再选「使用此模型」。'
+              : '可在这里切换已连接的模型。请在完整设置中添加厂商或调整参数。'}</p>
           </section>
 
-          {!fullPage && <p className="field-note">输出上限：{draft.api === 'openai-codex-responses' ? '由服务管理' : `${draft.maxTokens.toLocaleString()} tokens`} · 已连接 {connectedIds.size} 个服务</p>}
-          {fullPage && <VendorCatalog profiles={list} activeId={activeId} connectedIds={connectedIds} models={discoveredModels} discovery={discovery} refreshed={refreshed}
+          {!fullPage && <p className="popup-summary">输出上限：{draft.api === 'openai-codex-responses' ? '由服务管理' : `${draft.maxTokens.toLocaleString()} tokens`} · 已连接 {connectedIds.size} 个服务</p>}
+          {fullPage && <VendorCatalog profiles={list} activeId={activeId} connectedIds={connectedIds} models={discoveredModels} discovery={discovery} refreshed={refreshed} failures={discoveryFailures}
             iconUrl={path => browser.runtime.getURL(path as Parameters<typeof browser.runtime.getURL>[0])}
             onRefresh={id => void refreshModelList(id)}
             onChoose={(preset, model) => void runAction(() => setPresetModel(preset, model))}
-            onConfigure={configurePreset} onLogin={preset => void runAction(() => startDevice(preset))} />}
+            onConfigure={configurePreset} onLogin={preset => void runAction(() => startDevice(preset))}
+            accessMissingIds={accessMissingIds} onReauthorize={reauthorize} />}
 
         </section>
       )}
@@ -775,29 +1150,30 @@ export function App({ fullPage = false }: { fullPage?: boolean }) {
               <button type="button" className="btn primary" onClick={() => { setTab('select'); setStatus('请回到模型选择，点击对应卡片的「登录」重新开始设备码流程。'); }}>重新登录</button>
             )}
             {draft.authDriver === 'xai-device' && <button type="button" className="btn" onClick={() => void runAction(async () => {
-              const saved = (await providers.list()).find(p => p.id === draft.id);
-              if (!saved) return;
-              const parsed = validateProviderDraft({ ...saved, maxTokens: draft.maxTokens });
+              const base = baseDraftRef.current;
+              if (!base || base.id !== draft.id) return;
+              const parsed = validateProviderDraft({ ...base, maxTokens: draft.maxTokens });
               if (!parsed.ok) { setStatus(parsed.error); return; }
-              await providers.upsert(parsed.value);
+              const saved = await persistProfile(parsed.value, base);
+              if (!saved) return;
               await reload(saved.id);
               setStatus('已保存输出上限，原登录状态保留。');
             })}>保存输出上限</button>}
-            <button type="button" className="btn" onClick={() => { setDraft(EMPTY_DRAFT); setSecretInput(''); setTab('settings'); setStatus('请填写自定义接口的地址、模型 ID 和 Key。'); }}>添加自定义接口</button>
-            <button type="button" className="btn" disabled={draft.id.length === 0} onClick={() => void runAction(() => providers.clearSecret(draft.id).then(() => reload(draft.id)))}>清除凭据</button>
-            <button type="button" className="btn" disabled={draft.id.length === 0 || draft.id === DEEPSEEK_PRESET_ID} onClick={() => void runAction(() => providers.remove(draft.id).then(() => reload()))}>删除此配置</button>
+            <button type="button" className="btn" onClick={() => { baseDraftRef.current = null; applyDraft(EMPTY_DRAFT, { forceResetSecret: true }); setTab('settings'); setStatus('请填写自定义接口的地址、模型 ID 和 Key。'); }}>添加自定义接口</button>
+            <button type="button" className="btn sensitive" disabled={draft.id.length === 0} onClick={() => { clearSecretDraft(); void runAction(() => providers.clearSecret(draft.id).then(() => reload(draft.id, { forceResetSecret: true }))); }}>清除凭据</button>
+            <button type="button" className="btn sensitive" disabled={draft.id.length === 0 || draft.id === DEEPSEEK_PRESET_ID} onClick={() => { clearSecretDraft(); void runAction(() => providers.remove(draft.id).then(() => reload(undefined, { forceResetSecret: true }))); }}>删除此配置</button>
           </div>
 
-          <label className="field-label" htmlFor="thinking-level">思考强度</label>
+          <label className="field-label thinking-label" htmlFor="thinking-level">思考强度</label>
           <select id="thinking-level" className="field-input" value={capabilities.effective(thinkingLevel)} disabled={capabilities.levels.length === 1} onChange={(event) => {
             const next = event.target.value;
             if (!isThinkingLevel(next)) return;
             void runAction(async () => { await thinkingStore.setLevel(next); setThinkingLevel(next); });
           }}>
-            {capabilities.levels.map((level) => <option key={level} value={level}>{level === 'none' && !['deepseek', 'anthropic', 'openrouter'].includes(draft.thinkingFormat) ? '服务默认' : THINKING_LEVEL_LABELS[level]}</option>)}
+            {capabilities.levels.map((level) => <option key={level} value={level}>{thinkingLevelLabelFor(draft, level)}</option>)}
           </select>
           <p className="field-note">{capabilities.thinkingNote}</p>
-          {thinkingLevel !== capabilities.effective(thinkingLevel) && <p className="field-note">已选的“{THINKING_LEVEL_LABELS[thinkingLevel]}”在此模型上按“{THINKING_LEVEL_LABELS[capabilities.effective(thinkingLevel)]}”处理。</p>}
+          {thinkingLevel !== capabilities.effective(thinkingLevel) && <p className="field-note">已选的“{THINKING_LEVEL_LABELS[thinkingLevel]}”在此模型上按“{thinkingLevelLabelFor(draft, capabilities.effective(thinkingLevel))}”处理。</p>}
           {!capabilities.knownModel && <p className="field-note">此型号不在内置列表中，能否正常核稿取决于服务商接口。</p>}
           {draft.authDriver === 'openai-codex-device' && (
             <p className="field-note">{CODEX_SETTINGS_NOTE}</p>

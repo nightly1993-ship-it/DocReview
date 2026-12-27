@@ -80,6 +80,15 @@ describe('describeReviewFailure', () => {
     expect(reviewFailureDetailKind('HTTP 400')).toBe('http-400');
     expect(formatReviewFailure('bad-model-output', 'content-not-json length')).toContain('长度上限');
     expect(reviewFailureDetailKind('content-not-json length')).toBe('length');
+    expect(reviewFailureDetailKind('content-not-json')).toBe('content-not-json');
+    expect(reviewFailureDetailKind('content-not-json; chars=2010; shape=prose')).toBe('content-not-json');
+    expect(formatReviewFailure('bad-model-output', 'content-not-json; chars=2010; shape=prose')).toBe(
+      'AI 返回的结果格式不正确，请重新核稿。',
+    );
+    // A-22: context-window overflow must classify as context-length, not length.
+    expect(reviewFailureDetailKind('maximum context length exceeded')).toBe('context-length');
+    expect(reviewFailureDetailKind('length-cap')).toBe('length');
+    expect(reviewFailureDetailKind('content-length mismatch')).toBe('other');
   });
 
   it('distinguishes an interrupted response from receive caps and connection failures', () => {
@@ -116,12 +125,25 @@ describe('plain-language failure text', () => {
     expect(reviewFailureDetailKind(undefined)).toBeNull();
   });
 
-  it('keeps chat and write failures free of codes', () => {
+  it('keeps chat and write failures free of codes and explains out-of-range max_tokens clearly', () => {
     expect(describeChatFailure('unauthorized')).toContain('Key');
     expect(describeChatFailure('transport-failed', 'response-interrupted; x=1')).toContain('接收 AI 回复时出错');
     expect(describeChatFailure('anything-else')).toBe('对话失败，请稍后重试。');
     expect(formatWriteFailure('range-mismatch')).not.toMatch(/\[|range-mismatch/u);
     expect(formatWriteFailure(null)).toBe('修改失败，请重试。');
+
+    for (const detail of [
+      'Range of max_tokens should be [1, 131072]',
+      "Invalid 'max_completion_tokens': integer above maximum value. Expected a value <= 65536",
+      'max_tokens exceeds maximum completion length',
+    ]) {
+      expect(reviewFailureDetailKind(detail), detail).toBe('max-tokens-range');
+      const reviewMsg = formatReviewFailure('upstream-failed', detail);
+      const chatMsg = describeChatFailure('upstream-failed', detail);
+      expect(reviewMsg).toBe('当前设置的输出上限超出该模型支持范围，请在设置中调低输出上限后重试。');
+      expect(chatMsg).toBe(reviewMsg);
+      expect(reviewMsg).not.toContain('提高输出上限');
+    }
   });
 
   it('drops only a trailing source code from a manual note', () => {
@@ -219,5 +241,16 @@ describe('ignored issue partitioning', () => {
     ]);
     expect(grouped[0]?.items).toHaveLength(2);
     expect(grouped[1]?.items).toHaveLength(1);
+  });
+});
+
+describe('documents without body text (2026-11-11)', () => {
+  it('treats blank lines and table-cell marks as no body', async () => {
+    const { hasBodyText, describeIdleBlock } = await import('../../../src/review/core/review-ui');
+    for (const text of ['\n', ' \n\u3000\n', '\u0007\u0007\n', '', null, undefined]) expect(hasBodyText(text)).toBe(false);
+    for (const text of ['正文\n', '\n\n1', '\u0001\n']) expect(hasBodyText(text)).toBe(true);
+    expect(describeIdleBlock(true, 1, 20000, false)).toBe('公文没有正文，无法核稿。');
+    expect(describeIdleBlock(true, 1, 20000)).toBeNull();
+    expect(describeIdleBlock(false, 1, 20000, false)).toContain('尚未配置模型');
   });
 });

@@ -373,9 +373,12 @@ describe('handleBackgroundMessage', () => {
       expect(write).toHaveBeenCalledWith(expect.objectContaining({ transactionId: 'tx-1' }), 42, TARGET);
       await handleBackgroundMessage(d, { type: 'docreview-reveal', request: revealRequest, target: TARGET }, 42);
       expect(reveal).toHaveBeenCalledWith(revealRequest, 42, TARGET);
-      expect(await handleBackgroundMessage(d, { type: 'docreview-layout-apply', tableScanComplete: true, target: TARGET }, 42))
+      expect(await handleBackgroundMessage(d, { type: 'docreview-layout-apply', target: TARGET }, 42))
         .toEqual({ ok: false, error: 'target-ambiguous' });
-      expect(apply).toHaveBeenCalledWith(42, undefined, true, [], TARGET);
+      expect(apply).toHaveBeenCalledWith(42, TARGET);
+      apply.mockResolvedValueOnce({ ok: false, errorCode: 'apply-failed', stage: 'group-write@12:s' });
+      expect(await handleBackgroundMessage(d, { type: 'docreview-layout-apply', target: TARGET }, 42))
+        .toEqual({ ok: false, error: 'apply-failed', detail: 'group-write@12:s' });
     });
 
     it.each([
@@ -578,6 +581,7 @@ describe('handleBackgroundMessage', () => {
     const profile = { ...createDeepSeekPreset(), id: 'preset-chatgpt-codex' };
     const list = vi.fn(async () => ({
       ok: true as const,
+      credentialGeneration: 7,
       models: [{ id: 'gpt-5.4-mini', label: 'GPT-5.4 mini' }],
     }));
     const response = await handleBackgroundMessage(
@@ -587,6 +591,7 @@ describe('handleBackgroundMessage', () => {
     expect(list).toHaveBeenCalledWith(profile);
     expect(response).toEqual({
       ok: true,
+      credentialGeneration: 7,
       models: [{ id: 'gpt-5.4-mini', label: 'GPT-5.4 mini' }],
     });
   });
@@ -705,23 +710,10 @@ describe('handleBackgroundMessage', () => {
     }
   });
 
-  it('routes a valid list-labels probe to the reader', async () => {
-    const read = vi.fn(async () => ({
-      ok: true as const,
-      scanned: 4,
-      labeled: 2,
-      samples: ['（一）', '（二）'],
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), listLabelsReader: { read } },
-      { type: 'docreview-list-labels-read' },
-      42,
-    );
-    expect(read).toHaveBeenCalledWith(42);
-    expect(response).toEqual({
-      ok: true,
-      listLabels: { scanned: 4, labeled: 2, samples: ['（一）', '（二）'] },
-    });
+  it('refuses the retired list-labels probe', async () => {
+    // Audit A-10: the page no longer sends it and the background no longer injects it.
+    expect(await handleBackgroundMessage(deps(), { type: 'docreview-list-labels-read' }, 42))
+      .toEqual({ ok: false, error: 'payload-invalid' });
   });
 
   it('ignores out-of-contract paragraph data from a layout reader', async () => {
@@ -754,10 +746,9 @@ describe('handleBackgroundMessage', () => {
     );
     expect(response.ok).toBe(true);
     if (response.ok && 'layout' in response) {
-      expect(response.layout.items.find((item) => item.id === 'body')).toMatchObject({
-        status: 'unchecked',
-        reason: 'not-probed',
-      });
+      // Only the PageSetup cards are built here; paragraph data never enters the report.
+      expect(response.layout.items.map((item) => item.id)).toEqual(['paper', 'page']);
+      expect(JSON.stringify(response.layout)).not.toContain('恶意字体');
     }
   });
 
@@ -771,7 +762,7 @@ describe('handleBackgroundMessage', () => {
       { type: 'docreview-layout-apply', target: TARGET },
       42,
     );
-    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
+    expect(apply).toHaveBeenCalledWith(42, TARGET);
     expect(response).toEqual({ ok: true, applied: 2 });
   });
 
@@ -863,86 +854,6 @@ describe('handleBackgroundMessage', () => {
     expect(legacyResponse).toEqual({ ok: true, applied: 1 });
   });
 
-  it('forwards usable table prefixes and drops empty table-cell prefixes', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 2,
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', '', '表格单元格乙'], target: TARGET },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格', '表格单元格乙'], undefined, [], TARGET);
-    expect(response).toEqual({ ok: true, applied: 2 });
-  });
-
-  it('drops CR/LF and too-long prefixes instead of failing the request', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 1,
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      {
-        type: 'docreview-layout-apply',
-        tablePrefixes: ['表格单元格', '第一行\n第二行', 'a'.repeat(25)],
-        target: TARGET,
-      },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格'], undefined, [], TARGET);
-    expect(response).toEqual({ ok: true, applied: 1 });
-  });
-
-  it('applies with undefined prefixes when the sanitized list is empty', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 0,
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['', '', ''], target: TARGET },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
-    expect(response).toEqual({ ok: true, applied: 0 });
-  });
-
-  it('rejects layout-apply messages with a non-string prefix and never calls the applier', async () => {
-    const apply = vi.fn();
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: ['表格单元格', 42], target: TARGET },
-      42,
-    );
-    expect(response).toEqual({ ok: false, error: 'payload-invalid' });
-    expect(apply).not.toHaveBeenCalled();
-  });
-
-  it('rejects layout-apply messages whose tablePrefixes is not an array', async () => {
-    const apply = vi.fn();
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: '表格单元格', target: TARGET },
-      42,
-    );
-    expect(response).toEqual({ ok: false, error: 'payload-invalid' });
-    expect(apply).not.toHaveBeenCalled();
-  });
-
-  it('rejects layout-apply messages with more prefixes than the engine safety cap', async () => {
-    const apply = vi.fn();
-    const tooMany = Array.from({ length: 10001 }, (_, index) => `表格${index}`);
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tablePrefixes: tooMany, target: TARGET },
-      42,
-    );
-    expect(response).toEqual({ ok: false, error: 'payload-invalid' });
-    expect(apply).not.toHaveBeenCalled();
-  });
-
   it('rejects layout-apply messages with extra keys and never calls the applier', async () => {
     const apply = vi.fn();
     const response = await handleBackgroundMessage(
@@ -953,95 +864,19 @@ describe('handleBackgroundMessage', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
-  it('forwards tableScanComplete=true to the applier as the third argument', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 2,
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      {
-        type: 'docreview-layout-apply',
-        tablePrefixes: ['表格单元格'],
-        tableScanComplete: true,
-        target: TARGET,
-      },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, ['表格单元格'], true, [], TARGET);
-    expect(response).toEqual({ ok: true, applied: 2 });
-  });
-
-  it('accepts bounded styleSpacingNames and forwards them as the fourth argument', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 2,
-    }));
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      {
-        type: 'docreview-layout-apply',
-        tableScanComplete: true,
-        styleSpacingNames: ['heading 2', '标题 3'],
-        target: TARGET,
-      },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, undefined, true, [
-      'heading 2',
-      '标题 3',
-    ], TARGET);
-    expect(response).toEqual({ ok: true, applied: 2 });
-    const rejected = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      {
-        type: 'docreview-layout-apply',
-        styleSpacingNames: ['x'.repeat(25)],
-        target: TARGET,
-      },
-      42,
-    );
-    expect(rejected).toEqual({ ok: false, error: 'payload-invalid' });
-  });
-
-  it('passes no table-scan evidence when tableScanComplete is absent or false', async () => {
-    const apply = vi.fn(async (): Promise<LayoutApplyOutcome> => ({
-      ok: true,
-      applied: 1,
-    }));
-    await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      { type: 'docreview-layout-apply', tableScanComplete: false, target: TARGET },
-      42,
-    );
-    expect(apply).toHaveBeenCalledWith(42, undefined, undefined, [], TARGET);
-  });
-
-  it('rejects a non-boolean tableScanComplete and never calls the applier', async () => {
+  it('rejects layout-apply messages that still carry saved-file fields (2.1.60)', async () => {
     const apply = vi.fn();
-    for (const bad of ['true', 1, null]) {
+    for (const extra of [
+      { tablePrefixes: ['表格单元格'] }, { tableScanComplete: true }, { tableScanComplete: false },
+      { styleSpacingNames: ['heading 2'] },
+    ]) {
       const response = await handleBackgroundMessage(
         { ...deps(), layoutApplier: { apply } },
-        { type: 'docreview-layout-apply', tableScanComplete: bad as unknown as boolean, target: TARGET },
+        { type: 'docreview-layout-apply', ...extra, target: TARGET },
         42,
       );
       expect(response).toEqual({ ok: false, error: 'payload-invalid' });
     }
-    expect(apply).not.toHaveBeenCalled();
-  });
-
-  it('rejects tableScanComplete requests that carry additional unknown keys', async () => {
-    const apply = vi.fn();
-    const response = await handleBackgroundMessage(
-      { ...deps(), layoutApplier: { apply } },
-      {
-        type: 'docreview-layout-apply',
-        tableScanComplete: true,
-        tablePrefixList: [],
-        target: TARGET,
-      },
-    );
-    expect(response).toEqual({ ok: false, error: 'payload-invalid' });
     expect(apply).not.toHaveBeenCalled();
   });
 
@@ -1079,5 +914,52 @@ describe('handleBackgroundMessage', () => {
     );
     expect(response).toEqual({ ok: false, error: 'payload-invalid' });
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('numbering read and conversion messages (2.1.59)', () => {
+  const text = '投资后评价工作总体情况\n国风投项目由\n存在问题';
+  const convert = { text, line: 1, oldLabel: '一、', newLabel: '（一）' };
+
+  it('passes a bound read and conversion on to the injectors', async () => {
+    const read = vi.fn(async () => ({ ok: true as const, paragraphs: [{ line: 1, level: 0, label: '一、' }] }));
+    const convertFn = vi.fn(async () => ({ ok: true as const, converted: [{ line: 1, label: '（一）' }] }));
+    const d = { ...deps(), numbering: { read, convert: convertFn } };
+    expect(await handleBackgroundMessage(d, { type: 'docreview-numbering-read', text, target: TARGET }, 42))
+      .toEqual({ ok: true, numberingRead: { ok: true, paragraphs: [{ line: 1, level: 0, label: '一、' }] } });
+    expect(read).toHaveBeenCalledWith(text, 42, TARGET);
+    expect(await handleBackgroundMessage(d, { type: 'docreview-numbering-convert', request: convert, target: TARGET }, 42))
+      .toEqual({ ok: true, numberingConvert: { ok: true, converted: [{ line: 1, label: '（一）' }] } });
+    expect(convertFn).toHaveBeenCalledWith(convert, 42, TARGET);
+  });
+
+  it.each([
+    ['no document identity', { type: 'docreview-numbering-convert', request: convert }],
+    ['an address as identity', { type: 'docreview-numbering-convert', request: convert, target: 'http://192.168.1.7:8089/x' }],
+    ['CR in the reviewed text', { type: 'docreview-numbering-read', text: 'a\rb', target: TARGET }],
+    ['a line beyond the text', { type: 'docreview-numbering-convert', request: { ...convert, line: 4 }, target: TARGET }],
+    ['an unchanged number', { type: 'docreview-numbering-convert', request: { ...convert, newLabel: '一、' }, target: TARGET }],
+    ['whitespace in the new number', { type: 'docreview-numbering-convert', request: { ...convert, newLabel: '（一） ' }, target: TARGET }],
+    ['an extra key', { type: 'docreview-numbering-convert', request: { ...convert, numId: 7 }, target: TARGET }],
+  ])('rejects %s before any injection', async (_name, message) => {
+    const read = vi.fn();
+    const convertFn = vi.fn();
+    const d = { ...deps(), numbering: { read, convert: convertFn } };
+    expect(await handleBackgroundMessage(d, message, 42)).toEqual({ ok: false, error: 'payload-invalid' });
+    expect(read).not.toHaveBeenCalled();
+    expect(convertFn).not.toHaveBeenCalled();
+  });
+
+  it('accepts the guard flag only on a write', async () => {
+    const write = vi.fn(async (): Promise<OneShotWriteOutcome> => ({ ok: true, textAfter: 'x' }));
+    const d = deps(fakeWriter({ write }));
+    const request = { transactionId: 'tx-9', phase: 'write', rawStart: 0, rawEnd: 2, originalText: '事项', suggestedText: '一、事项' };
+    await handleBackgroundMessage(d, { type: 'docreview-write', request: { ...request, numberingGuard: true }, target: TARGET }, 42);
+    expect(write).toHaveBeenCalledWith(expect.objectContaining({ numberingGuard: true }), 42, TARGET);
+    for (const bad of [{ ...request, numberingGuard: false }, { ...request, phase: 'restore', numberingGuard: true }]) {
+      expect(await handleBackgroundMessage(d, { type: 'docreview-write', request: bad, target: TARGET }, 42))
+        .toEqual({ ok: false, error: 'payload-invalid' });
+    }
+    expect(write).toHaveBeenCalledTimes(1);
   });
 });

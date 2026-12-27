@@ -13,6 +13,8 @@ export interface OneShotRevealArgs {
   rawStart: number;
   rawEnd: number;
   originalText: string;
+  /** Optional epoch ms deadline from Background (A-28). */
+  deadlineAt?: number;
 }
 
 export type OneShotRevealOutcome =
@@ -42,6 +44,9 @@ export async function executeOneShotReveal(
   if (api === null || typeof api !== 'object') {
     return { ok: false, errorCode: 'no-wps-api' };
   }
+
+  const isExpired = (): boolean =>
+    typeof args.deadlineAt === 'number' && Number.isFinite(args.deadlineAt) && Date.now() >= args.deadlineAt;
 
   const maybeAwait = async (value: unknown): Promise<unknown> => {
     if (
@@ -194,7 +199,7 @@ export async function executeOneShotReveal(
   ): Promise<boolean> => {
     if (!isObjectLike(holder)) return false;
     const method = holder[methodName];
-    if (typeof method !== 'function') return false;
+    if (typeof method !== 'function' || isExpired()) return false;
     try {
       await maybeAwait(
         (method as (...values: unknown[]) => unknown).apply(
@@ -230,166 +235,6 @@ export async function executeOneShotReveal(
     const contentText = isObjectLike(contentHolder)
       ? await maybeAwait(contentHolder.Text)
       : undefined;
-    if (typeof contentText === 'string') {
-      const hinted = contentText.slice(args.rawStart, args.rawEnd);
-      // Trust the hinted offsets only when they align AND the strings have
-      // equal length: equal-after-normalization but unequal length means the
-      // two reads disagree on EOL encoding, so the offsets cannot be shared.
-      if (
-        !textsAlign(hinted, args.originalText) ||
-        hinted.length !== args.originalText.length
-      ) {
-        const found =
-          findInContent(contentText, args.originalText) ??
-          findNormalized(contentText, args.originalText);
-        if (found === undefined) {
-          return { ok: false, errorCode: 'range-mismatch', stage: 'content' };
-        }
-        start = found.start;
-        end = found.end;
-      }
-    }
-
-    // Range() offsets on this OA build do not share the Content.Text string
-    // coordinate space, and simple delta candidates did not close the gap on
-    // the real document. Work purely in Range coordinates instead: read the
-    // whole document text THROUGH Range itself, locate the needle in that
-    // string, then verify the final Range before selecting. Every candidate
-    // is verified by Range.Text; an unverified offset is never selected.
-    const readRangeText = async (
-      rangeStart: number,
-      rangeEnd: number,
-    ): Promise<string | undefined> => {
-      if (rangeStart < 0 || rangeEnd <= rangeStart) return undefined;
-      try {
-        const candidate = await maybeAwait(
-          (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
-            activeDocument,
-            rangeStart,
-            rangeEnd,
-          ),
-        );
-        if (!isObjectLike(candidate)) return undefined;
-        const candidateText = await maybeAwait(candidate.Text);
-        return typeof candidateText === 'string' ? candidateText : undefined;
-      } catch {
-        // One unsupported candidate must not abort the remaining calibration.
-        return undefined;
-      }
-    };
-
-    const alignsAt = async (
-      rangeStart: number,
-      rangeEnd: number,
-    ): Promise<boolean> => {
-      if (rangeStart < 0 || rangeEnd <= rangeStart) return false;
-      const text = await readRangeText(rangeStart, rangeEnd);
-      return text !== undefined && textsAlign(text, args.originalText);
-    };
-
-    // Selection channels, tried in order; every candidate range was verified.
-    const selectAt = async (selStart: number, selEnd: number, range: unknown): Promise<boolean> => {
-      // Every channel discovery is independently guarded: one throwing
-      // accessor (for example ActiveWindow on some bridge builds) must never
-      // abort the remaining channels.
-      const guarded = async <T>(access: () => Promise<T>): Promise<T | undefined> => {
-        try {
-          return await access();
-        } catch {
-          return undefined;
-        }
-      };
-
-      // 1. A fresh range at the verified coordinates, then Select.
-      const freshRange = await guarded(() =>
-        maybeAwait(
-          (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
-            activeDocument,
-            selStart,
-            selEnd,
-          ),
-        ),
-      );
-      if (isObjectLike(freshRange) && (await callIfFunction(freshRange, 'Select', []))) {
-        return true;
-      }
-      if (isObjectLike(range) && (await callIfFunction(range, 'Select', []))) {
-        return true;
-      }
-
-      // 2. Range.SetRange (documented on this bridge) repositions the range;
-      //    some editors also scroll to it once selected.
-      const setRangeHolder = isObjectLike(freshRange) ? freshRange : range;
-      if (isObjectLike(setRangeHolder)) {
-        if (
-          await callIfFunction(setRangeHolder, 'SetRange', [
-            selStart,
-            selEnd,
-          ])
-        ) {
-          if (await callIfFunction(setRangeHolder, 'Select', [])) {
-            return true;
-          }
-        }
-      }
-
-      // 3. Selection through whichever parent exposes it.
-      let selection: unknown;
-      selection = await guarded(() => maybeAwait(application.Selection));
-      if (!isObjectLike(selection)) {
-        const activeWindow = await guarded(() => maybeAwait(application.ActiveWindow));
-        if (isObjectLike(activeWindow)) {
-          selection = await guarded(() => maybeAwait(activeWindow.Selection));
-        }
-      }
-      if (!isObjectLike(selection)) {
-        const documentWindow = await guarded(() =>
-          maybeAwait(activeDocument.ActiveWindow),
-        );
-        if (isObjectLike(documentWindow)) {
-          selection = await guarded(() => maybeAwait(documentWindow.Selection));
-        }
-      }
-      if (isObjectLike(selection)) {
-        if (
-          await callIfFunction(selection, 'SetRange', [selStart, selEnd])
-        ) {
-          return true;
-        }
-        if (
-          await callIfFunction(selection, 'SetRange', [
-            { Start: selStart, End: selEnd },
-          ])
-        ) {
-          return true;
-        }
-        const selectionRange = await guarded(() =>
-          maybeAwait((selection as Record<string, unknown>).Range),
-        );
-        if (isObjectLike(selectionRange)) {
-          if (
-            await callIfFunction(selectionRange, 'SetRange', [
-              selStart,
-              selEnd,
-            ])
-          ) {
-            return true;
-          }
-          if (
-            await callIfFunction(selectionRange, 'SetRange', [
-              { Start: selStart, End: selEnd },
-            ])
-          ) {
-            return true;
-          }
-          if (await callIfFunction(selectionRange, 'Select', [])) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
-
     // Hidden revisions (text deleted under track changes) keep native
     // positions that Content.Text and the review body omit, so a span after or
     // across them cannot be found by offset calibration. On the verified builds
@@ -496,9 +341,172 @@ export async function executeOneShotReveal(
         },
       };
     };
+    // A-17: Parse the native revision snapshot BEFORE the raw Content.Text
+    // early-return so unlaid-out hidden deletions never abort with stage:'content'.
     let revision: ReturnType<typeof readRevisionSnapshot> = null;
     try { revision = typeof contentText === 'string' ? readRevisionSnapshot(contentText) : null; }
     catch { revision = null; }
+    if (revision === null && typeof contentText === 'string') {
+      const hinted = contentText.slice(args.rawStart, args.rawEnd);
+      // Trust the hinted offsets only when they align AND the strings have
+      // equal length: equal-after-normalization but unequal length means the
+      // two reads disagree on EOL encoding, so the offsets cannot be shared.
+      if (
+        !textsAlign(hinted, args.originalText) ||
+        hinted.length !== args.originalText.length
+      ) {
+        const found =
+          findInContent(contentText, args.originalText) ??
+          findNormalized(contentText, args.originalText);
+        if (found === undefined) {
+          return { ok: false, errorCode: 'range-mismatch', stage: 'content' };
+        }
+        start = found.start;
+        end = found.end;
+      }
+    }
+
+    // Range() offsets on this OA build do not share the Content.Text string
+    // coordinate space, and simple delta candidates did not close the gap on
+    // the real document. Work purely in Range coordinates instead: read the
+    // whole document text THROUGH Range itself, locate the needle in that
+    // string, then verify the final Range before selecting. Every candidate
+    // is verified by Range.Text; an unverified offset is never selected.
+    const readRangeText = async (
+      rangeStart: number,
+      rangeEnd: number,
+    ): Promise<string | undefined> => {
+      if (isExpired() || rangeStart < 0 || rangeEnd <= rangeStart) return undefined;
+      try {
+        const candidate = await maybeAwait(
+          (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
+            activeDocument,
+            rangeStart,
+            rangeEnd,
+          ),
+        );
+        if (!isObjectLike(candidate)) return undefined;
+        const candidateText = await maybeAwait(candidate.Text);
+        return typeof candidateText === 'string' ? candidateText : undefined;
+      } catch {
+        // One unsupported candidate must not abort the remaining calibration.
+        return undefined;
+      }
+    };
+
+    const alignsAt = async (
+      rangeStart: number,
+      rangeEnd: number,
+    ): Promise<boolean> => {
+      if (rangeStart < 0 || rangeEnd <= rangeStart) return false;
+      const text = await readRangeText(rangeStart, rangeEnd);
+      return text !== undefined && textsAlign(text, args.originalText);
+    };
+
+    // Selection channels, tried in order; every candidate range was verified.
+    const selectAt = async (selStart: number, selEnd: number, range: unknown): Promise<boolean> => {
+      if (isExpired()) return false;
+      // Every channel discovery is independently guarded: one throwing
+      // accessor (for example ActiveWindow on some bridge builds) must never
+      // abort the remaining channels.
+      const guarded = async <T>(access: () => Promise<T>): Promise<T | undefined> => {
+        try {
+          return await access();
+        } catch {
+          return undefined;
+        }
+      };
+
+      // 1. A fresh range at the verified coordinates, then Select.
+      const freshRange = await guarded(() =>
+        maybeAwait(
+          (rangeFn as (rangeStart: number, rangeEnd: number) => unknown).call(
+            activeDocument,
+            selStart,
+            selEnd,
+          ),
+        ),
+      );
+      if (isObjectLike(freshRange) && (await callIfFunction(freshRange, 'Select', []))) {
+        return true;
+      }
+      if (isObjectLike(range) && (await callIfFunction(range, 'Select', []))) {
+        return true;
+      }
+
+      // 2. Range.SetRange (documented on this bridge) repositions the range;
+      //    some editors also scroll to it once selected.
+      const setRangeHolder = isObjectLike(freshRange) ? freshRange : range;
+      if (isObjectLike(setRangeHolder)) {
+        if (
+          await callIfFunction(setRangeHolder, 'SetRange', [
+            selStart,
+            selEnd,
+          ])
+        ) {
+          if (await callIfFunction(setRangeHolder, 'Select', [])) {
+            return true;
+          }
+        }
+      }
+
+      // 3. Selection through whichever parent exposes it.
+      let selection: unknown;
+      selection = await guarded(() => maybeAwait(application.Selection));
+      if (!isObjectLike(selection)) {
+        const activeWindow = await guarded(() => maybeAwait(application.ActiveWindow));
+        if (isObjectLike(activeWindow)) {
+          selection = await guarded(() => maybeAwait(activeWindow.Selection));
+        }
+      }
+      if (!isObjectLike(selection)) {
+        const documentWindow = await guarded(() =>
+          maybeAwait(activeDocument.ActiveWindow),
+        );
+        if (isObjectLike(documentWindow)) {
+          selection = await guarded(() => maybeAwait(documentWindow.Selection));
+        }
+      }
+      if (isObjectLike(selection)) {
+        if (
+          await callIfFunction(selection, 'SetRange', [selStart, selEnd])
+        ) {
+          return true;
+        }
+        if (
+          await callIfFunction(selection, 'SetRange', [
+            { Start: selStart, End: selEnd },
+          ])
+        ) {
+          return true;
+        }
+        const selectionRange = await guarded(() =>
+          maybeAwait((selection as Record<string, unknown>).Range),
+        );
+        if (isObjectLike(selectionRange)) {
+          if (
+            await callIfFunction(selectionRange, 'SetRange', [
+              selStart,
+              selEnd,
+            ])
+          ) {
+            return true;
+          }
+          if (
+            await callIfFunction(selectionRange, 'SetRange', [
+              { Start: selStart, End: selEnd },
+            ])
+          ) {
+            return true;
+          }
+          if (await callIfFunction(selectionRange, 'Select', [])) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
     if (revision !== null) {
       const visible = revision.text;
       let at: { start: number; end: number } | undefined;
@@ -509,7 +517,7 @@ export async function executeOneShotReveal(
         for (const needle of needlesFor(args.originalText)) {
           const first = visible.indexOf(needle);
           if (needle.length === 0 || first === -1) continue;
-          if (visible.indexOf(needle, first + 1) === -1) at = { start: first, end: first + needle.length };
+          at = { start: first, end: first + needle.length };
           break;
         }
       }

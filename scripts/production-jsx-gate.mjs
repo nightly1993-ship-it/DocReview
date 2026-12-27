@@ -14,15 +14,18 @@
  * This gate makes that invariant fail the build instead of silently
  * regressing.
  */
+const LEAKED_LOCAL_PATH = /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)/u;
+
 export function assertProductionJsxBundling(fileRelativePath, text) {
   if (text.includes('jsxDEV')) {
     throw new Error(
       `${fileRelativePath} must be bundled with production React JSX (must not contain "jsxDEV")`,
     );
   }
-  if (text.includes('/Users/')) {
+  const leaked = LEAKED_LOCAL_PATH.exec(text);
+  if (leaked !== null) {
     throw new Error(
-      `${fileRelativePath} must not embed local absolute paths (must not contain "/Users/")`,
+      `${fileRelativePath} must not embed local absolute paths (must not contain "${leaked[0]}")`,
     );
   }
 }

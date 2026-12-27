@@ -17,7 +17,7 @@ function format(number: number, kind: string): string | undefined {
   if (kind === 'decimal') return String(number);
   if (kind === 'decimalZero') return String(number).padStart(2, '0');
   if (kind === 'decimalFullWidth') return String(number).replace(/\d/gu, (digit) => String.fromCharCode(0xff10 + Number(digit)));
-  if (kind === 'chineseCounting' && number <= 9999) {
+  if ((kind === 'chineseCounting' || kind === 'chineseCountingThousand') && number <= 9999) {
     if (number === 0) return '零';
     let out = '';
     let zero = false;
@@ -61,9 +61,10 @@ export function createNumberingCounter(levels: readonly (NumberingLevel | undefi
     if (item === undefined || starts[level] === undefined || restarts.some((restart, index) => levels[index] !== undefined && restart === undefined)) uncertain = true;
     const current = counters[level];
     counters[level] = current === undefined ? starts[level] : current + 1;
-    // lvlRestart is one-based; zero means never restart.
+    // lvlRestart is one-based; zero means never restart; any higher level also restarts deeper levels (ECMA-376 §17.9.10).
     for (let next = level + 1; next < levels.length; next += 1) {
-      if (restarts[next] === level + 1) counters[next] = undefined;
+      const restartAt = restarts[next];
+      if (restartAt !== undefined && restartAt > 0 && restartAt >= level + 1) counters[next] = undefined;
     }
     if (uncertain || item === undefined) return undefined;
     const definition = item.definition;

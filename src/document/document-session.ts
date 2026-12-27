@@ -16,7 +16,7 @@ import type { DocumentSessionId } from '../domain/review';
 import { createSecureRandomId } from '../wps/secure-id';
 import type { ReadOutcomeErrorCode } from '../wps/read-protocol';
 import { fingerprintRawText } from './fingerprint';
-import { normalizeLineEndings } from './normalizer';
+import { normalizeLineEndingsText } from './normalizer';
 
 /** Sidebar preview cap in UTF-16 code units. */
 export const MAX_PREVIEW_CHARS = 200;
@@ -105,7 +105,7 @@ export class DocumentSession {
     const generation = this.generation;
     if (this.status !== 'reading') return;
 
-    const normalized = normalizeLineEndings(rawText);
+    const normalized = normalizeLineEndingsText(rawText);
     let fingerprint: string;
     try {
       fingerprint = await this.fingerprintText(rawText);
@@ -120,7 +120,7 @@ export class DocumentSession {
 
     if (generation !== this.generation || this.status !== 'reading') return;
     this.rawText = rawText;
-    this.normalizedText = normalized.normalizedText;
+    this.normalizedText = normalized;
     this.fingerprint = fingerprint;
     this.status = 'ready';
   }
@@ -133,7 +133,7 @@ export class DocumentSession {
   async commitSnapshot(rawText: string): Promise<boolean> {
     if (this.status !== 'ready') return false;
     const generation = ++this.generation;
-    const normalized = normalizeLineEndings(rawText);
+    const normalized = normalizeLineEndingsText(rawText);
     let fingerprint: string;
     try {
       fingerprint = await this.fingerprintText(rawText);
@@ -142,7 +142,7 @@ export class DocumentSession {
     }
     if (generation !== this.generation || this.status !== 'ready') return false;
     this.rawText = rawText;
-    this.normalizedText = normalized.normalizedText;
+    this.normalizedText = normalized;
     this.fingerprint = fingerprint;
     return true;
   }

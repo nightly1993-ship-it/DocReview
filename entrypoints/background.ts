@@ -1,4 +1,16 @@
 import { executeOneShotLiveLayoutRead } from '../src/wps/one-shot-live-layout-read';
+import { executeOneShotNumberingRead } from '../src/wps/one-shot-numbering-read';
+import {
+  executeOneShotNumberingConvert,
+  type OneShotNumberingConvertArgs,
+} from '../src/wps/one-shot-numbering-convert';
+import {
+  isMatchingNumberingConvertPlan,
+  parseNumberingConvertOutcome,
+  parseNumberingReadOutcome,
+  type NumberingConvertOutcome,
+  type NumberingReadOutcome,
+} from '../src/review/numbering-messages';
 import { parseLayoutFinding } from '../src/review/messages';
 /**
  * MV3 Background service worker. Jobs:
@@ -23,13 +35,15 @@ import {
   type ProgressTarget,
 } from '../src/review/background-handler';
 import { isMessageAllowed, oaPageTarget } from '../src/review/sender-policy';
-import { restrictStorageToTrustedContexts } from '../src/review/provider/storage-access';
+import { createStorageRestriction, restrictStorageToTrustedContexts } from '../src/review/provider/storage-access';
 import {
   freshGrants,
   isExactOriginPattern,
   pruneUnusedOrigins,
 } from '../src/review/provider/origin-pruning';
 import {
+  isLayoutReadMainOutcome,
+  parseLayoutApplyOutcome,
   parseOneShotWriteOutcome,
   parseOneShotRevealOutcome,
 } from '../src/review/messages';
@@ -54,12 +68,13 @@ import {
 import {
   configuredModelsUrl,
   parseConfiguredModelsResponse,
-  CODEX_MODELS_URL,
+  codexModelsUrl,
   XAI_MODELS_URL,
   parseCodexModelsResponse,
   parseXaiModelsResponse,
   runModelsDiscovery,
 } from '../src/review/provider/model-discovery';
+import { resolveDiscoveryCredential } from '../src/review/provider/discovery-credential';
 import {
   createDeviceAuthCoordinator,
   type DeviceAuthStorage,
@@ -84,20 +99,25 @@ import {
   type LayoutReadOutcome,
 } from '../src/wps/one-shot-layout-read';
 import {
-  executeOneShotListLabelsRead,
-  type OneShotListLabelsReadOutcome,
-  type ListLabelsReadOutcome,
-} from '../src/wps/one-shot-list-labels-read';
-import {
   executeOneShotLayoutApply,
   type LayoutApplyOutcome,
+  type OneShotLayoutApplyOptions,
 } from '../src/wps/one-shot-layout-apply';
 import { wpsTargetOf } from '../src/wps/wps-target';
 
+// Keys and OAuth tokens live in storage.local; keep it out of content
+// scripts (they run in the OA page renderer). No write goes through while
+// the restriction cannot be confirmed.
+const ensureStorageRestricted = createStorageRestriction(
+  browser.storage.local as unknown as Parameters<typeof createStorageRestriction>[0],
+);
 const storageAdapter: LocalStorageAdapter = {
   get: (key) => browser.storage.local.get(key),
   getMany: (keys) => browser.storage.local.get([...keys]),
-  set: (values) => browser.storage.local.set(values),
+  set: async (values) => {
+    await ensureStorageRestricted();
+    await browser.storage.local.set(values);
+  },
   remove: (key) => browser.storage.local.remove(key),
 };
 
@@ -157,7 +177,8 @@ const supergrokModelLabels = new Map(
 
 const modelDiscovery: ModelDiscoveryRuntime = {
   async list(profile) {
-    const credential = await providerStore.getCredentialRecord(profile.id);
+    const credential = await resolveDiscoveryCredential(providerStore, profile, (url, body) =>
+      permissionCheckedPost({ url, body, headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeoutMs: 30_000 }));
     if (credential === null || credential.binding !== authBindingOf(profile)) return { ok: false, error: 'no-credential' };
     const isCurrent = async (): Promise<boolean> => {
       const current = await providerStore.getCredentialRecord(profile.id);
@@ -168,7 +189,7 @@ const modelDiscovery: ModelDiscoveryRuntime = {
     let parse: (body: string) => ReturnType<typeof parseCodexModelsResponse>;
     if (profile.authDriver === 'openai-codex-device') {
       if (!credential.accountId) return { ok: false, error: 'no-account' };
-      url = CODEX_MODELS_URL; parse = parseCodexModelsResponse;
+      url = codexModelsUrl(browser.runtime.getManifest().version); parse = parseCodexModelsResponse;
     } else if (profile.authDriver === 'xai-device') {
       url = XAI_MODELS_URL; parse = body => parseXaiModelsResponse(body, supergrokModelLabels);
     } else {
@@ -176,11 +197,12 @@ const modelDiscovery: ModelDiscoveryRuntime = {
       parse = body => parseConfiguredModelsResponse(body, profile);
     }
     if (!url) return { ok: false, error: 'profile-invalid' };
-    return runModelsDiscovery({ url,
+    const outcome = await runModelsDiscovery({ url,
       ...(profile.authDriver === 'openai-codex-device' || profile.authDriver === 'xai-device' ? {} : { pagination: profile.api === 'google-generative-ai' ? 'google' as const : profile.api === 'anthropic-messages' ? 'anthropic' as const : 'openai' as const }),
       headers: { ...API_ADAPTERS[profile.api].protocolHeaders(profile), ...authHeadersFor(profile, credential.value, credential.accountId) },
       parse, isCurrent, hasOriginPermission, getJson: redirectLockedGetJson,
     });
+    return outcome.ok ? { ...outcome, credentialGeneration: credential.generation } : outcome;
   },
 };
 
@@ -249,7 +271,14 @@ async function injectionTarget(
  * five-minute limit for a single extension event.
  */
 const INJECTION_DEADLINE_MS = { read: 60_000, reveal: 30_000, write: 60_000, apply: 270_000 } as const;
+// Leave headroom before the outer timeout fires so the injected MAIN function
+// sees expiry and stops issuing new commands before Background reports timeout (W03).
+const MAIN_DEADLINE_MARGIN_MS = 2_000;
+const mainDeadlineFor = (outerMs: number): number =>
+  Date.now() + Math.max(1, outerMs - MAIN_DEADLINE_MARGIN_MS);
 function withDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+  // Prevent unhandledrejection if the deadline expires before `work` settles.
+  work.catch(() => undefined);
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     work,
@@ -269,6 +298,7 @@ const writer = {
     const resolved = await injectionTarget(tabId, expected);
     if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
     try {
+      const deadlineAt = mainDeadlineFor(INJECTION_DEADLINE_MS.write);
       const results = await withDeadline(browser.scripting.executeScript<
         [OneShotWriteArgs],
         Promise<OneShotWriteOutcome>
@@ -276,7 +306,7 @@ const writer = {
         target: resolved.target,
         world: 'MAIN',
         func: executeOneShotWrite,
-        args: [request],
+        args: [{ ...request, deadlineAt }],
       }), INJECTION_DEADLINE_MS.write);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
@@ -286,13 +316,54 @@ const writer = {
       // result cannot prove that no assignment occurred, so fail as
       // verify-failed and let the page enter its sticky uncertain lock.
       return (
-        parseOneShotWriteOutcome(outcome) ?? {
+        parseOneShotWriteOutcome(outcome, { fromMain: true }) ?? {
           ok: false,
           errorCode: 'verify-failed',
         }
       );
     } catch {
       // Dispatch has begun: a rejected/lost reply cannot prove no write occurred.
+      return { ok: false, errorCode: 'verify-failed' };
+    }
+  },
+};
+
+/**
+ * Live numbering read and automatic-number conversion, pinned to the document
+ * the session read. A conversion result that is lost or malformed cannot
+ * prove that nothing was written, so it reports verify-failed (page lock).
+ */
+const numbering = {
+  async read(text: string, tabId: number | undefined, expected: string): Promise<NumberingReadOutcome> {
+    if (tabId === undefined) return { ok: false, errorCode: 'target-ambiguous' };
+    const resolved = await injectionTarget(tabId, expected);
+    if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
+    try {
+      const results = await withDeadline(browser.scripting.executeScript({
+        target: resolved.target, world: 'MAIN', func: executeOneShotNumberingRead, args: [{ text }],
+      }), INJECTION_DEADLINE_MS.read);
+      return parseNumberingReadOutcome(results[0]?.result, { fromMain: true }) ?? { ok: false, errorCode: 'inject-failed' };
+    } catch {
+      return { ok: false, errorCode: 'inject-failed' };
+    }
+  },
+  async convert(request: OneShotNumberingConvertArgs, tabId: number | undefined, expected: string): Promise<NumberingConvertOutcome> {
+    if (tabId === undefined) return { ok: false, errorCode: 'target-ambiguous' };
+    const resolved = await injectionTarget(tabId, expected);
+    if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
+    try {
+      // Up to 200 paragraphs, each two commands and two settle barriers.
+      const deadlineAt = mainDeadlineFor(INJECTION_DEADLINE_MS.apply);
+      const results = await withDeadline(browser.scripting.executeScript({
+        target: resolved.target, world: 'MAIN', func: executeOneShotNumberingConvert, args: [{ ...request, deadlineAt }],
+      }), INJECTION_DEADLINE_MS.apply);
+      const parsed = parseNumberingConvertOutcome(results[0]?.result, { fromMain: true });
+      if (parsed === null) return { ok: false, errorCode: 'verify-failed' };
+      if (parsed.ok && !isMatchingNumberingConvertPlan(parsed.converted, request, request.text.split('\n').length)) {
+        return { ok: false, errorCode: 'verify-failed' };
+      }
+      return parsed;
+    } catch {
       return { ok: false, errorCode: 'verify-failed' };
     }
   },
@@ -317,47 +388,18 @@ const revealer = {
         target: resolved.target,
         world: 'MAIN',
         func: executeOneShotReveal,
-        args: [request],
+        args: [{ ...request, deadlineAt: mainDeadlineFor(INJECTION_DEADLINE_MS.reveal) }],
       }), INJECTION_DEADLINE_MS.reveal);
       const outcome = results[0]?.result;
       if (outcome === undefined) {
         return { ok: false, errorCode: 'inject-failed' };
       }
       return (
-        parseOneShotRevealOutcome(outcome) ?? {
+        parseOneShotRevealOutcome(outcome, { fromMain: true }) ?? {
           ok: false,
           errorCode: 'api-unsupported',
         }
       );
-    } catch {
-      return { ok: false, errorCode: 'inject-failed' };
-    }
-  },
-};
-
-const listLabelsReader = {
-  async read(tabId?: number): Promise<ListLabelsReadOutcome> {
-    if (tabId === undefined) {
-      return { ok: false, errorCode: 'target-ambiguous' };
-    }
-    const target = await findWpsFrameId(tabId);
-    if (!target.ok) {
-      return { ok: false, errorCode: 'target-ambiguous' };
-    }
-    try {
-      const results = await withDeadline(browser.scripting.executeScript<
-        [],
-        Promise<OneShotListLabelsReadOutcome>
-      >({
-        target: { tabId, frameIds: [target.frameId] },
-        world: 'MAIN',
-        func: executeOneShotListLabelsRead,
-      }), INJECTION_DEADLINE_MS.read);
-      const outcome = results[0]?.result;
-      if (outcome === undefined) {
-        return { ok: false, errorCode: 'inject-failed' };
-      }
-      return outcome;
     } catch {
       return { ok: false, errorCode: 'inject-failed' };
     }
@@ -373,29 +415,37 @@ const layoutReader = {
     if (!target.ok) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
+    const scriptTarget = target.documentId !== undefined
+      ? { tabId, documentIds: [target.documentId] }
+      : { tabId, frameIds: [target.frameId] };
     try {
       const liveResults = await withDeadline(browser.scripting.executeScript({
-        target: { tabId, frameIds: [target.frameId] }, world: 'MAIN', func: executeOneShotLiveLayoutRead,
+        target: scriptTarget, world: 'MAIN', func: executeOneShotLiveLayoutRead,
       }), INJECTION_DEADLINE_MS.read);
       const candidates = liveResults[0]?.result?.items;
       const liveItems = Array.isArray(candidates) && candidates.length <= 32
         ? candidates.map(parseLayoutFinding) : [];
       const live = liveItems.length && liveItems.every((i): i is NonNullable<typeof i> => i !== null && i.source === 'live-editor')
         ? { items: liveItems } : undefined;
-      if (liveOnly) return { ok: true, values: {}, ...(live ? { live } : {}) };
+      const liveSectionsConclusive = live?.items.some(
+        (item) => item.id === 'live-sections' && (item.status === 'match' || item.status === 'mismatch'),
+      ) === true;
+      if (liveOnly || liveSectionsConclusive) return { ok: true, values: {}, ...(live ? { live } : {}) };
       const results = await withDeadline(browser.scripting.executeScript<
         [],
         Promise<OneShotLayoutReadOutcome>
       >({
-        target: { tabId, frameIds: [target.frameId] },
+        target: scriptTarget,
         world: 'MAIN',
         func: executeOneShotLayoutRead,
       }), INJECTION_DEADLINE_MS.read);
-      const outcome = results[0]?.result;
-      if (outcome === undefined) {
-        return { ok: false, errorCode: 'inject-failed' };
+      // Only values (checked again by the report builder) or a known MAIN code are forwarded.
+      const outcome: unknown = results[0]?.result;
+      if (!isLayoutReadMainOutcome(outcome)) {
+        return live ? { ok: true, values: {}, live } : { ok: false, errorCode: 'inject-failed' };
       }
-      return outcome.ok ? { ...outcome, ...(live ? { live } : {}) } : live ? { ok: true, values: {}, live } : outcome;
+      return outcome.ok ? { ok: true, values: outcome.values, ...(live ? { live } : {}) }
+        : live ? { ok: true, values: {}, live } : outcome;
     } catch {
       return { ok: false, errorCode: 'inject-failed' };
     }
@@ -412,37 +462,22 @@ const wpsTarget = {
 };
 
 const layoutApplier = {
-  async apply(
-    tabId: number | undefined,
-    tablePrefixes: readonly string[] | undefined,
-    tableScanComplete: boolean | undefined,
-    styleSpacingNames: readonly string[],
-    expected: string,
-  ): Promise<LayoutApplyOutcome> {
+  async apply(tabId: number | undefined, expected: string): Promise<LayoutApplyOutcome> {
     if (tabId === undefined) {
       return { ok: false, errorCode: 'target-ambiguous' };
     }
     const resolved = await injectionTarget(tabId, expected);
     if (!resolved.ok) return { ok: false, errorCode: resolved.errorCode };
     try {
-      const results = await withDeadline(browser.scripting.executeScript<
-        [readonly string[], boolean, readonly string[]],
-        Promise<LayoutApplyOutcome>
-      >({
+      const deadlineAt = mainDeadlineFor(INJECTION_DEADLINE_MS.apply);
+      const results = await withDeadline(browser.scripting.executeScript<[OneShotLayoutApplyOptions], Promise<LayoutApplyOutcome>>({
         target: resolved.target,
         world: 'MAIN',
         func: executeOneShotLayoutApply,
-        args: [
-          tablePrefixes ?? [],
-          tableScanComplete === true,
-          styleSpacingNames,
-        ],
+        args: [{ deadlineAt }],
       }), INJECTION_DEADLINE_MS.apply);
-      const outcome = results[0]?.result;
-      if (outcome === undefined) {
-        return { ok: false, errorCode: 'inject-failed' };
-      }
-      return outcome;
+      // Dispatched: a missing or malformed result is unconfirmed and locks the page.
+      return parseLayoutApplyOutcome(results[0]?.result) ?? { ok: false, errorCode: 'inject-failed' };
     } catch {
       return { ok: false, errorCode: 'inject-failed' };
     }
@@ -455,11 +490,13 @@ async function resolveActiveCredential(): Promise<CredentialContext | null> {
   const { profile, credential } = record;
   let secret = credential.value;
   let accountId = credential.accountId;
+  let refreshed = false;
   if (
     profile.authDriver === 'oauth-pkce' ||
     profile.authDriver === 'openai-codex-device' ||
     profile.authDriver === 'xai-device'
   ) {
+    refreshed = true;
     const resolved = await maybeRefreshOAuth(
       providerStore,
       profile,
@@ -481,14 +518,16 @@ async function resolveActiveCredential(): Promise<CredentialContext | null> {
     return null;
   }
   // Re-check after any async refresh: the active provider must be unchanged.
-  const after = await providerStore.getActiveCredentialRecord();
-  if (
-    after === null ||
-    after.profile.id !== profile.id ||
-    authBindingOf(after.profile) !== authBindingOf(profile) ||
-    after.credential.value !== secret
-  ) {
-    return null;
+  if (refreshed) {
+    const after = await providerStore.getActiveCredentialRecord();
+    if (
+      after === null ||
+      after.profile.id !== profile.id ||
+      authBindingOf(after.profile) !== authBindingOf(profile) ||
+      after.credential.value !== secret
+    ) {
+      return null;
+    }
   }
   return {
     profile,
@@ -515,9 +554,9 @@ const deps = {
     getThinkingLevel: () => thinkingStore.getLevel(),
   }),
   writer,
+  numbering,
   revealer,
   layoutReader,
-  listLabelsReader,
   layoutApplier,
   wpsTarget,
   oauth: {
@@ -581,42 +620,60 @@ const ORIGIN_PRUNE_DEBOUNCE_MS = 2_000;
 let oauthLaunchesInFlight = 0;
 let originPruneTimer: ReturnType<typeof setTimeout> | undefined;
 
-async function recordOriginGrants(origins: readonly string[] | undefined): Promise<void> {
+// Grants are recorded one at a time: two close onAdded events must not
+// overwrite each other's read-modify-write (audit A-17).
+let originGrantWrites: Promise<void> = Promise.resolve();
+
+function recordOriginGrants(origins: readonly string[] | undefined): Promise<void> {
   const exact = (origins ?? []).filter(isExactOriginPattern);
-  if (exact.length === 0) return;
-  const now = Date.now();
-  const stored = freshGrants((await browser.storage.session.get(ORIGIN_GRANTS_KEY))[ORIGIN_GRANTS_KEY], now);
-  for (const origin of exact) stored[origin] = now;
-  await browser.storage.session.set({ [ORIGIN_GRANTS_KEY]: stored });
+  if (exact.length === 0) return Promise.resolve();
+  const write = originGrantWrites.then(async () => {
+    const now = Date.now();
+    const stored = freshGrants((await browser.storage.session.get(ORIGIN_GRANTS_KEY))[ORIGIN_GRANTS_KEY], now);
+    for (const origin of exact) stored[origin] = now;
+    await browser.storage.session.set({ [ORIGIN_GRANTS_KEY]: stored });
+  });
+  originGrantWrites = write.catch(() => undefined);
+  return write;
 }
 
-async function runOriginPrune(): Promise<void> {
-  const fixedOrigins = browser.runtime.getManifest().host_permissions ?? [];
-  await pruneUnusedOrigins({
-    fixedOrigins,
-    async readProfiles() {
-      // Fail closed: a stored list that does not parse completely is unreliable.
-      const raw = (await browser.storage.local.get(PROVIDER_PROFILES_KEY))[PROVIDER_PROFILES_KEY];
-      const profiles = await providerStore.list();
-      if (Array.isArray(raw) && raw.length !== profiles.length) return null;
-      return profiles;
-    },
-    async getGrantedOrigins() {
-      return (await browser.permissions.getAll()).origins ?? [];
-    },
-    async recentGrants() {
-      const raw = (await browser.storage.session.get(ORIGIN_GRANTS_KEY))[ORIGIN_GRANTS_KEY];
-      return new Set(Object.keys(freshGrants(raw, Date.now())));
-    },
-    async hasPendingAuthorization() {
-      if (oauthLaunchesInFlight > 0) return true;
-      const session = await browser.storage.session.get(null);
-      return Object.keys(session).some((key) => key.startsWith(DEVICE_PENDING_PREFIX));
-    },
-    async removeOrigins(origins) {
-      return browser.permissions.remove({ origins: [...origins] });
-    },
+let originPruneRuns: Promise<void> = Promise.resolve();
+
+function runOriginPrune(): Promise<void> {
+  const run = originPruneRuns.then(async () => {
+    const fixedOrigins = browser.runtime.getManifest().host_permissions ?? [];
+    await pruneUnusedOrigins({
+      fixedOrigins,
+      async readProfiles() {
+        // Fail closed: a missing, non-list or partly unparsable stored list is
+        // unreliable (audit A-03: a non-list used to read as "no profiles").
+        const raw = (await browser.storage.local.get(PROVIDER_PROFILES_KEY))[PROVIDER_PROFILES_KEY];
+        if (!Array.isArray(raw)) return null;
+        const profiles = await providerStore.list();
+        if (raw.length !== profiles.length) return null;
+        return profiles;
+      },
+      async getGrantedOrigins() {
+        return (await browser.permissions.getAll()).origins ?? [];
+      },
+      async recentGrants() {
+        // Wait for any in-flight onAdded write before reading recent grants.
+        await originGrantWrites;
+        const raw = (await browser.storage.session.get(ORIGIN_GRANTS_KEY))[ORIGIN_GRANTS_KEY];
+        return new Set(Object.keys(freshGrants(raw, Date.now())));
+      },
+      async hasPendingAuthorization() {
+        if (oauthLaunchesInFlight > 0) return true;
+        const session = await browser.storage.session.get(null);
+        return Object.keys(session).some((key) => key.startsWith(DEVICE_PENDING_PREFIX));
+      },
+      async removeOrigins(origins) {
+        return browser.permissions.remove({ origins: [...origins] });
+      },
+    });
   });
+  originPruneRuns = run.catch(() => undefined);
+  return run;
 }
 
 function scheduleOriginPrune(): void {
@@ -649,21 +706,21 @@ async function notifyOaTabsCredentialsChanged(): Promise<void> {
   } catch {
     return;
   }
-  for (const tab of tabs) {
-    if (tab.id === undefined) continue;
-    try {
-      await browser.tabs.sendMessage(tab.id, {
-        type: 'docreview-credentials-changed',
-      });
-    } catch {
-      // Tab may have navigated or the content script may not be listening yet.
-    }
-  }
+  await Promise.allSettled(
+    tabs
+      .filter((tab): tab is { id: number } => tab.id !== undefined)
+      .map((tab) =>
+        browser.tabs.sendMessage(
+          tab.id,
+          { type: 'docreview-credentials-changed' },
+          { frameId: 0 },
+        ),
+      ),
+  );
 }
 
 export default defineBackground(() => {
-  // Keys and OAuth tokens live in storage.local; keep it out of content
-  // scripts (they run in the OA page renderer). Re-applied on every start.
+  // Re-applied on every start; writes also wait for it (ensureStorageRestricted).
   void restrictStorageToTrustedContexts(
     browser.storage.local as unknown as Parameters<typeof restrictStorageToTrustedContexts>[0],
   );
@@ -713,7 +770,14 @@ export default defineBackground(() => {
 
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
-    if (PROVIDER_PROFILES_KEY in changes || DEEPSEEK_KEY_STORAGE_KEY in changes || 'modelOutputBudgetUpgradeV239' in changes) {
+    if (
+      PROVIDER_PROFILES_KEY in changes ||
+      DEEPSEEK_KEY_STORAGE_KEY in changes ||
+      'modelOutputBudgetUpgradeV239' in changes ||
+      'claudeProxyThinkingUpgradeV258' in changes ||
+      'bailianThinkingUpgradeV269' in changes ||
+      'modelOutputLimitClampV269' in changes
+    ) {
       providerStore.invalidateInitialization();
     }
     if (PROVIDER_PROFILES_KEY in changes) scheduleOriginPrune();

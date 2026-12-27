@@ -11,12 +11,12 @@ const WORD_NS = new Set([
   'http://purl.oclc.org/ooxml/wordprocessingml/main',
 ]);
 
-function decode(text: string): string {
+export function decodeXmlEntities(text: string): string {
   return text.replace(/&([^;]*);/gu, (_whole, entity: string) => {
     const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
     if (Object.hasOwn(named, entity)) return named[entity]!;
     if (!/^#(?:[0-9]+|x[0-9a-f]+)$/iu.test(entity)) throw new Error('xml');
-    const code = entity[1] === 'x' ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+    const code = entity[1]?.toLowerCase() === 'x' ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
     if (!Number.isInteger(code) || code < 1 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) throw new Error('xml');
     return String.fromCodePoint(code);
   });
@@ -36,7 +36,7 @@ export function parseWordXml(xml: string): WordXmlNode {
     const parent = stack[stack.length - 1]!;
     if (text.startsWith('<?xml ') && nodes === 0) continue;
     if (!text.startsWith('<')) {
-      parent.node.text += decode(text);
+      parent.node.text += decodeXmlEntities(text);
       continue;
     }
     if (text.startsWith('</')) {
@@ -52,13 +52,17 @@ export function parseWordXml(xml: string): WordXmlNode {
     while (remainder.trim().length > 0) {
       const attr = /^\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/u.exec(remainder);
       if (attr === null || Object.hasOwn(attributes, attr[1]!)) throw new Error('xml');
-      attributes[attr[1]!] = decode(attr[2] ?? attr[3]!);
+      attributes[attr[1]!] = decodeXmlEntities(attr[2] ?? attr[3]!);
       remainder = remainder.slice(attr[0].length);
     }
-    const namespaces = new Map(parent.namespaces);
+    // Namespace maps are immutable once attached to a node. Most elements
+    // inherit without declarations; copy only when this element rebinds one.
+    let namespaces = parent.namespaces;
     for (const [key, value] of Object.entries(attributes)) {
-      if (key === 'xmlns') namespaces.set('', value);
-      else if (key.startsWith('xmlns:')) namespaces.set(key.slice(6), value);
+      if (key === 'xmlns' || key.startsWith('xmlns:')) {
+        if (namespaces === parent.namespaces) namespaces = new Map(namespaces);
+        namespaces.set(key === 'xmlns' ? '' : key.slice(6), value);
+      }
     }
     const local = (name: string): string => {
       const colon = name.indexOf(':');

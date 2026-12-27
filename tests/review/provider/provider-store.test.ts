@@ -40,6 +40,22 @@ function memoryStore(initial: Record<string, unknown> = {}) {
   };
 }
 
+it('rejects an outdated settings save inside the registry lock without changing the model', async () => {
+  const { store } = memoryStore();
+  const loaded = await store.upsert({ ...createDeepSeekPreset(), model: 'deepseek-flash' });
+  await store.upsert({ ...loaded, model: 'deepseek-v4-pro' });
+  await expect(store.upsert({ ...loaded, maxTokens: 65536 }, loaded)).rejects.toThrow('provider-profile-changed');
+  expect((await store.list()).find(p => p.id === loaded.id)?.model).toBe('deepseek-v4-pro');
+});
+
+it('does not recreate a concurrently deleted profile from an old settings draft', async () => {
+  const { store } = memoryStore();
+  const loaded = await store.upsert({ ...createDeepSeekPreset(), id: 'custom-local' });
+  await store.remove(loaded.id);
+  await expect(store.upsert(loaded, loaded)).rejects.toThrow('provider-profile-changed');
+  expect((await store.list()).some(p => p.id === loaded.id)).toBe(false);
+});
+
 function oauthProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile {
   return {
     ...createDeepSeekPreset(),
@@ -55,6 +71,60 @@ function oauthProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile
 }
 
 describe('provider store', () => {
+  it('upgrades legacy Claude local thinking once without changing its auth, model, port or budget', async () => {
+    const profile = { ...getProviderPreset('preset-claude-local')!.profile, thinkingFormat: 'none' as const,
+      baseUrl: 'http://127.0.0.1:9999/v1', model: 'claude-opus-5-5', maxTokens: 48000 };
+    const credential = { value: 'synthetic-local-key', binding: authBindingOf(profile), generation: 7 };
+    const { store, memory } = memoryStore({ [PROVIDER_PROFILES_KEY]: [profile], [ACTIVE_PROVIDER_ID_KEY]: profile.id,
+      [secretStorageKey(profile.id)]: credential, [`providerSecretGen:${profile.id}`]: 7 });
+    const migrated = await store.getActive();
+    expect(migrated).toEqual({ ...profile, thinkingFormat: 'claude-proxy' });
+    expect(await store.getCredentialRecord(profile.id)).toEqual(credential);
+    expect(memory.claudeProxyThinkingUpgradeV258).toBe(true);
+    await store.upsert(profile); // A later explicit choice of none is not overwritten.
+    store.invalidateInitialization();
+    expect((await store.getActive())?.thinkingFormat).toBe('none');
+    expect(await store.getCredentialRecord(profile.id)).toEqual(credential);
+  });
+
+  it('does not migrate custom profiles or overwrite an explicit local thinking format', async () => {
+    const preset = getProviderPreset('preset-claude-local')!.profile;
+    const profiles = [{ ...preset, id: 'custom-local', thinkingFormat: 'none' as const },
+      { ...preset, thinkingFormat: 'openai' as const }];
+    const { store } = memoryStore({ [PROVIDER_PROFILES_KEY]: profiles });
+    expect(await store.list()).toEqual(profiles);
+  });
+
+  it('upgrades saved Bailian Token Plan thinking once without changing its auth, model or budget', async () => {
+    const profile = { ...getProviderPreset('preset-bailian-token-plan')!.profile, thinkingFormat: 'none' as const,
+      model: 'qwen4-max', maxTokens: 262144 };
+    const credential = { value: 'sk-sp-synthetic', binding: authBindingOf(profile), generation: 3 };
+    const { store, memory } = memoryStore({ [PROVIDER_PROFILES_KEY]: [profile], [ACTIVE_PROVIDER_ID_KEY]: profile.id,
+      [secretStorageKey(profile.id)]: credential, [`providerSecretGen:${profile.id}`]: 3 });
+    const migrated = await store.getActive();
+    expect(migrated).toEqual({ ...profile, thinkingFormat: 'bailian' });
+    expect(await store.getCredentialRecord(profile.id)).toEqual(credential);
+    expect(memory.bailianThinkingUpgradeV269).toBe(true);
+    await store.upsert(profile);
+    store.invalidateInitialization();
+    expect((await store.getActive())?.thinkingFormat).toBe('none');
+    expect(await store.getCredentialRecord(profile.id)).toEqual(credential);
+  });
+
+  it('clamps saved profiles whose maxTokens exceeds the recorded model cap once without altering credentials', async () => {
+    const bailian = { ...getProviderPreset('preset-bailian-token-plan')!.profile, model: 'glm-5.4', maxTokens: 262144 };
+    const credential = { value: 'sk-sp-synthetic', binding: authBindingOf(bailian), generation: 2 };
+    const { store, memory } = memoryStore({
+      [PROVIDER_PROFILES_KEY]: [bailian],
+      [ACTIVE_PROVIDER_ID_KEY]: bailian.id,
+      [secretStorageKey(bailian.id)]: credential,
+      [`providerSecretGen:${bailian.id}`]: 2,
+    });
+    expect((await store.getActive())?.maxTokens).toBe(131072);
+    expect(await store.getCredentialRecord(bailian.id)).toEqual(credential);
+    expect(memory.modelOutputLimitClampV269).toBe(true);
+  });
+
   it('rejects an invalid direct upsert before mutating a valid catalog', async () => {
     const preset = createDeepSeekPreset();
     const { memory, store } = memoryStore({

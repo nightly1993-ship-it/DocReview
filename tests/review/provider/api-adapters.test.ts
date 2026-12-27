@@ -10,6 +10,7 @@ import {
   authHeadersFor,
   coerceGatewayCandidate,
   codexSseServedModel,
+  contentNotJsonDetail,
   optionalModelString,
   parseModelJson,
   reviewUserPrompt,
@@ -358,6 +359,61 @@ describe('API adapters', () => {
     expect(parseModelJson('{"path":"C:\\室"}')).toEqual({ path: 'C:\\室' });
   });
 
+  it('parseModelJson ignores trailing brackets, leading braces in prose, fences, and think blocks', () => {
+    expect(parseModelJson('{"schemaVersion":1,"issues":[]} 注：[1]')).toEqual({
+      schemaVersion: 1,
+      issues: [],
+    });
+    expect(parseModelJson('按 {schemaVersion, issues} 格式：\n{"schemaVersion":1,"issues":[]}')).toEqual({
+      schemaVersion: 1,
+      issues: [],
+    });
+    expect(
+      parseModelJson(
+        '```text\nexample\n```\n说明\n```json\n{"schemaVersion":1,"issues":[{"ruleId":"typo-correction","originalText":"a","suggestedText":"b","explanation":"c"}]}\n```\n注：[1]',
+      ),
+    ).toEqual({
+      schemaVersion: 1,
+      issues: [{ ruleId: 'typo-correction', originalText: 'a', suggestedText: 'b', explanation: 'c' }],
+    });
+    expect(parseModelJson('<think>思考 {草稿}</think>\n{"schemaVersion":1,"issues":[]}')).toEqual({
+      schemaVersion: 1,
+      issues: [],
+    });
+    expect(
+      parseModelJson(
+        '说明如下：\n{"schemaVersion":1,"issues":[{"ruleId":"punctuation-standard","originalText":"各部(室)","suggestedText":"各部（室）","explanation":"应使用全角括号"("和")，去除行首空格。"}]}\n注：[1]',
+      ),
+    ).toEqual({
+      schemaVersion: 1,
+      issues: [
+        {
+          ruleId: 'punctuation-standard',
+          originalText: '各部(室)',
+          suggestedText: '各部（室）',
+          explanation: '应使用全角括号"("和")，去除行首空格。',
+        },
+      ],
+    });
+  });
+
+  it('contentNotJsonDetail emits only length and structural shape without leaking text', () => {
+    const cases: Array<[string, string]> = [
+      ['仅说明未输出结构化内容', 'prose'],
+      ['{"schemaVersion":1,"issues":[},不是合法JSON', 'json-syntax'],
+      ['{"schemaVersion":1,"issues":[{"ruleId":"typo"', 'json-unclosed'],
+      ['{"schemaVersion":1,"meta":{"ok":true},"tail":"未闭合', 'json-unclosed'],
+      ['```json\n{"schemaVersion":1,"issues":[', 'fence-broken'],
+      ['```\n纯文本说明\n```', 'fence-prose'],
+      ['<think>只输出了思考过程', 'think-unclosed'],
+    ];
+    for (const [sample, shape] of cases) {
+      const detail = contentNotJsonDetail(sample);
+      expect(detail).toBe(`content-not-json; chars=${String(sample.length)}; shape=${shape}`);
+      expect(detail).not.toContain(sample);
+    }
+  });
+
   it('redacts the exact active credential from any upstream detail', () => {
     const detail = sanitizeUpstreamDetail(
       401,
@@ -419,5 +475,53 @@ describe('bounded streaming answer assembly', () => {
     expect(assembly.malformed).toBe(true);
     expect(assembly.content).toBe('');
     expect(completionsAssemblyBody(assembly)).toBeUndefined();
+  });
+
+  it('W12: applies the same abnormal-finish latching and post-finish rejection in whole-body SSE extraction', () => {
+    const valid = '{"schemaVersion":1,"issues":[]}';
+    const adapter = API_ADAPTERS['openai-completions'];
+
+    const lengthThenStop = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: valid }, finish_reason: 'length' }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+    ].join('\n');
+    expect(adapter.extractReview(lengthThenStop)).toEqual({ ok: false, detail: 'length-cap' });
+    expect(adapter.extractChat(lengthThenStop)).toBeUndefined();
+
+    const filterThenStop = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: valid }, finish_reason: 'content_filter' }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+    ].join('\n');
+    expect(adapter.extractReview(filterThenStop)).toEqual({ ok: false, detail: 'completion-incomplete' });
+    expect(adapter.extractChat(filterThenStop)).toBeUndefined();
+
+    const trailingUsageOk = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: valid }, finish_reason: 'stop' }] })}`,
+      `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 8, completion_tokens: 4 } })}`,
+      'data: [DONE]',
+    ].join('\n');
+    expect(adapter.extractReview(trailingUsageOk)).toEqual({ ok: true, value: { schemaVersion: 1, issues: [] } });
+    expect(adapter.extractChat(trailingUsageOk)).toEqual({ text: valid });
+
+    const duplicateEnd = trailingUsageOk + '\ndata: [DONE]';
+    expect(adapter.extractReview(duplicateEnd).ok).toBe(false);
+    expect(adapter.extractChat(duplicateEnd)).toBeUndefined();
+
+    const extraAfterFinish = [
+      `data: ${JSON.stringify({ choices: [{ delta: { content: valid }, finish_reason: 'stop' }] })}`,
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'tail' } }] })}`,
+      'data: [DONE]',
+    ].join('\n');
+    expect(adapter.extractReview(extraAfterFinish).ok).toBe(false);
+    expect(adapter.extractChat(extraAfterFinish)).toBeUndefined();
+
+    const codexDupCompleted = [
+      `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: valid }] }] } })}`,
+      '',
+      `data: ${JSON.stringify({ type: 'response.completed', response: { status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: valid }] }] } })}`,
+    ].join('\n');
+    expect(API_ADAPTERS['openai-codex-responses'].extractReview(codexDupCompleted).ok).toBe(false);
   });
 });

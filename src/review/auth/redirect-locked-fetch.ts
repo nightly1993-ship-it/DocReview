@@ -65,6 +65,8 @@ export type RedirectLockedFetch = (
     headers: Record<string, string>;
     body?: string;
     redirect: 'error';
+    cache?: 'no-store';
+    credentials?: 'omit';
     signal: AbortSignal;
   },
 ) => Promise<{
@@ -88,39 +90,97 @@ function readDeclaredContentLength(response: {
   }
 }
 
+interface PendingSseLine {
+  chunks: string[];
+  length: number;
+}
+
+function dispatchSseLine(
+  line: string,
+  onSseData: (data: string) => void,
+): void {
+  const end =
+    line.length > 0 && line.charCodeAt(line.length - 1) === 13
+      ? line.length - 1
+      : line.length;
+  if (end >= 5 && line.startsWith('data:')) {
+    onSseData(line.slice(5, end).trim());
+  }
+}
+
 /**
  * Streams the body through a byte cap. Overflow cancels the reader and throws
  * `body-too-large` without ever concatenating the whole payload. Without a
  * stream the read fails closed; Content-Length is only an early rejection
  * hint and never unlocks the unbounded `text()` path.
+ *
+ * F03: scans only newly arrived chunks for `\n`, buffers partial lines as chunk
+ * slices with incremental length tracking, and joins once at line end or EOF.
  */
 function emitSseDataLines(
-  pending: { text: string },
+  pending: PendingSseLine,
   chunk: string,
   ended: boolean,
   onSseData: (data: string) => void,
 ): void {
-  pending.text += chunk;
+  let start = 0;
   for (;;) {
-    const newline = pending.text.indexOf('\n');
-    if ((newline === -1 ? pending.text.length : newline) > MAX_SSE_LINE_CHARS) {
-      throw new BodyTooLargeError('sse-line', newline === -1 ? pending.text.length : newline, MAX_SSE_LINE_CHARS);
+    const newline = chunk.indexOf('\n', start);
+    if (newline === -1) {
+      const remLen = chunk.length - start;
+      if (remLen > 0) {
+        const nextLen = pending.length + remLen;
+        if (nextLen > MAX_SSE_LINE_CHARS) {
+          pending.chunks.length = 0;
+          pending.length = 0;
+          throw new BodyTooLargeError('sse-line', nextLen, MAX_SSE_LINE_CHARS);
+        }
+        pending.chunks.push(start === 0 ? chunk : chunk.slice(start));
+        pending.length = nextLen;
+      }
+      break;
     }
-    if (newline === -1) break;
-    const line = pending.text.slice(0, newline).replace(/\r$/u, '');
-    pending.text = pending.text.slice(newline + 1);
-    if (line.startsWith('data:')) {
-      onSseData(line.slice(5).trim());
+    const pieceLen = newline - start;
+    const lineLen = pending.length + pieceLen;
+    if (lineLen > MAX_SSE_LINE_CHARS) {
+      pending.chunks.length = 0;
+      pending.length = 0;
+      throw new BodyTooLargeError('sse-line', lineLen, MAX_SSE_LINE_CHARS);
     }
+    if (pending.chunks.length === 0) {
+      const end =
+        newline > start && chunk.charCodeAt(newline - 1) === 13
+          ? newline - 1
+          : newline;
+      if (end - start >= 5 && chunk.startsWith('data:', start)) {
+        onSseData(chunk.slice(start + 5, end).trim());
+      }
+    } else {
+      if (pieceLen > 0) {
+        pending.chunks.push(chunk.slice(start, newline));
+      }
+      const fullLine = pending.chunks.join('');
+      pending.chunks.length = 0;
+      pending.length = 0;
+      dispatchSseLine(fullLine, onSseData);
+    }
+    start = newline + 1;
   }
-  if (ended && pending.text.startsWith('data:')) {
-    onSseData(pending.text.slice(5).trim());
-    pending.text = '';
+
+  if (ended && pending.chunks.length > 0) {
+    const fullLine =
+      pending.chunks.length === 1
+        ? pending.chunks[0]!
+        : pending.chunks.join('');
+    pending.chunks.length = 0;
+    pending.length = 0;
+    dispatchSseLine(fullLine, onSseData);
   }
 }
 
 async function readBodyCapped(
   response: {
+    status?: number;
     text(): Promise<string>;
     body: ReadableStream<Uint8Array> | null;
     headers: { get(name: string): string | null };
@@ -129,13 +189,27 @@ async function readBodyCapped(
   onChunk?: () => void,
   bodyLimit: number = MAX_REDIRECT_LOCKED_BODY_BYTES,
 ): Promise<string> {
+  // Some OpenAI-compatible proxies ignore `stream: true` and return plain JSON.
+  // Keep the full bounded JSON body instead of clipping it to the 8 KiB SSE cap.
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
+  const plainJsonResponse =
+    onSseData !== undefined &&
+    response.status === 200 &&
+    contentType.includes('application/json') &&
+    !contentType.includes('text/event-stream');
+  const effectiveOnSseData = plainJsonResponse ? undefined : onSseData;
   const receiveCap =
-    onSseData === undefined
+    effectiveOnSseData === undefined
       ? bodyLimit
       : MAX_REDIRECT_LOCKED_STREAM_BYTES;
   const declared = readDeclaredContentLength(response);
   if (declared !== undefined && declared > receiveCap) {
-    throw new BodyTooLargeError(onSseData === undefined ? 'body' : 'stream', declared, receiveCap);
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Ignore already-closed or locked streams.
+    }
+    throw new BodyTooLargeError(effectiveOnSseData === undefined ? 'body' : 'stream', declared, receiveCap);
   }
   const stream = response.body;
   if (stream === null || typeof stream.getReader !== 'function') {
@@ -146,18 +220,18 @@ async function readBodyCapped(
   const decoder = new TextDecoder();
   let received = 0;
   let bodyText = '';
-  const pending = { text: '' };
-  const storeAll = onSseData === undefined;
+  const pending: PendingSseLine = { chunks: [], length: 0 };
+  const storeAll = effectiveOnSseData === undefined;
   try {
     for (;;) {
       const { done, value } = await reader.read().catch(() => {
         throw new ResponseReadError('interrupted', received);
       });
       if (done) break;
-      onChunk?.();
+      if (response.status === 200) onChunk?.();
       received += value.byteLength;
       if (received > receiveCap) {
-        throw new BodyTooLargeError(onSseData === undefined ? 'body' : 'stream', received, receiveCap);
+        throw new BodyTooLargeError(effectiveOnSseData === undefined ? 'body' : 'stream', received, receiveCap);
       }
       const piece = decoder.decode(value, { stream: true });
       if (storeAll) {
@@ -165,8 +239,8 @@ async function readBodyCapped(
       } else if (bodyText.length < MAX_REDIRECT_LOCKED_STORED_SSE_BYTES) {
         bodyText = (bodyText + piece).slice(0, MAX_REDIRECT_LOCKED_STORED_SSE_BYTES);
       }
-      if (onSseData !== undefined) {
-        emitSseDataLines(pending, piece, false, onSseData);
+      if (effectiveOnSseData !== undefined && response.status === 200) {
+        emitSseDataLines(pending, piece, false, effectiveOnSseData);
       }
     }
     const tail = decoder.decode();
@@ -175,11 +249,13 @@ async function readBodyCapped(
     } else if (tail.length > 0 && bodyText.length < MAX_REDIRECT_LOCKED_STORED_SSE_BYTES) {
       bodyText = (bodyText + tail).slice(0, MAX_REDIRECT_LOCKED_STORED_SSE_BYTES);
     }
-    if (onSseData !== undefined) {
-      emitSseDataLines(pending, tail, true, onSseData);
+    if (effectiveOnSseData !== undefined && response.status === 200) {
+      emitSseDataLines(pending, tail, true, effectiveOnSseData);
     }
     return bodyText;
   } catch (error) {
+    pending.chunks.length = 0;
+    pending.length = 0;
     try {
       await reader.cancel();
     } catch {
@@ -253,6 +329,9 @@ async function lockedFetch(
       headers: { ...input.headers },
       ...(input.body !== undefined ? { body: input.body } : {}),
       redirect: 'error',
+      // Never send or store cookies (ADR-001); auth rides only in our headers (audit A-16).
+      credentials: 'omit',
+      ...(input.method === 'GET' ? { cache: 'no-store' as const } : {}),
       signal: controller.signal,
     });
     const bodyText = await readBodyCapped(response, input.onSseData, idleArm, input.method === 'GET' ? MAX_MODEL_LIST_BODY_BYTES : MAX_REDIRECT_LOCKED_BODY_BYTES);

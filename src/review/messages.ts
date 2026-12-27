@@ -9,23 +9,27 @@ import type { ChatWireMessage } from './core/chat';
 import type { ReviewNumbering } from './core/numbering-context';
 import {
   MAX_ASSISTANT_CHARS,
-  MAX_CHAT_HISTORY_TURNS,
   MAX_CHAT_MESSAGE_CHARS,
+  MAX_CHAT_WIRE_MESSAGES,
 } from './core/chat';
 import type { ProfileId, RequestId } from '../domain/review';
 import { buildGatewayReviewRequest, type GatewayReviewRequest } from './gateway/gateway-contract';
 import { MAX_TEXT_LENGTH } from '../wps/read-protocol';
 import { APPROVED_LOCALE, APPROVED_PROFILE } from './gateway/gateway-limits';
-import type { ValidatedGatewayResponse } from './gateway/gateway-schema';
+import { validateGatewayResponse, type ValidatedGatewayResponse } from './gateway/gateway-schema';
 import type { BoundaryReason, OneShotWriteOutcome, WriteMismatchStage } from '../wps/one-shot-write';
 import type { OneShotRevealOutcome } from '../wps/one-shot-reveal';
-import type { LayoutReadErrorCode } from '../wps/one-shot-layout-read';
+import type { OneShotNumberingConvertArgs } from '../wps/one-shot-numbering-convert';
 import {
-  LIST_LABEL_MAX_CHARS,
-  LIST_LABEL_SAMPLE_CAP,
-  LIST_LABEL_SCAN_CAP,
-} from '../wps/one-shot-list-labels-read';
+  parseNumberingConvertResponse,
+  parseNumberingReadResponse,
+  type NumberingConvertOutcome,
+  type NumberingReadOutcome,
+} from './numbering-messages';
+import type { LayoutReadErrorCode } from '../wps/one-shot-layout-read';
 import type {
+  LayoutApplyFailStage,
+  LayoutApplyOutcome,
   OneShotLayoutApplyCounts,
   OneShotLayoutApplyErrorCode,
   OneShotLayoutApplyPerformance,
@@ -37,6 +41,7 @@ import type {
 } from '../layout/report';
 import { LAYOUT_PARAGRAPH_SAFETY_CAP } from '../layout/values';
 import { isWpsTarget } from '../wps/wps-target';
+import { MAX_REVIEW_THINKING_CHARS } from './provider/thinking';
 import type { WriteErrorCode } from './core/write-transaction';
 import {
   MAX_DISCOVERED_MODELS,
@@ -76,6 +81,8 @@ export interface WriteRequestMessage {
     rawEnd: number;
     originalText: string;
     suggestedText: string;
+    /** The edit adds a paragraph-start number: MAIN must confirm live that the paragraph has no automatic number. */
+    numberingGuard?: true;
   };
   /** Identity of the editor document the write was prepared on (wps-target.ts). */
   target: string;
@@ -96,21 +103,13 @@ export type BackgroundRequestMessage =
     }
   | { type: 'docreview-layout-read' }
   | { type: 'docreview-layout-live-read' }
-  | { type: 'docreview-list-labels-read' }
   | { type: 'docreview-wps-target' }
-  | {
-      type: 'docreview-layout-apply';
-      tablePrefixes?: readonly string[];
-      // 仅当已保存 docx 成功完整解析且前缀未截断时由 Content Script 发 true；
-      // 缺省/非 true 均按无证据处理，旧请求不带该字段仍然合法。
-      tableScanComplete?: boolean;
-      // 需清零段距的样式名（内容脚本从已保存 docx 检出，≤8 个、每个
-      // ≤24 字符、无 CR/LF）。缺省不写样式。
-      styleSpacingNames?: readonly string[];
-      // Writes, restores, locates and applies are always bound to a document.
-      target: string;
-    }
+  // Writes, restores, locates and applies are always bound to a document.
+  | { type: 'docreview-layout-apply'; target: string }
   | WriteRequestMessage
+  // Both bound to the editor document the session read, like writes.
+  | { type: 'docreview-numbering-read'; text: string; target: string }
+  | { type: 'docreview-numbering-convert'; request: OneShotNumberingConvertArgs; target: string }
   | {
       type: 'docreview-reveal';
       request: {
@@ -128,18 +127,12 @@ export type BackgroundResponse =
   | { ok: true; value: ValidatedGatewayResponse; requestedModel?: string; servedModel?: string }
   | { ok: true; text: string; requestedModel?: string; servedModel?: string }
   | { ok: true; outcome: OneShotWriteOutcome }
+  | { ok: true; numberingRead: NumberingReadOutcome }
+  | { ok: true; numberingConvert: NumberingConvertOutcome }
   | { ok: true; reveal: OneShotRevealOutcome }
   | { ok: true; target: string }
-  | { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean }
+  | { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean; credentialGeneration?: number }
   | { ok: true; layout: LayoutReport }
-  | {
-      ok: true;
-      listLabels: {
-        scanned: number;
-        labeled: number;
-        samples: readonly string[];
-      };
-    }
   | {
       ok: true;
       applied: number;
@@ -169,7 +162,9 @@ export type BackgroundResponse =
 const REQUEST_KEYS: readonly string[] = ['requestId', 'text', 'profile', 'locale', 'numbering'];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value) as unknown;
+  return proto === Object.prototype || proto === null;
 }
 
 /**
@@ -357,11 +352,13 @@ export function parseDeviceAuthResponse(
  */
 export function parseListModelsResponse(
   value: unknown,
-): { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean } | null {
+): { ok: true; models: readonly DiscoveredModel[]; pageCount?: number; truncated?: boolean; credentialGeneration?: number } | null {
   if (!isPlainObject(value)) return null;
   const record = value;
   if (record.ok !== true) return null;
-  if (!hasOnlyOwnDataKeys(record, ['ok', 'models', 'pageCount', 'truncated'])) return null;
+  if (!hasOnlyOwnDataKeys(record, ['ok', 'models', 'pageCount', 'truncated', 'credentialGeneration'])) return null;
+  const generation = record.credentialGeneration;
+  if (generation !== undefined && (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 0)) return null;
   if (record.pageCount !== undefined && (typeof record.pageCount !== 'number' || !Number.isInteger(record.pageCount) || record.pageCount < 1 || record.pageCount > 4)) return null;
   if (record.truncated !== undefined && typeof record.truncated !== 'boolean') return null;
   const models = record.models;
@@ -396,7 +393,9 @@ export function parseListModelsResponse(
     }
     out.push({ id: id.trim(), label: label.trim() });
   }
-  return { ok: true, models: out, ...(record.pageCount === undefined ? {} : { pageCount: record.pageCount as number }), ...(record.truncated === undefined ? {} : { truncated: record.truncated as boolean }) };
+  return { ok: true, models: out,
+    ...(generation === undefined ? {} : { credentialGeneration: generation }),
+    ...(record.pageCount === undefined ? {} : { pageCount: record.pageCount as number }), ...(record.truncated === undefined ? {} : { truncated: record.truncated as boolean }) };
 }
 
 const LAYOUT_FINDING_KEYS: readonly string[] = [
@@ -413,29 +412,15 @@ const LAYOUT_REPORT_KEYS: readonly string[] = [
   'templateVersion',
   'unit',
   'items',
-  'source',
-  'truncated',
 ];
 const LAYOUT_STATUSES = new Set(['match', 'mismatch', 'unchecked']);
+// 2.1.60: findings come only from the current editor; saved-file reasons are gone.
 const LAYOUT_REASONS = new Set([
   'not-probed',
   'unit-unknown',
   'api-unsupported',
   'not-number',
-  'fileid-not-found',
-  'not-docx',
-  'timeout',
-  'too-large',
-  'network',
-  'archive-invalid',
-  'unsupported-compression',
-  'decompression-failed',
-  'document-missing',
-  'xml-too-large',
-  'xml-invalid',
-  'truncated',
 ]);
-const LAYOUT_SOURCE = 'saved-docx';
 const PAGE_UNITS = new Set(['mm', 'pt', 'twips', 'px', 'unknown']);
 
 function isBoundedText(value: unknown, max: number): value is string {
@@ -472,15 +457,11 @@ export function parseLayoutFinding(value: unknown): LayoutFinding | null {
   }
   if (observed !== null && !isBoundedText(observed, 128)) return null;
   if (typeof status !== 'string' || !LAYOUT_STATUSES.has(status)) return null;
-  if (
-    reason !== undefined &&
-    (typeof reason !== 'string' ||
-      (!LAYOUT_REASONS.has(reason) && !/^http-\d{3}$/u.test(reason)))
-  ) {
+  if (reason !== undefined && (typeof reason !== 'string' || !LAYOUT_REASONS.has(reason))) {
     return null;
   }
   const source = record.source;
-  if (source !== undefined && source !== LAYOUT_SOURCE && source !== 'live-editor') return null;
+  if (source !== undefined && source !== 'live-editor') return null;
   if (source === 'live-editor' && !id.startsWith('live-')) return null;
   let details: LayoutFinding['details'];
   if (record.details !== undefined) {
@@ -528,14 +509,10 @@ export function parseLayoutReportResponse(value: unknown): LayoutReport | null {
   const templateVersion = report.templateVersion;
   const unit = report.unit;
   const items = report.items;
-  const source = report.source;
-  const truncated = report.truncated;
   if (
     !isBoundedText(templateVersion, 64) ||
     typeof unit !== 'string' ||
     !PAGE_UNITS.has(unit) ||
-    (source !== undefined && source !== LAYOUT_SOURCE) ||
-    (truncated !== undefined && truncated !== true) ||
     !Array.isArray(items) ||
     items.length === 0 ||
     items.length > 64
@@ -552,55 +529,6 @@ export function parseLayoutReportResponse(value: unknown): LayoutReport | null {
     templateVersion,
     unit: unit as LayoutReport['unit'],
     items: parsed,
-    ...(source === undefined ? {} : { source: 'saved-docx' }),
-    ...(truncated === undefined ? {} : { truncated: true }),
-  };
-}
-
-export interface ListLabelsProbe {
-  scanned: number;
-  labeled: number;
-  samples: readonly string[];
-}
-
-function isSafeCount(value: unknown, max: number): value is number {
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= max
-  );
-}
-
-/** Strict `{ ok:true, listLabels }` envelope for the auto-number probe. */
-export function parseListLabelsResponse(value: unknown): ListLabelsProbe | null {
-  if (!isPlainObject(value)) return null;
-  const record = value;
-  if (record.ok !== true) return null;
-  if (!hasOnlyOwnDataKeys(record, ['ok', 'listLabels'])) return null;
-  const labels = record.listLabels;
-  if (!isPlainObject(labels)) return null;
-  if (!hasOnlyOwnDataKeys(labels, ['scanned', 'labeled', 'samples'])) return null;
-  if (
-    !isSafeCount(labels.scanned, LIST_LABEL_SCAN_CAP) ||
-    !isSafeCount(labels.labeled, LIST_LABEL_SCAN_CAP) ||
-    !Array.isArray(labels.samples) ||
-    labels.samples.length > LIST_LABEL_SAMPLE_CAP ||
-    labels.samples.length > labels.labeled
-  ) {
-    return null;
-  }
-  const samples: string[] = [];
-  for (const sample of labels.samples) {
-    if (typeof sample !== 'string') return null;
-    if (sample.length === 0 || sample.length > LIST_LABEL_MAX_CHARS) return null;
-    if (/[\r\n]/u.test(sample)) return null;
-    samples.push(sample);
-  }
-  return {
-    scanned: labels.scanned,
-    labeled: labels.labeled,
-    samples,
   };
 }
 
@@ -1024,9 +952,39 @@ export function parseLayoutApplyResponse(
   };
 }
 
-export const MAX_REVIEW_THINKING_CHARS = 8000;
-/** Transported/rendered preview is only the live tail of the thinking text. */
-export const REVIEW_THINKING_PREVIEW_CHARS = 2000;
+/** Where an unconfirmed apply stopped (executeOneShotLayoutApply's stage names). */
+export const LAYOUT_APPLY_FAIL_STAGES: readonly LayoutApplyFailStage[] = ['margins', 'title-blanks',
+  'signature-spacing', 'signature-whitespace', 'attachment', 'width', 'paragraph', 'leading-spaces', 'recipient-blank', 'group-write',
+  'finish', 'numbered-line', 'table-fit'];
+const LAYOUT_APPLY_MAIN_ERRORS: readonly OneShotLayoutApplyErrorCode[] = ['no-wps-api', 'api-unsupported', 'apply-failed', 'unknown'];
+const LAYOUT_READ_MAIN_ERRORS: readonly string[] = ['no-wps-api', 'api-unsupported', 'unknown'];
+
+/**
+ * Audit A-08: the MAIN apply result as the Background may forward it. A
+ * success must pass the strict envelope parser; a failure carries only a MAIN
+ * error code, and apply-failed only its `stage@index:s|e` stop point.
+ * Anything else is null, which the Background reports as inject-failed (lock).
+ */
+export function parseLayoutApplyOutcome(value: unknown): LayoutApplyOutcome | null {
+  if (!isPlainObject(value)) return null;
+  if (value.ok === true) return parseLayoutApplyResponse(value);
+  if (value.ok !== false) return null;
+  const errorCode = LAYOUT_APPLY_MAIN_ERRORS.find((code) => code === value.errorCode);
+  if (errorCode === undefined) return null;
+  if (errorCode !== 'apply-failed') return hasOnlyOwnDataKeys(value, ['ok', 'errorCode']) ? { ok: false, errorCode } : null;
+  if (!hasOnlyOwnDataKeys(value, ['ok', 'errorCode', 'stage']) || typeof value.stage !== 'string') return null;
+  const stage = /^([a-z-]{1,32})@\d{1,5}:[se]$/u.exec(value.stage)?.[1];
+  return LAYOUT_APPLY_FAIL_STAGES.some((known) => known === stage) ? { ok: false, errorCode, stage: value.stage } : null;
+}
+
+/** Audit A-08: a MAIN page-values read is forwarded only as values or a known MAIN error code. */
+export function isLayoutReadMainOutcome(value: unknown): value is { ok: true; values: Record<string, unknown> }
+  | { ok: false; errorCode: 'no-wps-api' | 'api-unsupported' | 'unknown' } {
+  if (!isPlainObject(value)) return false;
+  if (value.ok === true) return isPlainObject(value.values);
+  return value.ok === false && typeof value.errorCode === 'string' && LAYOUT_READ_MAIN_ERRORS.includes(value.errorCode)
+    && hasOnlyOwnDataKeys(value, ['ok', 'errorCode']);
+}
 
 export interface ReviewThinkingProgress {
   type: 'docreview-review-thinking';
@@ -1206,14 +1164,13 @@ export function parseChatResponse(
  */
 export function parseReviewResponse(
   value: unknown,
-): { ok: true; value: Record<string, unknown>; requestedModel?: string; servedModel?: string } | null {
-  if (!isPlainObject(value)) return null;
-  const record = value;
-  if (record.ok !== true) return null;
-  if (!hasOnlyOwnDataKeys(record, ['ok', 'value', 'requestedModel', 'servedModel'])) return null;
-  if (!isPlainObject(record.value)) return null;
-  const models = parseModelPair(record);
-  return models === null ? null : { ok: true, value: record.value, ...models };
+): { ok: true; value: ValidatedGatewayResponse; requestedModel?: string; servedModel?: string } | null {
+  if (!isPlainObject(value) || !hasOnlyOwnDataKeys(value, ['ok', 'value', 'requestedModel', 'servedModel'])
+    || value.ok !== true) return null;
+  const validated = validateGatewayResponse(value.value);
+  if (!validated.ok) return null;
+  const models = parseModelPair(value);
+  return models === null ? null : { ok: true, value: validated.value, ...models };
 }
 
 /** Optional per-request model ids; a malformed one rejects the whole response. */
@@ -1249,9 +1206,16 @@ const WRITE_OUTCOME_ERROR_CODES = [
   'target-changed',
 ] as const;
 
+const BACKGROUND_ONLY_OUTCOME_CODES = new Set([
+  'target-changed',
+  'target-ambiguous',
+  'inject-failed',
+]);
+
 /** Strict parser for the untrusted result returned by injected MAIN code. */
 export function parseOneShotWriteOutcome(
   value: unknown,
+  options?: { fromMain?: boolean },
 ): OneShotWriteOutcome | null {
   if (!isPlainObject(value)) return null;
   if (!hasOnlyOwnDataKeys(value, ['ok', 'textAfter', 'errorCode', 'restoreRange', 'stage', 'reason'])) return null;
@@ -1294,7 +1258,8 @@ export function parseOneShotWriteOutcome(
     typeof value.errorCode !== 'string' ||
     !WRITE_OUTCOME_ERROR_CODES.includes(
       value.errorCode as (typeof WRITE_OUTCOME_ERROR_CODES)[number],
-    )
+    ) ||
+    (options?.fromMain === true && BACKGROUND_ONLY_OUTCOME_CODES.has(value.errorCode))
   ) {
     return null;
   }
@@ -1328,6 +1293,7 @@ const REVEAL_OUTCOME_ERROR_CODES = [
 
 export function parseOneShotRevealOutcome(
   value: unknown,
+  options?: { fromMain?: boolean },
 ): OneShotRevealOutcome | null {
   if (!isPlainObject(value) || !hasOnlyOwnDataKeys(value, [
     'ok', 'errorCode', 'stage', 'contentLength', 'rangeLength', 'divergenceIndex',
@@ -1353,7 +1319,8 @@ export function parseOneShotRevealOutcome(
     typeof value.errorCode !== 'string' ||
     !REVEAL_OUTCOME_ERROR_CODES.includes(
       value.errorCode as (typeof REVEAL_OUTCOME_ERROR_CODES)[number],
-    )
+    ) ||
+    (options?.fromMain === true && BACKGROUND_ONLY_OUTCOME_CODES.has(value.errorCode))
   ) {
     return null;
   }
@@ -1397,7 +1364,8 @@ export function parseRevealOutcomeResponse(
  * CR/LF-free, and no extra key (credential/device/...) can ride along.
  */
 export function isBackgroundResponse(value: unknown): value is BackgroundResponse {
-  if (!isPlainObject(value)) return false;
+  if (!isPlainObject(value) || !Reflect.ownKeys(value).every(key =>
+    typeof key === 'string' && Object.hasOwn(Object.getOwnPropertyDescriptor(value, key)!, 'value'))) return false;
   const record = value;
   if (record.ok !== true && record.ok !== false) return false;
   if ('modelRequestActive' in record) {
@@ -1418,9 +1386,8 @@ export function isBackgroundResponse(value: unknown): value is BackgroundRespons
   if (record.ok === true && isPlainObject(record.layout)) {
     return parseLayoutReportResponse(record) !== null;
   }
-  if (record.ok === true && isPlainObject(record.listLabels)) {
-    return parseListLabelsResponse(record) !== null;
-  }
+  // The retired auto-number probe envelope is never a valid response.
+  if ('listLabels' in record) return false;
   // A models-bearing response must pass the strict list parser even when it
   // also carries hasKey/text/value/outcome; otherwise those looser branches
   // would accept a smuggled extra field.
@@ -1431,6 +1398,13 @@ export function isBackgroundResponse(value: unknown): value is BackgroundRespons
   // write outcome or a layout report.
   if (record.ok === true && record.applied !== undefined) {
     return parseLayoutApplyResponse(record) !== null;
+  }
+  // Numbering envelopes are exact, so neither passes as a write outcome.
+  if (record.ok === true && Object.hasOwn(record, 'numberingRead')) {
+    return parseNumberingReadResponse(record) !== null;
+  }
+  if (record.ok === true && Object.hasOwn(record, 'numberingConvert')) {
+    return parseNumberingConvertResponse(record) !== null;
   }
   // Read-only jump envelope: exact { ok:true, reveal } only.
   if (record.ok === true && record.reveal !== undefined) {
@@ -1462,12 +1436,14 @@ const WRITE_REQUEST_KEYS: readonly string[] = [
   'rawEnd',
   'originalText',
   'suggestedText',
+  'numberingGuard',
 ];
 const TRANSACTION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
 /**
- * Strictly validates an incoming `docreview-write` request. Only the exact
- * six own data keys are accepted; the range must be a non-empty integer
+ * Strictly validates an incoming `docreview-write` request. Only the six own
+ * data keys, plus an optional `numberingGuard: true` on a write, are
+ * accepted; the range must be a non-empty integer
  * range within the local text cap, and both texts must be plain non-CR
  * strings within the schema caps. Anything else fails closed.
  */
@@ -1487,6 +1463,10 @@ export function parseWriteRequest(input: unknown):
   }
   const { transactionId, phase, rawStart, rawEnd, originalText, suggestedText } = record;
   if (typeof transactionId !== 'string' || !TRANSACTION_ID_PATTERN.test(transactionId)) {
+    return { ok: false };
+  }
+  // Only `true`, and only on a write: a restore never adds a number.
+  if (Object.hasOwn(record, 'numberingGuard') && (record.numberingGuard !== true || phase !== 'write')) {
     return { ok: false };
   }
   if (phase !== 'write' && phase !== 'restore') return { ok: false };
@@ -1519,6 +1499,7 @@ export function parseWriteRequest(input: unknown):
       rawEnd,
       originalText,
       suggestedText,
+      ...(record.numberingGuard === true ? { numberingGuard: true as const } : {}),
     },
   };
 }
@@ -1578,16 +1559,16 @@ export function parseRevealRequest(input: unknown):
 export function parseChatRequest(
   input: unknown,
 ): { ok: true; messages: readonly ChatWireMessage[] } | { ok: false } {
-  if (!Array.isArray(input) || input.length === 0 || input.length > MAX_CHAT_HISTORY_TURNS + 4) {
+  if (!Array.isArray(input) || input.length === 0 || input.length > MAX_CHAT_WIRE_MESSAGES) {
     return { ok: false };
   }
+  if (Object.getPrototypeOf(input) !== Array.prototype || Reflect.ownKeys(input).length !== input.length + 1) return { ok: false };
   const messages: ChatWireMessage[] = [];
-  for (const item of input) {
-    if (!isPlainObject(item)) return { ok: false };
-    const keys = Reflect.ownKeys(item);
-    if (keys.length !== 2 || !keys.includes('role') || !keys.includes('content')) {
-      return { ok: false };
-    }
+  for (let i = 0; i < input.length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(input, i);
+    if (!descriptor || !Object.hasOwn(descriptor, 'value')) return { ok: false };
+    const item: unknown = descriptor.value;
+    if (!isPlainObject(item) || !hasExactOwnDataKeys(item, ['role', 'content'])) return { ok: false };
     const role = item.role;
     const content = item.content;
     if (

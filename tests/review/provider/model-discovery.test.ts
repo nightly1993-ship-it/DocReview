@@ -226,26 +226,32 @@ describe('runModelsDiscovery (permission re-checked redirect-locked GET)', () =>
   const xaiParse = (bodyText: string) => parseXaiModelsResponse(bodyText, catalog);
 
   it('fetches with the exact headers and returns bounded models', async () => {
-    const getJson = vi.fn(async () => ({
-      status: 200,
-      bodyText: JSON.stringify({ data: [{ id: 'grok-4.5' }] }),
-    }));
-    const result = await runModelsDiscovery({
-      url: XAI_MODELS_URL,
-      headers: { Authorization: 'Bearer secret' },
-      parse: xaiParse,
-      hasOriginPermission: async () => true,
-      getJson,
-    });
-    expect(result).toEqual({
-      ok: true,
-      models: [{ id: 'grok-4.5', label: 'Grok 4.5' }],
-    });
-    expect(getJson).toHaveBeenCalledWith({
-      url: XAI_MODELS_URL,
-      headers: { Authorization: 'Bearer secret' },
-      timeoutMs: 30_000,
-    });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-11-05T00:00:00Z'));
+      const getJson = vi.fn(async () => ({
+        status: 200,
+        bodyText: JSON.stringify({ data: [{ id: 'grok-4.5' }] }),
+      }));
+      const result = await runModelsDiscovery({
+        url: XAI_MODELS_URL,
+        headers: { Authorization: 'Bearer secret' },
+        parse: xaiParse,
+        hasOriginPermission: async () => true,
+        getJson,
+      });
+      expect(result).toEqual({
+        ok: true,
+        models: [{ id: 'grok-4.5', label: 'Grok 4.5' }],
+      });
+      expect(getJson).toHaveBeenCalledWith({
+        url: XAI_MODELS_URL,
+        headers: { Authorization: 'Bearer secret' },
+        timeoutMs: 30_000,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fails closed on missing permission, transport failure, non-200, and invalid payloads', async () => {

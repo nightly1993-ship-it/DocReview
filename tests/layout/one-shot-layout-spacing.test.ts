@@ -127,6 +127,10 @@ function createSpacingHost(options: SpacingHostOptions): SpacingHost {
     Object.defineProperty(range, 'Text', { get: () => member.text, enumerable: true });
     Object.defineProperty(range, 'Start', { get: () => member.start, enumerable: true });
     Object.defineProperty(range, 'End', { get: () => member.end, enumerable: true });
+    // This synthetic editor has no tables and says so (wdWithInTable = false).
+    Object.defineProperty(range, 'Information', {
+      value: (param: { Type?: unknown }) => (param?.Type === 12 ? false : undefined), enumerable: true,
+    });
     Object.defineProperty(range, 'Font', { get: () => member.font, enumerable: true });
     const live = spacingLayer(member, (property, value) => {
       member.pf[property] = value;
@@ -354,17 +358,12 @@ interface ApplySuccess {
 
 async function runApply(
   host: SpacingHost,
-  styleSpacingNames?: readonly string[],
 ): Promise<ApplySuccess | { ok: false; errorCode: string }> {
   const runtime = globalThis as { WPSOpenApi?: unknown };
   const previous = runtime.WPSOpenApi;
   runtime.WPSOpenApi = host.api;
   try {
-    return (await executeOneShotLayoutApply(
-      [],
-      true,
-      styleSpacingNames,
-    )) as ApplySuccess | {
+    return (await executeOneShotLayoutApply()) as ApplySuccess | {
       ok: false;
       errorCode: string;
     };
@@ -464,7 +463,7 @@ describe('单段路径段距补写（二级标题段距归零修复）', () => {
         ? { paragraphStyle: { name: '标题 2', state: sharedState } }
         : { styles: { [channel === 'numeric' ? '-3' : 'heading 2']: sharedState }, itemNumericOnly: channel === 'numeric' },
     );
-    const result = await runApply(host, ['heading 2']);
+    const result = await runApply(host);
     expect(result).toMatchObject({ ok: true, counts: { styleSpacing: { attempted: 0, resolved: 0, accepted: 0 } } });
     expect(sharedState).toEqual({ SpaceBefore: 13, SpaceAfter: 13 });
   }, 20_000);
@@ -486,6 +485,6 @@ describe('单段路径段距补写（二级标题段距归零修复）', () => {
   it('正文组写段距显式拒写仍按严格失败关闭（语义不变）', async () => {
     const host = createSpacingHost({ groupSpacing: 'throw' });
     const result = await runApply(host);
-    expect(result).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+    expect(result).toEqual({ ok: false, errorCode: 'apply-failed', stage: 'group-write@7:s' });
   }, 20_000);
 });

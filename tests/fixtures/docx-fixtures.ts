@@ -36,6 +36,3 @@ export function buildDocxZip(
   }
   return concatBytes(...localParts);
 }
-
-export const compliantDocumentXml = (text = '普通正文') =>
-  `<w:document><w:body><w:p><w:pPr><w:jc w:val="both"/><w:spacing w:before="0" w:after="0" w:line="560" w:lineRule="exact"/><w:ind w:firstLineChars="200"/><w:widowControl w:val="0"/></w:pPr><w:r><w:rPr><w:rFonts w:eastAsia="仿宋_GB2312" w:ascii="Times New Roman"/><w:sz w:val="32"/><w:spacing w:val="0"/><w:w w:val="100"/></w:rPr><w:t>${text}</w:t></w:r></w:p></w:body></w:document>`;

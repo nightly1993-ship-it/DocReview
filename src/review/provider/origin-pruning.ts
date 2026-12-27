@@ -51,19 +51,40 @@ export function isExactOriginPattern(pattern: string): boolean {
   return /^https?:\/\/[^*/\s]+\/\*$/u.test(pattern);
 }
 
+/** Chromium match patterns ignore port numbers: normalize `scheme://host:port/*` to `scheme://host/*`. */
+function portlessOriginPattern(pattern: string): string | null {
+  try {
+    const url = new URL(pattern.slice(0, -1));
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
+    return `${url.protocol}//${url.hostname}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function expandWithPortless(patterns: Iterable<string>): Set<string> {
+  const expanded = new Set<string>();
+  for (const pattern of patterns) {
+    expanded.add(pattern);
+    const portless = portlessOriginPattern(pattern);
+    if (portless !== null) expanded.add(portless);
+  }
+  return expanded;
+}
+
 export function originsToRevoke(input: {
   granted: readonly string[];
   required: ReadonlySet<string>;
   fixed: readonly string[];
   protectedOrigins: ReadonlySet<string>;
 }): string[] {
-  const fixed = new Set(input.fixed);
+  const keep = expandWithPortless([
+    ...input.fixed,
+    ...input.required,
+    ...input.protectedOrigins,
+  ]);
   return [...new Set(input.granted)].filter(
-    (origin) =>
-      isExactOriginPattern(origin) &&
-      !fixed.has(origin) &&
-      !input.required.has(origin) &&
-      !input.protectedOrigins.has(origin),
+    (origin) => isExactOriginPattern(origin) && !keep.has(origin),
   );
 }
 
@@ -94,8 +115,14 @@ export async function pruneUnusedOrigins(
       protectedOrigins: await deps.recentGrants(),
     });
     if (revoke.length === 0) return { status: 'none', removed: [] };
-    return (await deps.removeOrigins(revoke))
-      ? { status: 'removed', removed: revoke }
+    // Re-check right before removing: an authorization may have started while
+    // profiles/grants were being read.
+    if (await deps.hasPendingAuthorization()) return { status: 'skipped-pending', removed: [] };
+    const finalRecent = await deps.recentGrants();
+    const stillRevoke = revoke.filter((origin) => !expandWithPortless(finalRecent).has(origin));
+    if (stillRevoke.length === 0) return { status: 'none', removed: [] };
+    return (await deps.removeOrigins(stillRevoke))
+      ? { status: 'removed', removed: stillRevoke }
       : { status: 'failed', removed: [] };
   } catch {
     return { status: 'failed', removed: [] };

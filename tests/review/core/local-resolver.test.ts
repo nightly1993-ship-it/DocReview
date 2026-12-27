@@ -232,4 +232,17 @@ describe('resolveIssues', () => {
     expect(first.resolved.map((r) => r.candidateIndex)).toEqual([0, 1]);
     expect(first.rejected.map((r) => r.candidateIndex)).toEqual([2]);
   });
+
+  it('A-19: rejects a resolved context whose expanded suggested text exceeds 2048 chars', () => {
+    const text = '编号ZW-；表ZW-结束';
+    const { normalizedText, normalizedBoundaryToRawBoundary } = snapshot(text);
+    const report = resolveIssues({
+      normalizedText,
+      boundaryMap: normalizedBoundaryToRawBoundary,
+      catalog,
+      candidates: [issue({ originalText: 'ZW-', suggestedText: 'X'.repeat(2049) })],
+    });
+    expect(report.resolved).toEqual([]);
+    expect(report.rejected).toEqual([{ candidateIndex: 0, reason: 'source-ambiguous' }]);
+  });
 });

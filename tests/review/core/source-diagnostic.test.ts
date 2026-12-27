@@ -4,7 +4,8 @@ import { describeSourceLocationFailure } from '../../../src/review/core/source-d
 describe('source-location failure explanation', () => {
   it('does not blame the model when the quote was previously matched', () => {
     const message = describeSourceLocationFailure('更新后的正文', '旧的正文', true);
-    expect(message).toContain('曾唯一匹配');
+    expect(message).toContain('核稿后这段原文已有改动');
+    expect(message).not.toContain('引用上下文');
     expect(message).not.toContain('AI 摘录');
   });
   it('reports exact overlapping occurrences', () => {

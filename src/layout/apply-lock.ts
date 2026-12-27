@@ -32,7 +32,7 @@ export const PRE_WRITE_LAYOUT_APPLY_ERRORS: readonly string[] = [
 
 /** Classified result of one layout-apply round trip. */
 export type LayoutApplyDispatchOutcome =
-  /** The request was never sent (guards, table-prefix fetch, or UI state). */
+  /** The request was never sent (guards, editor binding, or UI state). */
   | { stage: 'not-dispatched' }
   /** `browser.runtime.sendMessage` rejected; the script may still be running. */
   | { stage: 'dispatch-threw' }

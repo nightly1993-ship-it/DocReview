@@ -30,13 +30,18 @@ import {
   parseRevealRequest,
 } from './messages';
 import { modelLabelForProfile } from './provider/model-catalog';
+import {
+  parseNumberingConvertRequest,
+  parseNumberingReadRequest,
+  type NumberingConvertOutcome,
+  type NumberingReadOutcome,
+} from './numbering-messages';
+import type { OneShotNumberingConvertArgs } from '../wps/one-shot-numbering-convert';
 import type { OneShotWriteOutcome } from '../wps/one-shot-write';
 import type { OneShotRevealOutcome } from '../wps/one-shot-reveal';
 import type { LayoutReadOutcome } from '../wps/one-shot-layout-read';
-import type { ListLabelsReadOutcome } from '../wps/one-shot-list-labels-read';
 import type { LayoutApplyOutcome } from '../wps/one-shot-layout-apply';
 import { buildLayoutReport } from '../layout/report';
-import { sanitizeTablePrefixes } from '../layout/table-prefixes';
 import type { ModelsDiscoveryOutcome } from './provider/model-discovery';
 
 export interface OAuthRuntime {
@@ -52,7 +57,7 @@ export interface DeviceAuthRuntime {
   cancel(profileId: string): Promise<void>;
 }
 
-export type ModelDiscoveryResult = ModelsDiscoveryOutcome;
+export type ModelDiscoveryResult = ModelsDiscoveryOutcome & { credentialGeneration?: number };
 
 export interface ModelDiscoveryRuntime {
   list(profile: ProviderProfile): Promise<ModelDiscoveryResult>;
@@ -77,27 +82,24 @@ export interface BackgroundHandlerDeps {
         rawEnd: number;
         originalText: string;
         suggestedText: string;
+        numberingGuard?: true;
       },
       tabId: number | undefined,
       expected: string,
     ): Promise<OneShotWriteOutcome>;
   };
+  /** Live numbering read and automatic-number conversion, bound to the read document. */
+  numbering?: {
+    read(text: string, tabId: number | undefined, expected: string): Promise<NumberingReadOutcome>;
+    convert(request: OneShotNumberingConvertArgs, tabId: number | undefined, expected: string): Promise<NumberingConvertOutcome>;
+  };
   /** Read-only one-shot PageSetup probe for the single approved WPS frame. */
   layoutReader: {
     read(tabId?: number, liveOnly?: boolean): Promise<LayoutReadOutcome>;
   };
-  listLabelsReader?: {
-    read(tabId?: number): Promise<ListLabelsReadOutcome>;
-  };
   /** User-triggered one-shot paragraph style applier for the single WPS frame. */
   layoutApplier?: {
-    apply(
-      tabId: number | undefined,
-      tablePrefixes: readonly string[] | undefined,
-      tableScanComplete: boolean | undefined,
-      styleSpacingNames: readonly string[],
-      expected: string,
-    ): Promise<LayoutApplyOutcome>;
+    apply(tabId: number | undefined, expected: string): Promise<LayoutApplyOutcome>;
   };
   revealer?: {
     reveal(
@@ -125,35 +127,12 @@ export interface BackgroundHandlerDeps {
   notifyTab?: (target: ProgressTarget, message: unknown) => Promise<void>;
 }
 
-/** Validates the optional bounded table-prefix list for layout apply. */
-function parseTablePrefixes(value: unknown): string[] | null {
-  return sanitizeTablePrefixes(value);
-}
-
 /** Validates that `message` is a plain object with a known `type` field. */
 function parseRequestMessage(message: unknown): BackgroundRequestMessage | null {
   if (message === null || typeof message !== 'object' || Array.isArray(message)) {
     return null;
   }
 
-/** 样式段距目标名：≤8 个、每个 1–24 字符、无 CR/LF；非法即 null。 */
-function parseStyleSpacingNames(value: unknown): string[] | null {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 8) return null;
-  const names: string[] = [];
-  for (const item of value) {
-    if (
-      typeof item !== 'string' ||
-      item.length === 0 ||
-      item.length > 24 ||
-      /[\r\n\t]/u.test(item)
-    ) {
-      return null;
-    }
-    names.push(item);
-  }
-  return names;
-}
   const record = message as Record<string, unknown>;
   const validRequestId = (id: unknown): id is string => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(id);
   if ((record.type === 'docreview-cancel-model' || record.type === 'docreview-model-heartbeat') &&
@@ -183,6 +162,20 @@ function parseStyleSpacingNames(value: unknown): string[] | null {
     const parsed = parseWriteRequest(record.request);
     if (!parsed.ok) return null;
     return { type: 'docreview-write', request: parsed.value, target: record.target };
+  }
+  if (
+    record.type === 'docreview-numbering-read' &&
+    hasExactDataKeys(record, ['type', 'text', 'target']) && isWpsTarget(record.target)
+  ) {
+    const parsed = parseNumberingReadRequest(record);
+    return parsed === null ? null : { type: 'docreview-numbering-read', text: parsed.text, target: record.target };
+  }
+  if (
+    record.type === 'docreview-numbering-convert' &&
+    hasExactDataKeys(record, ['type', 'request', 'target']) && isWpsTarget(record.target)
+  ) {
+    const request = parseNumberingConvertRequest(record.request);
+    return request === null ? null : { type: 'docreview-numbering-convert', request, target: record.target };
   }
   if (
     record.type === 'docreview-reveal' &&
@@ -237,47 +230,12 @@ function parseStyleSpacingNames(value: unknown): string[] | null {
   ) {
     return { type: record.type };
   }
+  // Apply carries nothing but the editor document it was prepared on.
   if (
-    record.type === 'docreview-list-labels-read' &&
-    hasExactDataKeys(record, ['type'])
+    record.type === 'docreview-layout-apply' &&
+    hasExactDataKeys(record, ['type', 'target']) && isWpsTarget(record.target)
   ) {
-    return { type: 'docreview-list-labels-read' };
-  }
-  if (record.type === 'docreview-layout-apply') {
-    const baseKeySets = [
-      ['type', 'target'],
-      ['type', 'target', 'tablePrefixes'],
-      ['type', 'target', 'tableScanComplete'],
-      ['type', 'target', 'tablePrefixes', 'tableScanComplete'],
-    ];
-    const keysOk =
-      baseKeySets.some((keys) => hasExactDataKeys(record, keys)) ||
-      baseKeySets.some((keys) =>
-        hasExactDataKeys(record, [...keys, 'styleSpacingNames']),
-      );
-    if (!keysOk || !isWpsTarget(record.target)) return null;
-    const prefixes =
-      'tablePrefixes' in record
-        ? parseTablePrefixes(record.tablePrefixes)
-        : [];
-    if (prefixes === null) return null;
-    if (
-      'tableScanComplete' in record &&
-      typeof record.tableScanComplete !== 'boolean'
-    ) {
-      return null;
-    }
-    const styleNames = parseStyleSpacingNames(record.styleSpacingNames);
-    if (styleNames === null) return null;
-    return {
-      type: 'docreview-layout-apply',
-      ...(prefixes.length > 0 ? { tablePrefixes: prefixes } : {}),
-      ...(record.tableScanComplete === true
-        ? { tableScanComplete: true }
-        : {}),
-      ...(styleNames.length > 0 ? { styleSpacingNames: styleNames } : {}),
-      target: record.target,
-    };
+    return { type: 'docreview-layout-apply', target: record.target };
   }
   if (
     record.type === 'docreview-list-models' &&
@@ -342,6 +300,15 @@ export async function handleBackgroundMessage(
     return { ok: true, outcome };
   }
 
+  if (parsed.type === 'docreview-numbering-read' || parsed.type === 'docreview-numbering-convert') {
+    if (deps.numbering === undefined) {
+      return { ok: false, error: 'internal-error' };
+    }
+    return parsed.type === 'docreview-numbering-read'
+      ? { ok: true, numberingRead: await deps.numbering.read(parsed.text, senderTabId, parsed.target) }
+      : { ok: true, numberingConvert: await deps.numbering.convert(parsed.request, senderTabId, parsed.target) };
+  }
+
   if (parsed.type === 'docreview-reveal') {
     if (deps.revealer === undefined) {
       return { ok: false, error: 'internal-error' };
@@ -365,37 +332,16 @@ export async function handleBackgroundMessage(
     return { ok: true, layout: { ...report, items: [...report.items, ...(outcome.live?.items ?? [])] } };
   }
 
-  if (parsed.type === 'docreview-list-labels-read') {
-    if (deps.listLabelsReader === undefined) {
-      return { ok: false, error: 'internal-error' };
-    }
-    const outcome = await deps.listLabelsReader.read(senderTabId);
-    if (!outcome.ok) {
-      return { ok: false, error: outcome.errorCode };
-    }
-    return {
-      ok: true,
-      listLabels: {
-        scanned: outcome.scanned,
-        labeled: outcome.labeled,
-        samples: outcome.samples,
-      },
-    };
-  }
-
   if (parsed.type === 'docreview-layout-apply') {
     if (deps.layoutApplier === undefined) {
       return { ok: false, error: 'internal-error' };
     }
-    const outcome = await deps.layoutApplier.apply(
-      senderTabId,
-      parsed.tablePrefixes,
-      parsed.tableScanComplete,
-      parsed.styleSpacingNames ?? [],
-      parsed.target,
-    );
+    const outcome = await deps.layoutApplier.apply(senderTabId, parsed.target);
     if (!outcome.ok) {
-      return { ok: false, error: outcome.errorCode };
+      // apply-failed carries where it stopped (stage name and Item index only).
+      return outcome.stage === undefined
+        ? { ok: false, error: outcome.errorCode }
+        : { ok: false, error: outcome.errorCode, detail: outcome.stage };
     }
     return {
       ok: true,
@@ -585,5 +531,7 @@ async function runListModels(
       ? { ok: false, error: 'payload-invalid' }
       : { ok: false, error: 'unauthorized', detail: result.error };
   }
-  return { ok: true, models: result.models, ...(result.pageCount === undefined ? {} : { pageCount: result.pageCount }), ...(result.truncated === undefined ? {} : { truncated: result.truncated }) };
+  return { ok: true, models: result.models,
+    ...(result.credentialGeneration === undefined ? {} : { credentialGeneration: result.credentialGeneration }),
+    ...(result.pageCount === undefined ? {} : { pageCount: result.pageCount }), ...(result.truncated === undefined ? {} : { truncated: result.truncated }) };
 }

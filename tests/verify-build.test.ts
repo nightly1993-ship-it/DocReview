@@ -4,6 +4,9 @@ import { assertContentScripts } from '../scripts/content-script-gate.mjs';
 import { assertProductionJsxBundling } from '../scripts/production-jsx-gate.mjs';
 import { assertPackagedFiles } from '../scripts/package-files-gate.mjs';
 import { assertNoContentScriptStorage } from '../scripts/content-storage-gate.mjs';
+import { assertMainWorldReadOnly } from '../scripts/main-world-write-gate.mjs';
+import mainSource from '../entrypoints/wps-reader-main.content.ts?raw';
+import wpsReadSource from '../src/wps/wps-read.ts?raw';
 import { assertManifestIcons, readPngSize } from '../scripts/icon-size-gate.mjs';
 
 describe('scripts/package-files-gate', () => {
@@ -168,6 +171,7 @@ describe('scripts/content-script-gate', () => {
 
 describe('scripts/content-storage-gate', () => {
   it('rejects any extension storage access in a content-script bundle', () => {
+    expect(() => assertNoContentScriptStorage(WPS_READER, "chrome['storage']?.['local'].get()")).toThrow(/storage/);
     for (const area of ['local', 'session', 'sync', 'managed']) {
       expect(() =>
         assertNoContentScriptStorage(WPS_READER, `async function n(){return (await E.storage.${area}.get(k))[k]}`),
@@ -214,5 +218,33 @@ describe('scripts/icon-size-gate', () => {
     await expect(assertManifestIcons({ icons: { 16: icons[16], 128: icons[128] } }, files())).rejects.toThrow(/exactly/);
     await expect(assertManifestIcons({ icons }, files({ 'icons/icon-48.png': pngHeader(128, 128) }))).rejects.toThrow(/expected 48x48/);
     await expect(assertManifestIcons({ icons }, async () => { throw new Error('ENOENT'); })).rejects.toThrow(/ENOENT/);
+  });
+});
+
+describe('scripts/main-world-write-gate (audit A-05)', () => {
+  it('accepts reads and comparisons', () => {
+    expect(() => assertMainWorldReadOnly('main.js', 'const t=r.Text;if(r.Text===x)y(r.Font.Name);')).not.toThrow();
+  });
+  it.each([
+    ['r.Text=x', /text assignment/],
+    ["r['Text'] = 'x'", /text assignment/],
+    ['d.Save?.()', /document command/],
+    ['const f = r.Font; f.Name = "x"', /formatting assignment/],
+    ['const { PageSetup: p } = r; p.LeftMargin = 1', /formatting assignment/],
+    ["const f = r['ParagraphFormat']; const next = f; next['Alignment'] = 1", /formatting assignment/],
+    ['r.Text = "x"', /text assignment/],
+    ['r.Font.Name="仿宋"', /formatting assignment/],
+    ['r.ParagraphFormat.Alignment=1', /formatting assignment/],
+    ['e.sendCommandBlock(c,f)', /format command/],
+    ['p.formatOp(1)', /format command/],
+    ['d.Save()', /document command/],
+    ['d.Undo ()', /document command/],
+    ['r.InsertAfter("x")', /document command/],
+  ])('rejects %s', (code, reason) => {
+    expect(() => assertMainWorldReadOnly('main.js', code)).toThrow(reason);
+  });
+  it('passes on the persistent MAIN sources themselves', () => {
+    expect(() => assertMainWorldReadOnly('wps-reader-main.content.ts', mainSource)).not.toThrow();
+    expect(() => assertMainWorldReadOnly('wps-read.ts', wpsReadSource)).not.toThrow();
   });
 });

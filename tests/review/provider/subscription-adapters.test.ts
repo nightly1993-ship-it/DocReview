@@ -75,13 +75,14 @@ function profile(presetId: string, modelId?: string) {
 }
 
 describe('subscription/API adapter fixtures', () => {
-  it('uses the stored profile.model (default gpt-5.4-mini) for the Codex review body', () => {
+  it('uses the selected model for the Codex review body, preserving saved older IDs', () => {
     const codex = profile('preset-chatgpt-codex');
-    expect(codex.model).toBe('gpt-5.4-mini');
+    expect(codex.model).toBe('gpt-6.1-sol');
     const body = JSON.parse(
       API_ADAPTERS[codex.api].buildReviewBody(codex, 'low', request),
     ) as Record<string, unknown>;
-    expect(body.model).toBe('gpt-5.4-mini');
+    expect(body.model).toBe('gpt-6.1-sol');
+    expect(JSON.parse(API_ADAPTERS[codex.api].buildReviewBody({ ...codex, model: 'gpt-5.6-sol' }, 'low', request)).model).toBe('gpt-5.6-sol');
   });
 
   it('locks the selected model id into buildReviewBody/buildChatBody for EVERY Codex catalog model', () => {
@@ -193,10 +194,9 @@ describe('subscription/API adapter fixtures', () => {
     expect(body.input).toBeDefined();
     expect(body.text).toEqual({ verbosity: 'low' });
     // The Codex backend rejects the generic Responses extras; the body is
-    // built from scratch and must never inherit json_object / reasoning /
-    // max_output_tokens.
+    // built from scratch and must never inherit json_object / max_output_tokens.
     expect(body).not.toHaveProperty('max_output_tokens');
-    expect(body).not.toHaveProperty('reasoning');
+    expect(body.reasoning).toEqual({ effort: 'low' });
     expect(JSON.stringify(body)).not.toContain('json_object');
     expect(adapter.protocolHeaders(codex)).toMatchObject({
       Accept: 'text/event-stream',
@@ -486,6 +486,130 @@ describe('subscription/API adapter fixtures', () => {
       model: 'doubao-seed-2.1-pro',
       stream: false,
     });
+  });
+
+  it('sends Ark Coding Plan reviews only to the Coding Plan endpoint with a Bearer Ark key', async () => {
+    const coding = profile('preset-ark-coding-plan');
+    const fake = createFakeGatewayTransport({
+      responses: [{ status: 200, bodyText: AGENT_PLAN_CHAT_FIXTURE }],
+    });
+    const reviewer = createOpenAICompatibleReviewer({
+      transport: fake.transport,
+      getCredentialContext: async () => ({ profile: coding, secret: 'ark-key' }),
+    });
+    expect(await reviewer.review(request)).toEqual({
+      ok: true,
+      value: { schemaVersion: 1, requestId: request.requestId, issues: [] },
+      requestedModel: 'doubao-seed-2.1-pro',
+    });
+    const call = fake.calls()[0]!;
+    // 不得落到按量计费的 /api/v3 或 Agent Plan 的 /api/plan/v3。
+    expect(call.url).toBe('https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions');
+    expect(call.headers.Authorization).toBe('Bearer ark-key');
+    expect(JSON.parse(call.body)).toMatchObject({ model: 'doubao-seed-2.1-pro', stream: false });
+    const plan = getProviderPreset('preset-ark-coding-plan')!;
+    for (const model of plan.models) {
+      const selected = profileForPresetModel(plan, model.id)!;
+      const adapter = API_ADAPTERS[selected.api];
+      expect(JSON.parse(adapter.buildReviewBody(selected, 'low', request)).model, model.id).toBe(model.id);
+      expect(JSON.parse(adapter.buildChatBody(selected, 'low', [{ role: 'user', content: 'hi' }])).model, model.id).toBe(model.id);
+    }
+  });
+
+  it('sends Bailian Token Plan reviews and chats via SSE with reasoning_effort mapping and without json_object or temperature', async () => {
+    const plan = getProviderPreset('preset-bailian-token-plan')!;
+    const bailian = profile('preset-bailian-token-plan');
+    const reviewSse = [
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: { reasoning_content: '正在通读公文…' } }] })}`,
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: { content: '```json\n{"schemaVersion":1,"issues":[]}\n```' } }] })}`,
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const chatSse = [
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: { reasoning_content: '思考中' } }] })}`,
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: { content: '百炼答复' } }] })}`,
+      `data: ${JSON.stringify({ model: 'qwen4-max', choices: [{ delta: {}, finish_reason: 'stop' }] })}`,
+      'data: [DONE]',
+      '',
+    ].join('\n');
+    const fake = createFakeGatewayTransport({
+      responses: [
+        { status: 200, bodyText: reviewSse },
+        { status: 200, bodyText: chatSse },
+      ],
+    });
+    const reviewer = createOpenAICompatibleReviewer({
+      transport: fake.transport,
+      getCredentialContext: async () => ({ profile: bailian, secret: 'sk-sp-token-plan-key' }),
+      getThinkingLevel: async () => 'xhigh',
+    });
+    const thinkingChunks: string[] = [];
+    const reviewResult = await reviewer.review(request, {
+      onThinking: (text) => { if (text) thinkingChunks.push(text); },
+    });
+    expect(reviewResult).toEqual({
+      ok: true,
+      value: { schemaVersion: 1, requestId: request.requestId, issues: [] },
+      requestedModel: 'qwen4-max',
+      servedModel: 'qwen4-max',
+    });
+    expect(thinkingChunks.some((t) => t.includes('正在通读公文'))).toBe(true);
+    const chatResult = await reviewer.chat([{ role: 'user', content: 'hi' }]);
+    expect(chatResult).toEqual({
+      ok: true,
+      text: '百炼答复',
+      requestedModel: 'qwen4-max',
+      servedModel: 'qwen4-max',
+    });
+    expect(fake.calls()).toHaveLength(2);
+    for (const call of fake.calls()) {
+      expect(call.url).toBe('https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions');
+      expect(call.headers).toMatchObject({
+        Authorization: 'Bearer sk-sp-token-plan-key',
+        'Content-Type': 'application/json',
+      });
+      const body = JSON.parse(call.body) as Record<string, unknown>;
+      expect(body).toMatchObject({ model: 'qwen4-max', stream: true, max_tokens: 32_768, reasoning_effort: 'xhigh' });
+      expect(body).not.toHaveProperty('response_format');
+      expect(body).not.toHaveProperty('temperature');
+      expect(body).not.toHaveProperty('thinking');
+      expect(body).not.toHaveProperty('thinking_budget');
+      expect(body).not.toHaveProperty('enable_thinking');
+    }
+    const adapter = API_ADAPTERS[bailian.api];
+    // Service default omits reasoning_effort; minimal maps to low; low/medium/high/xhigh/max pass through verbatim.
+    for (const [level, expected] of [
+      ['none', undefined],
+      ['minimal', 'low'],
+      ['low', 'low'],
+      ['medium', 'medium'],
+      ['high', 'high'],
+      ['xhigh', 'xhigh'],
+      ['max', 'max'],
+    ] as const) {
+      const reviewBody = JSON.parse(adapter.buildReviewBody(bailian, level, request)) as Record<string, unknown>;
+      const chatBody = JSON.parse(adapter.buildChatBody(bailian, level, [{ role: 'user', content: 'hi' }])) as Record<string, unknown>;
+      for (const body of [reviewBody, chatBody]) {
+        if (expected === undefined) expect(body).not.toHaveProperty('reasoning_effort');
+        else expect(body.reasoning_effort).toBe(expected);
+        expect(body).not.toHaveProperty('enable_thinking');
+        expect(body).not.toHaveProperty('thinking_budget');
+      }
+    }
+    for (const model of plan.models) {
+      const selected = profileForPresetModel(plan, model.id)!;
+      expect(JSON.parse(adapter.buildReviewBody(selected, 'high', request)), model.id).toMatchObject({
+        model: model.id,
+        stream: true,
+        reasoning_effort: 'high',
+      });
+      expect(JSON.parse(adapter.buildChatBody(selected, 'high', [{ role: 'user', content: 'hi' }])), model.id).toMatchObject({
+        model: model.id,
+        stream: true,
+        reasoning_effort: 'high',
+      });
+    }
   });
 
   it('keeps the shared Chat Completions adapter for every Agent Plan catalog model', () => {

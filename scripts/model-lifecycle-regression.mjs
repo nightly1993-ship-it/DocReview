@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 require.extensions['.ts'] = (module, file) => {
@@ -16,6 +17,7 @@ require.extensions['.ts'] = (module, file) => {
   }).outputText, file);
 };
 const { createDeepSeekPreset, authBindingOf } = require('../src/review/provider/provider-profile.ts');
+const { OA_PAGE_ORIGIN } = require('../src/review/sender-policy.ts');
 const legacy = process.env.DOCREVIEW_LIFECYCLE_MODE === 'legacy';
 const selectedCase = process.env.DOCREVIEW_LIFECYCLE_CASE;
 const duration = Number(process.env.DOCREVIEW_LIFECYCLE_STREAM_MS || 310_000);
@@ -51,7 +53,7 @@ await writeFile(join(fixture, 'client.js'), `(${client.toString()})();`);
 await writeFile(join(fixture, 'setup.html'), '<!doctype html><title>Synthetic lifecycle setup</title>');
 await writeFile(join(fixture, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'DocReview lifecycle fixture', version: '1.0',
   permissions: ['storage', 'scripting', 'webNavigation', 'identity'], host_permissions: ['http://127.0.0.1/*'],
-  background: { service_worker: 'background.js' }, content_scripts: [{ matches: ['http://127.0.0.1/*'], js: ['client.js'], run_at: 'document_start' }] }));
+  background: { service_worker: 'background.js' }, content_scripts: [{ matches: [`${OA_PAGE_ORIGIN}/*`], js: ['client.js'], run_at: 'document_start' }] }));
 const received = new Set(), closedEarly = new Set();
 const server = createServer(async (req, res) => {
   if (req.method !== 'POST') { res.end('<!doctype html><title>Synthetic model test</title>'); return; }
@@ -89,16 +91,50 @@ try {
   ws = new WebSocket(version.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
   let seq = 0; const pending = new Map();
-  ws.onmessage = event => { const data = JSON.parse(event.data); if (!data.id) return; const p = pending.get(data.id); if (!p) return;
-    pending.delete(data.id); if (data.error) p.reject(new Error(data.error.message)); else p.resolve(data.result); };
+  const simulatedSessions = new Set();
+  const syntheticHtml = Buffer.from('<!doctype html><title>Synthetic model test</title>', 'utf8').toString('base64');
   const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
     const id = ++seq; pending.set(id, { resolve, reject }); ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
   });
+  ws.onmessage = event => {
+    const data = JSON.parse(event.data);
+    if (data.method === 'Fetch.requestPaused' && simulatedSessions.has(data.sessionId)) {
+      const { requestId, request } = data.params;
+      if (request.url.startsWith(`${OA_PAGE_ORIGIN}/`)) {
+        void send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 200,
+          responseHeaders: [{ name: 'Content-Type', value: 'text/html; charset=utf-8' }],
+          body: syntheticHtml,
+        }, data.sessionId).catch(() => {});
+      } else {
+        void send('Fetch.failRequest', { requestId, errorReason: 'BlockedByClient' }, data.sessionId).catch(() => {});
+      }
+      return;
+    }
+    if (!data.id) return; const p = pending.get(data.id); if (!p) return;
+    pending.delete(data.id); if (data.error) p.reject(new Error(data.error.message)); else p.resolve(data.result);
+  };
   const { id: extensionId } = await send('Extensions.loadUnpacked', { path: fixture });
   const attachPage = async url => {
     const { targetId } = await send('Target.createTarget', { url });
     const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
     await send('Runtime.enable', {}, sessionId); return sessionId;
+  };
+  const attachOaPage = async url => {
+    const { targetId } = await send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true });
+    simulatedSessions.add(sessionId);
+    await send('Runtime.enable', {}, sessionId);
+    await send('Page.enable', {}, sessionId);
+    await send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, sessionId);
+    await send('Page.navigate', { url }, sessionId);
+    for (let tries = 0; tries < 100; tries++) {
+      const ready = await evaluate(sessionId, `document.readyState === 'complete' && location.origin === ${JSON.stringify(OA_PAGE_ORIGIN)}`).catch(() => false);
+      if (ready) return sessionId;
+      await wait(50);
+    }
+    throw new Error('Synthetic OA page did not finish loading');
   };
   const evaluate = async (session, expression) => {
     const result = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, session);
@@ -115,9 +151,15 @@ try {
     await evaluate(setup, `chrome.storage.local.set(${JSON.stringify({ providerProfiles: [profile], activeProviderId: profile.id,
       'providerSecret:synthetic': { value: 'synthetic-test-only', binding: authBindingOf(profile), generation: 1 },
       'providerSecretGen:synthetic': 1, modelOutputBudgetUpgradeV239: true })})`);
-    const session = await attachPage(`${origin}/test?id=${id}`);
+    const session = await attachOaPage(`${OA_PAGE_ORIGIN}/test?id=${id}`);
     await evaluate(session, `window.auditResult=null;window.addEventListener('message',e=>{if(e.source===window && e.data?.type==='lifecycle-done')window.auditResult=e.data;});window.postMessage(${JSON.stringify({ type: 'lifecycle-start', id, kind, legacy })},location.origin);`);
-    for (let tries = 0; tries < 100 && !received.has(id); tries++) await wait(100);
+    for (let tries = 0; tries < 100 && !received.has(id); tries++) {
+      const early = await evaluate(session, 'window.auditResult');
+      if (early !== null && !early.ok) {
+        assert.fail(`${id} failed before reaching synthetic server: ${early.error}`);
+      }
+      await wait(100);
+    }
     assert.ok(received.has(id), `${id} never reached synthetic server`);
     cases.push({ id, session, started: Date.now() });
   }

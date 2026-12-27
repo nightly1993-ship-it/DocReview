@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { ProviderProfile } from '../review/provider/provider-profile';
 import { modelOptionLabel, type ProviderPreset } from '../review/provider/model-catalog';
-import type { DiscoveredModel } from '../review/provider/model-discovery';
+import { DISCOVERY_FAILURE_MESSAGES, type DiscoveryFailure, type DiscoveredModel } from '../review/provider/model-discovery';
 import { accessLabel, catalogSource, displayedPreset, matchesVendor, modelNotice, VENDOR_GROUPS } from '../review/provider/vendor-catalog';
 
 export type DiscoveryState = 'loading' | 'ready' | 'failed';
@@ -9,14 +9,20 @@ export interface VendorCatalogProps {
   profiles: readonly ProviderProfile[];
   activeId: string;
   connectedIds: ReadonlySet<string>;
+  /** Connected services whose site access is missing (e.g. lost when the extension was loaded again). */
+  accessMissingIds?: ReadonlySet<string>;
   models: Readonly<Record<string, readonly DiscoveredModel[]>>;
   discovery: Readonly<Record<string, DiscoveryState>>;
-  refreshed?: Readonly<Record<string, { at: number; truncated: boolean; pages: number }>>;
+  /** `saved`: restored from the last manual refresh rather than fetched on this page. */
+  refreshed?: Readonly<Record<string, { at: number; truncated: boolean; pages: number; unchanged?: boolean; saved?: boolean }>>;
+  failures?: Readonly<Record<string, DiscoveryFailure>>;
   iconUrl(path: string): string;
   onRefresh(id: string): void;
   onChoose(preset: ProviderPreset, modelId: string): void;
   onConfigure(preset: ProviderPreset): void;
   onLogin(preset: ProviderPreset): void;
+  /** Must call permissions.request directly from the click. */
+  onReauthorize?(preset: ProviderPreset): void;
 }
 
 /** One card per vendor; browsing a method or model does not mutate the registry. */
@@ -40,11 +46,13 @@ export function VendorCatalog(props: VendorCatalogProps) {
         const current = stored?.model ?? preset.profile.model;
         const selected = pendingModels[preset.id] ?? current;
         const connected = props.connectedIds.has(preset.id);
+        const needsAccess = connected && props.accessMissingIds?.has(preset.id) === true;
         const active = props.activeId === preset.id;
         const available = props.models[preset.id] ?? preset.models;
         const known = available.some(m => m.id === selected);
         const source = catalogSource(preset);
         const state = props.discovery[preset.id];
+        const failure = props.failures?.[preset.id];
         const notice = modelNotice(preset, current);
         const device = preset.profile.authDriver === 'openai-codex-device' || preset.profile.authDriver === 'xai-device';
         return <article className={`provider-card${active ? ' active' : ''}`} key={group.id} data-vendor={group.id} data-provider-id={preset.id}>
@@ -68,14 +76,16 @@ export function VendorCatalog(props: VendorCatalogProps) {
           </select>
           <p className="request-id">模型 ID：<code>{selected}</code></p>
           <div className="catalog-source" aria-live="polite">
-            <span>{state === 'loading' ? '正在获取模型列表…' : state === 'ready' ? `已获取 ${available.length} 个型号` : state === 'failed' ? '暂时无法获取最新列表，显示内置列表' : source.label}</span>
-            {connected && <button type="button" className="text-button" disabled={state === 'loading'} onClick={() => props.onRefresh(preset.id)}>刷新列表</button>}
+            <span>{state === 'loading' ? '正在获取模型列表…' : state === 'ready' ? `${props.refreshed?.[preset.id]?.saved ? '上次更新的列表' : props.refreshed?.[preset.id]?.unchanged ? '已核对，列表无变化' : '更新成功'} · ${available.length} 个型号` : state === 'failed' ? `更新失败：${failure ? DISCOVERY_FAILURE_MESSAGES[failure] : '暂时无法获取最新列表'}。${props.models[preset.id] ? '保留上次成功列表' : '显示内置参考列表'}` : source.label}</span>
+            <button type="button" className="text-button" disabled={!connected || state === 'loading'} onClick={() => props.onRefresh(preset.id)}>{state === 'loading' ? '更新中…' : connected ? '手动更新模型列表' : '连接后可更新列表'}</button>
           </div>
-          {props.refreshed?.[preset.id] && <p className="field-note">更新于 {new Date(props.refreshed[preset.id]!.at).toLocaleTimeString()}{props.refreshed[preset.id]!.truncated ? ' · 列表较长，未列出的型号可手动填写' : ''}</p>}
+          {props.refreshed?.[preset.id] && <p className="field-note">上次更新：{new Date(props.refreshed[preset.id]!.at).toLocaleString('zh-CN', { hour12: false })}{props.refreshed[preset.id]!.truncated ? ' · 列表较长，未列出的型号可手动填写' : ''}</p>}
           {notice && <p className="notice">{notice}</p>}
           {!known && !notice && <p className="notice">此模型不在当前列表中，已保留原设置。可刷新列表或手动核对。</p>}
+          {needsAccess && <p className="notice">插件还没有访问该服务网址的授权，核稿和对话暂时无法使用。请点击「重新授权」，在浏览器提示中点击“允许”。</p>}
           <div className="card-actions">
-            {connected ? <button type="button" className="btn primary" disabled={active && current === selected} onClick={() => props.onChoose(preset, selected)}>{active && current === selected ? '正在使用' : '使用此模型'}</button>
+            {needsAccess ? <button type="button" className="btn primary" onClick={() => props.onReauthorize?.(preset)}>重新授权</button>
+              : connected ? <button type="button" className="btn primary" disabled={active && current === selected} onClick={() => props.onChoose(preset, selected)}>{active && current === selected ? '正在使用' : '使用此模型'}</button>
               : device ? <button type="button" className="btn primary" onClick={() => props.onLogin(preset)}>登录订阅</button>
               : <button type="button" className="btn primary" onClick={() => props.onConfigure(preset)}>配置接入</button>}
             {connected && <button type="button" className="btn" onClick={() => props.onConfigure(preset)}>设置</button>}

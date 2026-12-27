@@ -13,26 +13,26 @@ import type { GatewayReviewRequest } from '../gateway/gateway-contract';
 import { OFFICIAL_RULE_IDS } from '../core/official-rule-catalog';
 import { validateGatewayResponse, type ValidatedGatewayResponse } from '../gateway/gateway-schema';
 import type { GatewayTransport } from '../gateway/model-gateway-client';
+import { getProviderPreset } from './model-catalog';
 import type { ProviderProfile } from './provider-profile';
 import {
   API_ADAPTERS,
+  chatIncompleteDetail,
   usesCompletionsSse,
   authHeadersFor,
   coerceGatewayCandidate,
   completionsAssemblyBody,
+  completionsSseFailureDetail,
   consumeCompletionsSseData,
   createCompletionsSseAssembly,
   consumeCodexSseData,
   codexAssemblyBody,
-  reasoningDeltaFromCompletionsSseData,
   sanitizeUpstreamDetail,
   type CompletionsSseAssembly,
 } from './api-adapters';
 import {
   MAX_REVIEW_THINKING_CHARS,
   REVIEW_THINKING_PREVIEW_CHARS,
-} from '../messages';
-import {
   parseThinkingLevel,
   timeoutMsForThinking,
   streamTotalTimeoutMsForThinking,
@@ -50,6 +50,9 @@ export type DeepSeekError =
   | 'schema-invalid'
   | 'bad-model-output'
   | 'request-id-mismatch';
+
+/** Detail for a request refused before sending: the model's site access is missing. */
+export const ORIGIN_PERMISSION_DETAIL = 'origin-permission;';
 
 export type DeepSeekReviewResult =
   | { ok: true; value: ValidatedGatewayResponse; requestedModel?: string; servedModel?: string }
@@ -151,23 +154,28 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
         assembly.content.length > 0,
       );
     };
+    const preset = getProviderPreset(profile.id);
+    const isCustomCompatStream =
+      profile.compat?.stream === true &&
+      (preset === undefined || preset.id === 'preset-custom-openai' || preset.id === 'preset-local-openai');
     return {
       assembly,
-      body: () => codex ? codexAssemblyBody(assembly) : completionsAssemblyBody(assembly),
+      body: () => codex ? codexAssemblyBody(assembly) : completionsAssemblyBody(assembly, { requireFinishStop: !isCustomCompatStream }),
       onStreamActivity: () => { onPhase?.('first-data'); emitThinking(false); },
       onSseData: (data: string) => {
         onPhase?.('first-data');
+        let piece: string | undefined;
         if (codex) consumeCodexSseData(assembly, data);
-        else consumeCompletionsSseData(assembly, data);
+        else piece = consumeCompletionsSseData(assembly, data);
         if (assembly.content.length > 0) onPhase?.('answer');
-        const piece = codex ? undefined : reasoningDeltaFromCompletionsSseData(data);
-        // Roll the buffer tail: a head clip (slice(0, max)) would freeze the
-        // preview at the cap boundary while the stream keeps flowing.
-        const combined = thinking + (piece ?? '');
-        thinking =
-          combined.length <= MAX_REVIEW_THINKING_CHARS
-            ? combined
-            : combined.slice(-MAX_REVIEW_THINKING_CHARS);
+        // Roll the buffer tail only when new reasoning text actually arrives.
+        if (piece !== undefined) {
+          const combined = thinking + piece;
+          thinking =
+            combined.length <= MAX_REVIEW_THINKING_CHARS
+              ? combined
+              : combined.slice(-MAX_REVIEW_THINKING_CHARS);
+        }
         const firstAnswer = !answerNotified && assembly.content.length > 0;
         answerNotified ||= firstAnswer;
         emitThinking(firstAnswer);
@@ -247,39 +255,48 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
         if (error instanceof ResponseReadError) {
           return { ok: false, error: 'transport-failed', detail: error.detail };
         }
+        // Site access for this model was never granted or was lost
+        // (2026-11-04 实测: after the extension was loaded again).
+        if (error instanceof Error && error.message === 'origin-permission-missing') {
+          return { ok: false, error: 'transport-failed', detail: ORIGIN_PERMISSION_DETAIL };
+        }
         return { ok: false, error: 'transport-failed' };
       }
-      emitUsage(completionsSse ? { ...completionsSse.assembly.usage, finish: normalizeFinish(completionsSse.assembly.finishReason) } : usageFromBody(profile.api, response.bodyText));
       if (response.status !== 200) {
         emitUsage({ finish: 'error' });
         return mapStatus(response.status, response.bodyText, secret, accountId);
       }
+      const plainJsonFallback =
+        completionsSse !== undefined &&
+        !completionsSse.assembly.malformed &&
+        !completionsSse.assembly.sawTerminal &&
+        completionsSse.assembly.content.length === 0 &&
+        response.bodyText.trim().startsWith('{');
+      emitUsage(
+        completionsSse && !plainJsonFallback
+          ? {
+              ...completionsSse.assembly.usage,
+              finish: normalizeFinish(
+                completionsSse.assembly.abnormalFinishReason ?? completionsSse.assembly.finishReason,
+              ),
+            }
+          : usageFromBody(profile.api, response.bodyText),
+      );
 
       const reviewBody =
-        completionsSse === undefined
+        completionsSse === undefined || plainJsonFallback
           ? response.bodyText
           : completionsSse.body();
       if (reviewBody === undefined) {
         return {
           ok: false,
           error: 'bad-model-output',
-          detail:
-            completionsSse !== undefined && completionsSse.assembly.finishReason === 'length'
-              ? 'length-cap'
-              : 'no-choices',
+          detail: completionsSseFailureDetail(completionsSse?.assembly) ?? 'no-choices',
         };
       }
       const extracted = adapter.extractReview(reviewBody);
       if (!extracted.ok) {
-        let detail = extracted.detail;
-        if (
-          completionsSse !== undefined &&
-          extracted.detail === 'content-not-json' &&
-          completionsSse.assembly.content.length > 0
-        ) {
-          detail = `content-not-json; chars=${String(completionsSse.assembly.content.length)}`;
-        }
-        return { ok: false, error: 'bad-model-output', detail };
+        return { ok: false, error: 'bad-model-output', detail: extracted.detail };
       }
       const candidate = coerceGatewayCandidate(extracted.value, request.requestId);
       const validated = validateGatewayResponse(candidate);
@@ -327,22 +344,38 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
         if (error instanceof ResponseReadError) {
           return { ok: false, error: 'transport-failed', detail: error.detail };
         }
+        // Site access for this model was never granted or was lost
+        // (2026-11-04 实测: after the extension was loaded again).
+        if (error instanceof Error && error.message === 'origin-permission-missing') {
+          return { ok: false, error: 'transport-failed', detail: ORIGIN_PERMISSION_DETAIL };
+        }
         return { ok: false, error: 'transport-failed' };
       }
       if (response.status !== 200) {
         return mapStatus(response.status, response.bodyText, secret, accountId);
       }
 
+      const plainJsonFallback =
+        completionsSse !== undefined &&
+        !completionsSse.assembly.malformed &&
+        !completionsSse.assembly.sawTerminal &&
+        completionsSse.assembly.content.length === 0 &&
+        response.bodyText.trim().startsWith('{');
       const chatBody =
-        completionsSse === undefined
+        completionsSse === undefined || plainJsonFallback
           ? response.bodyText
           : completionsSse.body();
       if (chatBody === undefined) {
-        return { ok: false, error: 'bad-model-output', detail: 'empty-content' };
+        return {
+          ok: false,
+          error: 'bad-model-output',
+          detail: completionsSseFailureDetail(completionsSse?.assembly) ?? 'empty-content',
+        };
       }
       const extracted = adapter.extractChat(chatBody);
       if (extracted === undefined) {
-        return { ok: false, error: 'bad-model-output', detail: 'empty-content' };
+        // A truncated answer says so (length-cap) rather than "empty".
+        return { ok: false, error: 'bad-model-output', detail: chatIncompleteDetail(profile.api, chatBody) ?? 'empty-content' };
       }
       return { ok: true, text: extracted.text, requestedModel: profile.model,
         ...(extracted.servedModel === undefined ? {} : { servedModel: extracted.servedModel }) };

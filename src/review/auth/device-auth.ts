@@ -906,7 +906,12 @@ export function createDeviceAuthCoordinator(input: {
       await terminatePending(pending);
       return {
         ok: false,
-        error: error === 'access_denied' ? 'authorization-denied' : 'response-invalid',
+        error:
+          error === 'access_denied'
+            ? 'authorization-denied'
+            : error === 'expired_token'
+              ? 'expired'
+              : 'response-invalid',
       };
     }
 

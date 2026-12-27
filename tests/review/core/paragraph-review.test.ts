@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { organizeParagraphReview } from '../../../src/review/core/paragraph-review';
+import { markStructuralManual, organizeParagraphReview } from '../../../src/review/core/paragraph-review';
 import { createOfficialRuleCatalog } from '../../../src/review/core/official-rule-catalog';
 import { batchAcceptCandidates, manualReviewReason, type PresentedIssue } from '../../../src/review/core/review-ui';
 
@@ -104,9 +104,56 @@ describe('paragraph review composition', () => {
     expect(cards[0]!.originalText).toBe('ZW-ZN-BF-');
   });
 
-  it('bounds merged paragraphs to the existing write payload limit', () => {
+  // 用户 2026-11-06 决定（S7 实测：2300 字的段落里两处小改整张卡转手动）：超长段落里的建议
+  // 不再合成一张超限的卡，而是各自成卡，按各自原文判断上限。
+  it('keeps suggestions in an over-long paragraph as separate cards instead of one card over the write limit', () => {
     const cards = organize(`甲${'中'.repeat(2047)}乙`, [issue(0, '甲', '首'), issue(1, '乙', '尾')]);
-    expect(cards[0]!.manualReason).toContain('上限');
+    expect(cards.map(card => [card.originalText, card.suggestedText, card.manualReason, card.members])).toEqual([
+      ['甲', '首', undefined, undefined], ['乙', '尾', undefined, undefined]]);
+    expect(batchAcceptCandidates({ issues: cards, accepted: [], ignored: [] })).toHaveLength(2);
+  });
+
+  it('still reports conflicting edits in an over-long paragraph as one manual card', () => {
+    const cards = organize(`甲${'中'.repeat(2047)}乙`, [issue(0, '甲', '首'), issue(1, '甲', '头')]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.manualReason).toContain('冲突');
+    expect(cards[0]!.originalText).toBe('甲');
+  });
+
+  // 用户 2026-11-06 决定（S7b 实测：模型对重复长段另提“删去重复”的大段改写，盖住其中一处错字，
+  // 三条合成一张整段冲突卡，明确的错字也要手动改）：超长段里只把互相冲突的几条合成一张冲突卡。
+  const long = `甲${'中'.repeat(1030)}乙${'中'.repeat(1030)}丙`;
+  it('groups only the conflicting suggestions of an over-long paragraph; the rest stay acceptable', () => {
+    const cards = organize(long, [issue(0, '甲中中中中', '首', 'redundant-word'), issue(1, '甲', '首'), issue(2, '乙', '尾')]);
+    expect(cards.map(card => [card.originalText, card.suggestedText, card.members?.map(member => member.candidateIndex)])).toEqual([
+      ['甲中中中中', '甲中中中中', [0, 1]], ['乙', '尾', undefined]]);
+    expect(cards[0]!.manualReason).toContain('冲突');
+    expect(cards[0]!.title).toBe('同一处 2 条建议');
+    expect(batchAcceptCandidates({ issues: cards, accepted: [], ignored: [] }).map(card => card.candidateIndex)).toEqual([2]);
+  });
+
+  it('joins suggestions that conflict only through another one', () => {
+    const cards = organize(long, [issue(0, '甲中中', '甲'), issue(1, '甲中中中', '甲中XX'), issue(2, '甲中中中中', '甲中中YY'), issue(3, '乙', '尾')]);
+    expect(cards.map(card => card.members?.map(member => member.candidateIndex) ?? card.candidateIndex)).toEqual([[0, 1, 2], 3]);
+    expect(cards[0]!.originalText).toBe('甲中中中中');
+  });
+
+  it('shows one card for the same change suggested by several rules in an over-long paragraph', () => {
+    const cards = organize(long, [issue(0, '甲中', '首中'), issue(1, '甲', '首', 'redundant-word'), issue(2, '乙', '尾')]);
+    expect(cards.map(card => [card.candidateIndex, card.originalText, card.suggestedText, card.manualReason])).toEqual([
+      [0, '甲中', '首中', undefined], [2, '乙', '尾', undefined]]);
+  });
+
+  it('splits a paragraph whose merged result alone would exceed the write limit', () => {
+    const cards = organize(`甲${'中'.repeat(1998)}乙`, [issue(0, '甲', '首'.repeat(40)), issue(1, '乙', '尾'.repeat(40))]);
+    expect(cards.map(card => [card.candidateIndex, card.members, card.manualReason])).toEqual([[0, undefined, undefined], [1, undefined, undefined]]);
+  });
+
+  it('keeps one whole-paragraph conflict card in a paragraph of ordinary length', () => {
+    const cards = organize('应当办理此事。', [issue(0, '应当', '必须'), issue(1, '应当', '可以'), issue(2, '此事', '该事')]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ originalText: '应当办理此事。', title: '本段 3 条建议' });
+    expect(cards[0]!.manualReason).toContain('冲突');
   });
 
   it('accepts a heading prefix even when the source quotes the next paragraph', () => {
@@ -155,5 +202,68 @@ describe('paragraph review composition', () => {
   ])('still refuses structural or unbounded changes in %j', (original, suggestion) => {
     const [card] = organize(original, [issue(0, original, suggestion)]);
     expect(card!.manualReason).toContain('段落边界');
+  });
+});
+
+describe('numbering cards (2.1.59)', () => {
+  it('places an automatic-number change at its line and never merges it', () => {
+    const text = '投资后评价工作总体情况\n国风投项目由\n存在问题';
+    const change = { ...issue(0, '二、存在问题', '（二）存在问题', 'official-format'),
+      numberingChange: { line: 3, oldLabel: '二、', newLabel: '（二）', rest: '存在问题' } };
+    const cards = organize(text, [change, issue(1, '存在问题', '存在的问题'), issue(2, '国风投项目由', '国风投项目由于')]);
+    expect(cards.map((card) => card.candidateIndex)).toEqual([2, 0, 1]);
+    expect(cards[1]).toEqual(change);
+    expect(batchAcceptCandidates({ issues: cards, accepted: [], ignored: [] }).map((card) => card.candidateIndex)).toEqual([2, 1]);
+  });
+
+  it('keeps the live-check flag on a merged paragraph card', () => {
+    const text = '合规原则：依法办理。';
+    const cards = organize(text, [{ ...issue(0, '合规原则', '（一）合规原则', 'official-format'), numberingGuard: true },
+      issue(1, '依法办理', '依法处理')]);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]).toMatchObject({ numberingGuard: true, suggestedText: '（一）合规原则：依法处理。' });
+  });
+});
+
+// 2026-11-11 用户同意：写入前检查必然拒绝的建议，出卡时就标为需手动（S3、S7 实测先显示「接受」）。
+describe('suggestions known to need manual handling when shown', () => {
+  const text = '正文甲\n表头\n栏名\n正文乙\n编号段\n正文丙\n正文丁';
+  const structure = { tableLines: [2, 3], numberedLines: [5] };
+  const mark = (issues: PresentedIssue[], known = structure) => markStructuralManual(organize(text, issues), text, known);
+
+  it('marks a cross-paragraph change that touches a table or a numbered paragraph', () => {
+    const cards = mark([issue(0, '表头\n栏名', '表头栏名'), issue(1, '正文乙\n编号段', '正文乙编号段'), issue(2, '正文丙\n正文丁', '正文丙正文丁')]);
+    expect(cards.map(card => card.manualReason)).toEqual([
+      '这条修改涉及表格，自动修改可能破坏表格结构，请在 WPS 中手动修改。',
+      '这条修改涉及自动编号的段落，自动修改可能打乱编号，请在 WPS 中手动修改。',
+      undefined]);
+    expect(cards[2]!.boundaryReview).toBe(true);
+    expect(batchAcceptCandidates({ issues: cards, accepted: [], ignored: [] }).map(card => card.candidateIndex)).toEqual([2]);
+  });
+
+  it('reports the table first when both apply to the same lines, like the write gate', () => {
+    const [card] = mark([issue(0, '栏名\n正文乙\n编号段', '栏名正文乙编号段')]);
+    expect(card!.manualReason).toContain('表格');
+  });
+
+  it('leaves single-paragraph changes inside a table acceptable', () => {
+    const [card] = mark([issue(0, '栏名', '栏目名')]);
+    expect(card!.manualReason).toBeUndefined();
+  });
+
+  it('marks a change to an automatic number that sits in a table', () => {
+    const change = { ...issue(0, '一、表头', '二、表头', 'official-format'),
+      numberingChange: { line: 2, oldLabel: '一、', newLabel: '二、', rest: '表头' } };
+    const outside = { ...issue(1, '一、编号段', '二、编号段', 'official-format'),
+      numberingChange: { line: 5, oldLabel: '一、', newLabel: '二、', rest: '编号段' } };
+    const cards = mark([change, outside]);
+    expect(cards.map(card => card.manualReason)).toEqual(['这组编号在表格中，自动修改可能破坏表格，请在 WPS 中手动修改。', undefined]);
+  });
+
+  it('changes nothing when the structure is unknown and keeps existing manual reasons', () => {
+    const issues = [issue(0, '表头\n栏名', '表头栏名'), issue(1, '不存在', '替换')];
+    const plain = organize(text, issues);
+    expect(markStructuralManual(plain, text, { tableLines: null, numberedLines: null })).toBe(plain);
+    expect(mark(issues)[1]!.manualReason).toContain('[source-not-found]');
   });
 });

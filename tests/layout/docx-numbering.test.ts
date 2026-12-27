@@ -50,8 +50,31 @@ describe('saved DOCX automatic numbering', () => {
     expect(matchSavedNumbering(result, '（一）手工编号')).toEqual({ source: 'saved-docx', paragraphs: [] });
   });
 
-  it.each(['del', 'ins', 'pPrChange', 'fldChar', 'txbxContent', 'altChunk'])('rejects unsupported %s projection', async (tag) => {
+  it.each(['moveFrom', 'moveTo', 'fldChar', 'instrText', 'txbxContent', 'altChunk'])('rejects unsupported %s projection', async (tag) => {
     expect(await parseDocxNumbering(numberingDocx(numberedP('正文') + `<w:${tag}/>`))).toEqual({ ok: false, reason: 'unsupported', detail: 'complex-content' });
+  });
+
+  it('reads tracked run insertions and deletions as the final view', async () => {
+    const tracked = '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="7"/></w:numPr><w:rPr><w:ins w:id="1"/></w:rPr></w:pPr>' +
+      '<w:ins w:id="2"><w:r><w:t>投资后</w:t></w:r></w:ins><w:del w:id="3"><w:r><w:delText>已删除</w:delText></w:r></w:del>' +
+      '<w:r><w:rPr><w:b/><w:rPrChange w:id="4"><w:rPr/></w:rPrChange></w:rPr><w:t>评价</w:t></w:r></w:p>' +
+      '<w:p><w:pPr><w:pPrChange w:id="5"><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="8"/></w:numPr></w:pPr></w:pPrChange></w:pPr>' +
+      '<w:ins w:id="6"><w:r><w:t>普通正文</w:t></w:r></w:ins></w:p>' + numberedP('第二项');
+    const result = await parseDocxNumbering(numberingDocx(tracked));
+    expect(result).toEqual({ ok: true, paragraphs: [
+      { text: '投资后评价', numbering: { level: 0, pattern: '（%1）', label: '（一）' } },
+      { text: '普通正文' },
+      { text: '第二项', numbering: { level: 0, pattern: '（%1）', label: '（二）' } },
+    ] });
+    expect(matchSavedNumbering(result, '投资后评价\n普通正文\n第二项\n')?.paragraphs.map((row) => [row.line, row.label]))
+      .toEqual([[1, '（一）'], [3, '（二）']]);
+    // Deleted text never re-enters the projection used for the match.
+    expect(matchSavedNumbering(result, '投资后已删除评价\n普通正文\n第二项')).toBeNull();
+  });
+
+  it('rejects a deleted paragraph mark, which merges paragraphs in the final view', async () => {
+    const merged = '<w:p><w:pPr><w:rPr><w:del w:id="1"/></w:rPr></w:pPr><w:r><w:t>前段</w:t></w:r></w:p>' + numberedP('后段');
+    expect(await parseDocxNumbering(numberingDocx(merged))).toEqual({ ok: false, reason: 'unsupported', detail: 'complex-content' });
   });
 
   it('rejects missing/cyclic styles, missing numbering definitions and malformed XML', async () => {
@@ -145,5 +168,19 @@ describe('numbered reading labels', () => {
     expect(await labels(p(0, 10) + p(0, 10), linked, styles)).toEqual(['（一）', '（二）']);
     expect(await parseDocxNumbering(numberingDocx(p(0, 10), styles.replace('w:val="7"', 'w:val="10"'), linked))).toMatchObject({ ok: false, detail: 'definitions' });
     expect(await parseDocxNumbering(numberingDocx(p(0), undefined, NUMBERING_XML.replace('</w:abstractNum>', '<w:lvl w:ilvl="0"/></w:abstractNum>')))).toMatchObject({ ok: false, detail: 'definitions' });
+  });
+
+  it('restarts deeper levels when a higher level increments and supports chineseCountingThousand', async () => {
+    const threeLevel = `<w:numbering xmlns:w="${WORD_NS}">
+      <w:abstractNum w:abstractNumId="9">
+        <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="chineseCountingThousand"/><w:lvlText w:val="%1、"/></w:lvl>
+        <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="chineseCounting"/><w:lvlText w:val="（%2）"/></w:lvl>
+        <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%3."/></w:lvl>
+      </w:abstractNum>
+      <w:num w:numId="7"><w:abstractNumId w:val="9"/></w:num>
+    </w:numbering>`;
+    // Jump directly from level 2 back to level 0: level 2 must restart to 1.
+    expect(await labels(p(0) + p(1) + p(2) + p(2) + p(0) + p(2), threeLevel))
+      .toEqual(['一、', '（一）', '1.', '2.', '二、', '1.']);
   });
 });

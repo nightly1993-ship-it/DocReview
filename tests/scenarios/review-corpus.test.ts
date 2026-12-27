@@ -36,12 +36,17 @@ describe('pilot review scenario corpus', () => {
     let acceptedCards = 0;
     for (const card of cards) {
       const expectedManual = (scenario.manual as Record<string, string>)[String(card.candidateIndex)];
+      // 2.1.59: a new paragraph-start number is writable only after MAIN
+      // confirms live that no automatic number is there. This host has no
+      // native model, so the guarded write is refused before any assignment.
+      const expectedGuard = ((scenario as { guarded?: Record<string, string> }).guarded ?? {})[String(card.candidateIndex)];
       const reason = manualReviewReason(card);
       if (expectedManual !== undefined) {
         expect(reason).toContain(expectedManual);
         continue;
       }
       expect(reason).toBeNull();
+      expect(card.numberingGuard === true).toBe(expectedGuard !== undefined);
       const fresh = normalizeLineEndings(text);
       const resolved = resolveIssues({
         normalizedText: fresh.normalizedText,
@@ -54,11 +59,17 @@ describe('pilot review scenario corpus', () => {
       const outcome = await executeOneShotWrite({
         phase: 'write', rawStart: target.rawRange.start, rawEnd: target.rawRange.end,
         originalText: card.originalText, suggestedText: card.suggestedText,
+        ...(card.numberingGuard === true ? { numberingGuard: true as const } : {}),
       });
+      if (expectedGuard !== undefined) {
+        expect(outcome).toEqual({ ok: false, errorCode: 'boundary-unsupported', reason: expectedGuard });
+        continue;
+      }
       expect(outcome).toMatchObject({ ok: true, textAfter: text });
       acceptedCards++;
     }
     expect(text).toBe(scenario.expectedText);
-    expect(writeCount).toBe(acceptedCards);
+    // 2.1.67: separate changes inside one card are assigned one by one.
+    expect(writeCount).toBe((scenario as { expectedWrites?: number }).expectedWrites ?? acceptedCards);
   });
 });

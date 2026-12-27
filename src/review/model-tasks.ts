@@ -27,7 +27,15 @@ export function createModelTasks() {
         onAbort = () => reject(new Error('model-request-ended'));
         controller.signal.addEventListener('abort', onAbort, { once: true });
       });
-      try { return await Promise.race([job(controller.signal), cancelled]); }
+      let work: Promise<T>;
+      try {
+        work = job(controller.signal);
+      } catch (error) {
+        work = Promise.reject(error);
+      }
+      // Prevent unhandledrejection if cancellation wins the race before `work` rejects.
+      work.catch(() => undefined);
+      try { return await Promise.race([work, cancelled]); }
       finally {
         clearTimeout(task.lease); clearTimeout(deadline);
         controller.signal.removeEventListener('abort', onAbort);

@@ -36,4 +36,28 @@ describe('settings model discovery cache', () => {
     resolve[1]!(result); expect((await b)?.value).toEqual(result);
     expect(peak).toBe(2); expect(fetch).toHaveBeenCalledTimes(2);
   });
+  it('A-21: keeps the request across the gap between reserving and writing the new generation', async () => {
+    let done!: (reply: unknown) => void;
+    const cache = createModelDiscoveryCache(() => new Promise(resolve => { done = resolve; }));
+    cache.sync(new Map([['a', 'old']]));
+    const refresh = cache.load('a', true);
+    const rotating = new Set(['a']);
+    expect(cache.sync(new Map(), rotating)).toEqual([]);
+    expect(cache.sync(new Map([['a', 'new']]), rotating)).toEqual([]);
+    const reply = { ...result, credentialGeneration: 2 };
+    done(reply);
+    expect((await refresh)?.value).toEqual(reply);
+    expect(cache.sync(new Map([['a', 'new']]))).toEqual([]);
+    expect(cache.sync(new Map())).toEqual(['a']);
+  });
+
+  it('reports “no change” on the first manual refresh after a list was restored from storage', async () => {
+    const cache = createModelDiscoveryCache(async () => result);
+    cache.sync(new Map([['a', 'binding-1']]));
+    cache.remember('a', 'other-binding', result.models);
+    expect((await cache.load('a', true))?.unchanged).toBe(false);
+    cache.invalidate('a');
+    cache.remember('a', 'binding-1', result.models);
+    expect((await cache.load('a', true))?.unchanged).toBe(true);
+  });
 });

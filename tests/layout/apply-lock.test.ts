@@ -19,9 +19,10 @@ describe('shouldLockAfterLayoutApply', () => {
   it('does not lock on known pre-write error codes', () => {
     for (const error of PRE_WRITE_LAYOUT_APPLY_ERRORS) {
       expect(
-        shouldLockAfterLayoutApply({ stage: 'pre-write-failure' }),
+        shouldLockAfterLayoutApply({
+          stage: PRE_WRITE_LAYOUT_APPLY_ERRORS.includes(error) ? 'pre-write-failure' : 'unknown-failure',
+        }),
       ).toBe(false);
-      void error;
     }
     expect(PRE_WRITE_LAYOUT_APPLY_ERRORS).toEqual([
       'target-ambiguous',
@@ -50,10 +51,12 @@ describe('shouldLockAfterLayoutApply', () => {
       'apply-failed',
       'internal-error',
     ]) {
+      expect(PRE_WRITE_LAYOUT_APPLY_ERRORS.includes(error)).toBe(false);
       expect(
-        shouldLockAfterLayoutApply({ stage: 'unknown-failure' }),
+        shouldLockAfterLayoutApply({
+          stage: PRE_WRITE_LAYOUT_APPLY_ERRORS.includes(error) ? 'pre-write-failure' : 'unknown-failure',
+        }),
       ).toBe(true);
-      void error;
     }
   });
 });
