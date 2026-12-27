@@ -4,6 +4,7 @@
 
 | 路径 | 用途 |
 |---|---|
+| `live-fixtures/` | 真机实测样本工具：生成虚构公文样本，经 DocReview 后台注入用户授权清空重建的测试公文；用法见其 README |
 | `local-gateway/` | M3a 本机 Gateway Spike；默认 mock，live 会发起真实网络请求 |
 | `wps-desktop-addin/` | 本机 WPS 桌面版 JS 加载项 PoC（侧栏、读写、DeepSeek 跨域）；只在合成文档上运行 |
 | `wps-probe/unpacked/` | Chrome 唯一可选的探针加载目录；含宽泛权限和历史写测试 |

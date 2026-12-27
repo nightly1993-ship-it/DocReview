@@ -35,6 +35,7 @@ type DeepSeekReviewResult =
 - 上游 JSON 结构：`choices[0].message.content` 为模型 JSON 字符串；解析失败 → `upstream-failed`。
 - 模型 JSON 作为 candidate，覆盖 `requestId` 后过 Schema；失败 → `schema-invalid`；id 仍不匹配 → `request-id-mismatch`。
 - 提示词明确要求模型只输出受控 `ruleId` 集合，降低 `unknown-rule-id` 拒绝率。
+- 提示词要求每条建议指出具体的错误、歧义、前后不一致或不合规范之处，原文通顺、意思明确、符合公文用语习惯时不为换说法、调语气或用词偏好提出修改（2.1.69，用户 2026-11-11 要求；S1–S3 实测每篇约 1～3 条纯风格建议）。“充分提出有用的修改建议”的要求保留；效果以真实模型核稿为准，本地只核对提示词文字。
 
 ## 3. Key 存储
 

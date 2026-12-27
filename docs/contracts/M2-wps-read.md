@@ -96,7 +96,7 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 
 1. Isolated 生成 `requestId`，自投 `read-request`（精确 `targetOrigin = OA origin`）。
 2. 顶层 MAIN 校验来源（`event.source === window`、`event.origin === ownOrigin`）、在账本记录 `requestId`（重复拒绝；满则最终 `read-limit-exceeded`）。
-3. 等待有界 registration quiet period（`QUIET_PERIOD_MS = 600`），期间迟到 announce 被吸收进快照。
+3. 首次读取、上次读取失败或 registry epoch 变化后，等待有界 registration quiet period（`QUIET_PERIOD_MS = 600`），期间迟到 announce 被吸收进快照。2.1.56 起，只有同一 epoch 已完成成功读取，后续请求才省去重复等待；每次仍冻结新快照、重新读取全部分支，不复用旧正文。冻结后迟到 announce 仍使活动读取或已发布快照失效。
 4. 冻结 `registryEpoch` 与 registry 快照；本地顶层 frame 作为本地分支直接读取。
 5. 向快照中每个非本地 frame 的 `WindowProxy` 用其记录的精确 origin 发送 `frame-read-request`（绑定 `requestId`、该 frame 的 `frameInstanceId`、`maxTextLength`）。
 6. 每个 frame 只接受 `event.source === window.top`、批准 origin、`frameInstanceId` 等于自身的请求，读取后直接返回顶层 `frame-read-result`（回发目标用收到的 `event.origin`，即顶层 origin）。
@@ -148,11 +148,12 @@ interface DocumentSessionSnapshot {
 - **读取代次（generation）与原子提交**：每次 `startReading()`/`invalidate()` 递增代次。`acceptRawText` 先在局部变量完成规范化和 fingerprint，再在 fingerprint 完成后复核代次仍为当前代次且状态为 `reading`，才原子提交正文、规范化文本、fingerprint 与 `ready`；旧读取的成功或失败（含 fingerprint 拒绝）不得覆盖新读取。关闭侧栏或 Content Script invalidation 调用 `invalidate()`，使在途结果失效。
 - 会话 id 由 `createSecureRandomId()`（`crypto.randomUUID` 或 `crypto.getRandomValues`）生成，不可用时失败关闭；绝不离开当前页面。
 
-## 5. 侧栏（默认收起）
+## 5. 侧栏（默认收起，本标签页内记住展开）
 
 - 只允许顶层页面挂载一个 Shadow DOM 核稿 UI（`createShadowRootUi`，`alignment: 'top-right'`，`isolateEvents: true` 隔离键盘事件冒泡，CSS 内联于 Shadow Root，不产生 `web_accessible_resources`）。
 - **默认收起**：页面加载后只渲染一个固定尺寸、低遮挡的右侧中部“核稿”按钮（`aria-label` 展开 DocReview 核稿助手），不遮挡正文，也不与页面底部 OA 控件重叠；点击后展开 300px 侧栏。
-- 展开侧栏头部提供“收起”按钮（回到小型开关）与“关闭”按钮（永久移除整个 UI 并失效 session）。**收起只切换页面内存 UI 状态**：不重新读取、不新建 DocumentSession、不丢失当前 reading/ready/failed snapshot；展开/收起往返不重复挂载。刷新页面后默认回到收起状态（不使用 storage）。
+- 展开侧栏头部提供“收起”按钮（回到小型开关）与“关闭”按钮（永久移除整个 UI 并失效 session）。**收起只切换页面内存 UI 状态**：不重新读取、不新建 DocumentSession、不丢失当前 reading/ready/failed snapshot；展开/收起往返不重复挂载。
+- **记住展开状态**（2.1.69，用户 2026-11-11 同意；此前刷新后一律回到收起、不使用 storage）：用户点击展开时，在顶层页面本标签页的 `sessionStorage` 写入 `docreview.sidebar-pane=expanded`，点击收起时删除；页面加载时读到该值则直接以展开状态挂载（等同用户点开，按既有规则读取公文）。只在用户点击时读写这一个键，不存正文、建议、会话或任何公文信息；不使用扩展存储（内容脚本的扩展存储禁令不变）；存储不可用时按默认收起。新开标签页仍默认收起，关闭标签页即清除。纯函数 `readRememberedPane`/`rememberPane` 在 `src/ui/sidebar-state.ts`。
 - **展开面板不被顶部固定层遮挡且无视口约束冲突**：垂直位置与 z-index 由 `src/ui/sidebar-layout.ts` 的单一常量与公式提供——`SIDEBAR_SAFE_TOP_PX = 172`（低于当前 OA/WPS 固定顶部工具栏）、`SIDEBAR_SAFE_BOTTOM_GAP_PX = 8`、`SIDEBAR_MIN_HEIGHT_PX = 120`、`SIDEBAR_MIN_USABLE_HEIGHT_PX = 40`（视口高度 ≥48px 时保留的最小可用高度）、`SIDEBAR_MAX_Z_INDEX = 2147483647`（CSS 最大整数，不覆盖浏览器 UI）。`expandedSidebarStyle()` 以内联样式应用到展开面板；Shadow UI host（`wps-reader.content.tsx`）与收起的“核稿”按钮使用同一 `SIDEBAR_MAX_Z_INDEX`。
   - **单一同源 CSS 自定义属性**：`bottom`/`top`/`max-height`/`min-height` 全部读取同一组自定义属性，浏览器各自解析一次、永不互相矛盾：
     - `--docreview-sidebar-bottom = min(8px, 100vh)`；
@@ -190,3 +191,7 @@ interface DocumentSessionSnapshot {
 - 使用宿主viewSettings.utils.isRevisionHiddenChp判断应隐藏修订，结合既有隐藏区间，在本地字符串上取区间并集；没有关键词过滤、视图修改、修订接受/删除或宿主缓存更新。
 - 匹配构建但快照/元数据不一致失败关闭；未知构建维持既有公开API路径，不继承当前修复验收。
 - 处理仅改变读入快照；M4原始指纹、唯一定位、Range复核和写后验证继续，不增加修订区域自动写入能力，不对隐藏修订做猜测坐标补偿。
+
+## 2.1.56 接口初始化恢复
+
+顶层和子 frame 都在每次真正读取时从固定 `window.WPSOpenApi` 路径获取当前引用，同一次读取内部保持该引用；接口晚于 document_idle 初始化或替换后可由用户重新读取恢复。不增加接口初始化、任意方法转发或后台重试。

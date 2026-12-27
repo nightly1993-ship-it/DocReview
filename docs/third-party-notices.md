@@ -13,8 +13,12 @@ Provider service terms remain controlling. ChatGPT Plus/Codex and SuperGrok conn
 
 ## Bundled vendor logos (2.1.39)
 
-The SVG marks in `public/provider-icons` (except the project-owned custom icon) come from [LobeHub Icons](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons), MIT, retrieved 2026-09-30. Upstream names: openai, anthropic, google-color, deepseek-color, xai, bytedance-color, kimi-color, zai, minimax-color, openrouter. The ByteDance mark identifies the parent vendor of Ark.
+The SVG marks in `public/provider-icons` (except the project-owned custom icon) come from [LobeHub Icons](https://github.com/lobehub/lobe-icons/tree/master/packages/static-svg/icons), MIT, retrieved 2026-09-30 (`bailian-color` retrieved 2026-12-14). Upstream names: openai, anthropic, google-color, deepseek-color, xai, bailian-color, bytedance-color, kimi-color, zai, minimax-color, openrouter. The ByteDance mark identifies the parent vendor of Ark.
 
 The full copyright/license is shipped as `provider-icons/LICENSE.txt`. Brand marks belong to their respective owners. These are local static assets, with no remote requests or new runtime dependency.
 
 2.1.40 adjusts the Kimi SVG main stroke from white to #172033 for the light card background; its blue accent and geometry are unchanged.
+
+## Bundled runtime libraries (2.1.65)
+
+React and React-DOM 19.2.8 (Meta Platforms, Inc. and affiliates, MIT) are bundled into the extension's sidebar content script and settings page, and into the WPS desktop add-in's task pane. Their copyright and license are shipped as `third-party/react-LICENSE.txt` in the extension package and next to the desktop task pane (audit A-13; source `public/third-party/react-LICENSE.txt`).

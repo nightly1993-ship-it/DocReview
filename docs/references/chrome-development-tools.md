@@ -76,6 +76,8 @@ DISABLE_TELEMETRY=1 pnpm dlx modern-web-guidance@0.0.187 retrieve \
 
 ### 连接故障
 
+- **DocReview 从扩展列表消失（2026-11-05 排查）**：`chrome-devtools-mcp@1.9.0` 的 `reload_extension` 不是原地重载，而是对原路径再调用 CDP `Extensions.loadUnpacked`（`build/src/tools/extensions.js`）。这会把用户在扩展页手动加载的 DocReview 重新登记为调试会话装入的临时扩展：`Secure Preferences` 里不再有 `eggpallcomdofimbkpkcfghieabkeold` 条目，之后 Chrome 不再保留它，扩展就从列表消失（`Local Extension Settings` 下同 ID 的本地数据仍在）。2026-11-03/04 两个会话共调用该工具 20 余次，与用户两次“扩展没了”吻合。**禁用 `reload_extension`、`install_extension`、`uninstall_extension`**；构建后由用户在扩展页点重新加载，MCP 只做只读检查。消失后的恢复：扩展页开发者模式 →“加载已解压的扩展程序”→ 选 `.output/chrome-mv3`；ID 固定，原有设置通常保留，若 Key 丢失重新填写。
+
 - 工具列表没有 `chrome-devtools`：先核对 `codex mcp get chrome-devtools`，然后重新加载客户端/MCP；避免重复注册。
 - 已有工具但连接失败：确认正在运行目标 Chrome，检查上述浏览器开关和当次允许连接提示。不要自动关闭用户 Chrome 或创建另一个无 OA 登录的配置目录来掩盖问题。
 - 运行时路径失效：重新调用 `load_workspace_dependencies`，只更新此 MCP 的命令/环境路径。

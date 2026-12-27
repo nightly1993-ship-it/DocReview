@@ -37,7 +37,7 @@ MV3 Background
 | `src/review/gateway/` | Gateway DTO、上限、Schema、错误和客户端 |
 | `src/review/provider/` | 模型目录、Provider Profile/Store、API Adapter 和思考级别 |
 | `src/review/auth/` | Device Auth、OAuth、刷新和禁止重定向的请求封装 |
-| `src/layout/` | 版式模板、docx 指标解析、分类、比对和报告 |
+| `src/layout/` | 版式模板、比对、报告、套用锁定判断；已保存 docx 只留给核稿编号回退（2.1.60） |
 | `src/wps/` | frame 注册、读取协议和定向 one-shot 执行 |
 | `src/ui/` | 侧栏状态、布局和展示 |
 | `src/testing/review/` | 仅供自动化使用的 Gateway/核稿 Fake |
@@ -96,10 +96,8 @@ WPS 正文 → 本地快照/指纹 → 模型建议
 ### 版式检查与套用
 
 ```text
-检查：当前编辑器有效格式（单 frame one-shot MAIN 只读）
-    + OA 同源已保存 docx（内存解析）→ 两种来源分列的 GB/T 9704 报告
-套用：用户点击 → 本地结构识别 → 单 frame one-shot MAIN → 自动只读复核
-→ 用户手动保存、刷新 → 再次读取已保存 docx 复核
+检查：当前编辑器有效格式与 PageSetup（单 frame one-shot MAIN 只读）→ GB/T 9704 报告
+套用：用户点击 → 单 frame one-shot MAIN（结构识别与写入在注入函数内）→ 自动只读复核
 ```
 
-文本与版式 transaction 相互独立；任何套用结果都不能直接替代保存后复核。
+2.1.60 起格式检查与套用复核只依据当前编辑器，不再读取已保存 docx。文本与版式 transaction 相互独立；保存由用户决定。

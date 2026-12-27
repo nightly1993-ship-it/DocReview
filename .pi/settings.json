@@ -1,6 +1,0 @@
-{
-  "subagent": {
-    "model": "zai-coding-cn/glm-5.3-flash",
-    "thinking": "max"
-  }
-}

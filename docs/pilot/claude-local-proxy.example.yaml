@@ -1,0 +1,47 @@
+# CLIProxyAPI v8.0.23 review template. Do not run with the placeholder key.
+# See claude-local-proxy.md before installation/login. No real credentials here.
+config-version: 8
+server:
+  host: "127.0.0.1"
+  port: 8317
+  # Required: disabling request-log alone still permits error-body files.
+  commercial-mode: true
+management:
+  allow-remote: false
+  secret-key: ""
+  disable-control-panel: true
+  disable-auto-update-panel: true
+access:
+  api-keys:
+    - "REPLACE_WITH_A_RANDOM_LOCAL_ACCESS_KEY"
+oauth:
+  # Keep only the user's Claude account here; no other provider credentials.
+  auth-dir: "~/.docreview-claude-proxy/auth"
+routing:
+  strategy: "fill-first"
+  session-affinity: false
+  retry:
+    request-retry: 0
+    max-retry-credentials: 1
+    max-retry-interval: 0
+  cooldown:
+    save-cooldown-status: false
+requests:
+  passthrough-headers: false
+  streaming:
+    bootstrap-retries: 0
+upstream:
+  claude:
+    disable-claude-cloak-mode: true
+    disable-cloaking-model-list: true
+observability:
+  logs:
+    debug: false
+    logging-to-file: false
+    request-log: false
+  usage:
+    usage-statistics-enabled: false
+  pprof:
+    enable: false
+multimedia:
+  disable-image-generation: true

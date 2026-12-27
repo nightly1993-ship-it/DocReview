@@ -53,7 +53,10 @@
 | 评估未批准的新依赖、替换既有选型或核对许可证 | `docs/research/open-source-summary.md` |
 | 实现已有 Contract/Schema | 只读该 Contract，不读其他 Contract |
 | 跨会话恢复、继续历史工作 | `docs/project-log.md` 最新一条；不替代当前 Task Card |
+| WPS 桌面版（`wps-desktop/`）开发、同步网页版改动、桌面版调试 | `wps-desktop/SYNC.md`；范围与阶段看 `wps-desktop/PLAN.md` |
 | 追溯旧决策或解释历史冲突 | `docs/archive/` 中的相关文件 |
+
+网页扩展与 WPS 桌面版共用 `src/` 中不含扩展 API 的模块。改网页版时，与宿主无关的新逻辑优先放在共享层（`src/review/core/`、`src/layout/`、`src/document/` 等），`src/wps/`、`entrypoints/` 只做宿主读写与接线；`pnpm check` 报桌面版边界错误时，把扩展 API 调用移出共享模块，不为此改桌面版。平时不需要同步桌面版。
 
 禁止默认读取 `docs/archive/`、完整研究报告、全部 ADR 或全部 Contract。`AGENTS.md` 负责路由、授权和停止条件；产品范围在 `PROJECT.md`，代码协议在对应 Contract/ADR，历史归档不能覆盖当前基线。
 
@@ -74,22 +77,21 @@
 
 主 Agent 始终负责范围判断、最终审查、门禁证据和交付结论。同一工作区同一时刻最多一个 Writer。
 
-本项目只使用 Pi 内置子代理（`Agent`：`explore` / `general-purpose` / `plan`）。不要使用 `pi-subagents`。编码和修复的子代理一律称 Writer，启动类型为 `general-purpose`。
+子代理使用当前客户端自带的能力：只读侦察、方案设计和编码各一类。编码和修复的子代理一律称 Writer。
 
 - 主 Agent 可以直接完成只读、文档、配置或低风险本地改动。
 - 编码和修复需要分工时，委托一个 Writer；委托是优化手段，不是完成条件。
-- 代码库侦察用 `explore`；设计方案用 `plan`。不为了仪式感再叠 Planner、Reviewer、Security Reviewer 或多层工作流。
+- 代码库侦察用只读侦察子代理；设计方案用方案子代理。不为了仪式感再叠 Planner、Reviewer、Security Reviewer 或多层工作流。
 - 独立只读审查仅在用户要求，或第二视角能显著降低风险且工具确实可用时采用；最多一个，仍由主 Agent 做最终判断。
-- 默认前台等待子代理结果。只有用户明确要求后台运行时才 `run_in_background`；此时必须记录真实 `agent_id`，并用 `get_subagent_result` 收回结果。
-- 启动任何内置子代理时，必须带上 `.pi/settings.json` 中的 `model` 与 `thinking`；不得省略、不得改用其他 Provider 或型号。
+- 默认前台等待子代理结果。只有用户明确要求后台运行时才放到后台；此时记录客户端返回的真实任务标识，并在交付前收回结果。
 - 能力不可用时由主 Agent 继续完成安全范围内的工作，不等待不存在的事件，也不把工具缺失误判成任务失败。
 - 只有确认存在阻塞缺陷时才启动修复 Writer。修复后由主 Agent 定向复核，不因预期中的工具限制额外升级流程。
 
 ### 模型选择
 
 - 主会话模型由用户当前选择决定，本文件不固定。
-- 子代理（Writer / `explore` / `plan`）固定为智谱清言 Coding Plan：`zai-coding-cn/glm-5.3-flash`，思考强度 `max`。以 `.pi/settings.json` 为准；未经用户明确要求不得改掉。
-- 用户明确要求 GPT-6 Astra 且运行时支持时，主会话使用 `gpt-6-astra`；这不自动改变子代理型号。
+- 子代理型号按当前客户端的配置，本文件不固定。
+- 用户明确要求 GPT-6 Astra 且运行时支持时，主会话使用 `gpt-6-astra`。
 - 模型能力越强，越应减少流程性约束而增加结果、边界和证据要求：让模型自行填补普通空缺，把问题集中在会改变结果的选择上。
 
 ## 4. Task Card、检查与证据

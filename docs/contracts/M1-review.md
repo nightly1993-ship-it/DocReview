@@ -26,7 +26,7 @@ interface GatewayReviewRequest {
   profile: string;
   locale: string;
   numbering?: {
-    source: 'saved-docx';
+    source: 'saved-docx' | 'live-editor';
     paragraphs: readonly { line: number; level: number; pattern?: string; label?: string }[];
   };
 }
@@ -35,6 +35,7 @@ interface GatewayReviewRequest {
 - 四个必需字段，加可选 `numbering`（用户 2026-09-10 授权补齐自动编号识别）；Builder 每次构建全新对象，绝不展开 session/文档对象。旧四字段仍有效。
 - 编号只含已保存 DOCX 正文与本次核稿正文一致时的段首 LF 行号、0–8 层级、可选 ≤64 字编号模板与实际序号 label；最多 2000 项，行号严格递增且不越正文行数。`%1` 等只存在于模板；label 由本地受支持的格式/起始/重启规则计算，未知时省略。numId、styleId、文件字节/URL 等不发送。
 - 额外键、稀疏数组、accessor、symbol、非法数值/模板/label 拒绝。编号是辅助语义，只进入模型阅读数据的独立编号字段，绝不加进 text、原文摘录、指纹或 WPS Range；缺失/空数组不授权自动补号。
+- 2.1.59：`live-editor` 为已核对构建上编辑器实时显示的编号（与本次正文逐字比对后映射行号），`saved-docx` 为已保存文件推算。补号是否可写由写入时的实时确认决定（M4「编号修改」），不由本字段授权。响应 Schema 不变：模型修改自动编号时以“编号 + 该段开头文字”作为 `originalText`，由本地识别为编号修改，不改变 text、指纹或 Range 的来源。
 - `text` 必须是行尾归一化文本（不含 `\r`）。
 - `requestId`：1–64 ASCII，匹配 `[A-Za-z0-9_-]+`。
 - `profile`：1–64 字符，必须存在于注入的本地已批准 Profile 集合。

@@ -1,0 +1,35 @@
+# WPS 桌面版同步网页版 2.1.69 与 2026-12-27 审计修复
+
+- **目标**：将网页版 `2.1.63` 至 `2.1.69`（含 `2026-12-27` 审查修复）中适用于桌面版的功能与安全修复同步移植到 `wps-desktop/`，同时清理 3 份历史审查文档中的本机绝对路径，完成全量检查后提交并推送至 `origin/main`。
+- **状态**：已完成（2026-12-27；全量 lint/typecheck/测试/双端构建/场景回归/门禁/sync report 均通过，新增 `Font.Color` 与 `TrailingCharacter` 待真实 WPS Mac 12.1 验收）
+- **范围**：
+  - `wps-desktop/src/layout/`（`live-rules.ts`、`layout-reader.ts`、`text-plan.ts`、`layout-apply.ts`）与 `wps-desktop/src/host/wps-runtime.ts`
+  - `wps-desktop/src/host/`（`document-host.ts`、`text-write.ts`、`reveal.ts`、`numbering-read.ts`、`numbering-convert.ts`）
+  - `wps-desktop/src/model/desktop-reviewer.ts`、`wps-desktop/src/review/review-controller.ts`
+  - `wps-desktop/src/taskpane/`（`ReviewPanel.tsx`、`LayoutPanel.tsx`、`App.tsx`、`main.tsx`、`taskpane.css`）
+  - `wps-desktop/src/debug/`（`diagnostics.ts`、`self-test.ts`）
+  - `tests/wps-desktop/` 回归测试与模拟宿主更新
+  - `wps-desktop/version.json`（`0.12.6`）、`wps-desktop/sync-baseline.json`、`PROJECT.md`
+  - 3 份历史审查文档绝对路径脱敏：`docs/reviews/code-review-20261009.md`、`docs/reviews/review-fixes-20261010.md`、`docs/reviews/web-audit-20261214.md`
+- **非目标**：
+  - 多厂商 / OAuth / 订阅代理（桌面版保持仅 DeepSeek API）
+  - 跨段写入、修订开启下自动编号转换、表格适应宽度 COM 探测
+  - 运行 `pnpm desktop:release` 安装到本机 WPS
+  - 修改 `docs/tasks/current.md`
+- **允许修改**：上述桌面版目录、对应测试、`wps-desktop/version.json`、`wps-desktop/sync-baseline.json`、`PROJECT.md` 及 3 份历史审查文档。
+- **安全不变量**：
+  - 保留桌面版先行能力：`titleExtent`/`live-title-gap`、`numberFontCheck`/`writeNumberFonts`、`visibleParagraphIndices`、`visibleCharacter`、`UndoRecord`/`ScreenUpdating`、A4 `PAGE` 尺寸与 GB/T 9704 页边距。
+  - 桌面版不引入 `src/wps/*`、`entrypoints/*`、`wxt`、`chrome.*`、`browser.*`；`taskpane.css` 兼容 Chromium 104。
+  - 不持久化正文、对话或模型原始输出；诊断日志仅记录白名单枚举与数值，过滤疑似密钥/URL 的模型名。
+  - 合成测试通过不等于真实 WPS Mac 12.1 验收通过（如 `Font.Color`、`TrailingCharacter` 仍待真机验收）。
+- **验收标准**：
+  - `node scripts/desktop-sync.mjs report` 报告 0 manual-port / 0 auto-applied 漂移；
+  - 3 份历史审查文档无本机用户目录绝对路径残留；
+  - 全量检查通过且代码干净推送至 `origin/main`。
+- **必须运行的测试**：
+  - `corepack pnpm check`
+  - `corepack pnpm test:scenarios`
+  - `node scripts/desktop-boundary-gate.mjs`
+  - `node scripts/main-world-write-gate.mjs`
+  - `node scripts/review-benchmark.mjs --self-check`
+  - `node scripts/desktop-sync.mjs report`

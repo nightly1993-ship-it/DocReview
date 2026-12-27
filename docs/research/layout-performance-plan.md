@@ -64,7 +64,7 @@ AI核稿应单独优化。此前诊断301.6秒中299.1秒在模型请求往返�
 ## 依据
 
 - src/wps/one-shot-layout-apply.ts：属性写入、兼容分支、分组与等待。
-- src/layout/docx-paragraph-metrics.ts：单次解包的复用机会。
+- src/layout/docx-paragraph-metrics.ts：单次解包的复用机会（该模块已随 2.1.60 删除，仅作历史依据）。
 - docs/contracts/M8-format-apply.md：当前作用范围、批次及失败约束。
 - docs/research/wps-spacing-command-path.md：原生段距命令及保存证据。
 - [WPS Range](https://open.wps.cn/documents/app-integration-dev/docs-center/online-preview-edit/client/Word/Range)：显式起止范围及其Font/ParagraphFormat对象；文档能力仍须当前宿主核验。
