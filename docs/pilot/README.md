@@ -1,6 +1,6 @@
 # 真实场景持续迭代
 
-当前候选版本见 `PROJECT.md` 的“扩展候选版本”与 `CHANGELOG.md` 首条，待验收项见 `docs/tasks/current.md`。功能覆盖 M9，处于真实场景稳定性完善阶段，不代表全面验收或已对外发布。产品范围仍以 `PROJECT.md` 为准。
+当前候选版本见 `PROJECT.md` 的“扩展候选版本”与 `CHANGELOG.md` 首条，待验收项见人工验收矩阵（`acceptance.md`）及最近任务归档（活动任务见 `docs/tasks/current.md`）。功能覆盖 M9，处于真实场景稳定性完善阶段，不代表全面验收或已对外发布。产品范围仍以 `PROJECT.md` 为准。
 
 ## 每轮闭环
 

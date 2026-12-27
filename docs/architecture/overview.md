@@ -48,9 +48,9 @@ MV3 Background
 
 实验目录只由定向测试或人工诊断使用，正式产品不得依赖。Review 根目录不再放置单一子域的实现；跨域依赖应指向明确子域，不新增 barrel 或兼容转发。
 
-## WPS 桌面版（筹备）
+## WPS 桌面版
 
-`wps-desktop/` 是本机 WPS JS 加载项，与 Chrome 扩展同仓库、分开构建（`.output/wps-desktop`）。依赖规则：
+`wps-desktop/` 是本机 WPS JS 加载项，与 Chrome 扩展同仓库、分开构建（检查构建 `.output/wps-desktop-check`，发布构建 `.output/wps-desktop`）。依赖规则：
 
 - 桌面版只能引用不含扩展 API 的共享模块（如 `src/document/`、`src/review/core/`），不得引用 `src/wps/`、`entrypoints/`、WXT，也不得间接用到 `browser`/`chrome`；
 - 扩展代码不得引用 `wps-desktop/`；

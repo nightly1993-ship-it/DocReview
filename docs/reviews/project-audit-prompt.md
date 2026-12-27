@@ -17,7 +17,7 @@
 
 ## 二、先读
 
-1. `AGENTS.md`、`CLAUDE.md`、`PROJECT.md`（特别是 §4 安全不变量、§5 权限与网络边界）
+1. `AGENTS.md`、`PROJECT.md`（特别是 §4 安全不变量、§5 权限与网络边界）
 2. `docs/tasks/current.md`、`docs/project-log.md` 最新一条、`CHANGELOG.md` 最近几个版本
 3. `docs/architecture/overview.md`、`docs/adr/` 全部、`docs/contracts/` 全部
 4. `docs/evidence/poc.md`（用来核对哪些能力被写成“已验证”）

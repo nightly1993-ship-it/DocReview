@@ -135,7 +135,6 @@ Task Card 用来锁定实现范围，不是每一步的审批表。建议字段�
 - Modern Web Guidance 命令使用 `DISABLE_TELEMETRY=1 pnpm dlx modern-web-guidance@0.0.187 search "一般技术检索词"`，命中后用同版本 `retrieve "指南id"`。不提交正文、OA URL 或项目业务数据；更新按开发工具变更评估。若当前 shell 没有 Node/pnpm，先使用 Codex 的 `load_workspace_dependencies` 获取已有运行时，不重复安装环境。
 - 本机 `~/.codex/config.toml` 已补齐 `chrome-devtools` MCP（1.9.0），启用 `--categoryExtensions` 与 `--autoConnect`，关闭 usage-statistics、performance-crux、自动更新检查，开启敏感网络头脱敏。每次会话以实际工具可用性为准，不能仅凭本文件认定连接成功。浏览器端授权仍由用户完成；连接失败不等于插件失败。
 - 此后扩展功能优化、故障排查和性能调试默认结合这些工具：先查适用的官方技能/指南，再用 DevTools 核对已加载扩展版本、目标页面、控制台和消息/网络状态；性能问题区分模型阶段耗时与前端主线程耗时。只检查本任务相关页面，输出优先保留错误码、字段形状和数值；真实正文、Key、完整鉴权头及模型原始输出不进入日志/磁盘文件。
-- Claude 客户端通过 `CLAUDE.md`、`.claude/skills/`（软链接到 `.agents/skills/`）和项目级 `.mcp.json` 使用同一套技能与 DevTools MCP。
 - 连接步骤、验证结果与排障命令见 `docs/references/chrome-development-tools.md`。工具未加载时先检查配置及客户端加载状态，不重复添加服务；项目里已存在的官方技能不重复安装。
 - 官方技能的通用存储/发布建议不覆盖本项目要求：正文、模型原始输出和写事务不持久化；不重放写入、不自动保存；不因文档建议而新增生产权限。商店发布不属于本轮范围。
 - 调试先检查运行版本、数值来源诊断、阶段耗时；只读操作优先。对真实公文的写入、保存边界仍遵循本文件及 M4/M8。

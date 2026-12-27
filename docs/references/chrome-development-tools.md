@@ -15,22 +15,6 @@
 
 本轮检查发现旧项目规则曾记录 MCP 已配置，但当前用户配置只有 `node_repl`，没有 `chrome-devtools`。现已补齐服务；修改前备份为 `~/.codex/config.toml.before-chrome-devtools-20260928-143424`，并比较解析后的 TOML，确认其他配置保持原值。
 
-### Claude 接入（2026-10-02）
-
-| 组件 | 位置 | 验证 |
-|---|---|---|
-| 技能 | `.claude/skills/chrome-extensions`、`.claude/skills/modern-web-guidance` → 软链接到 `.agents/skills/` | 与 `modern-web-guidance@0.0.191` 包内 `chrome-extensions` 24 个文件 SHA-256 全部一致；`--skill-version` 仍为 `2026_09_04-7de96777`，无需更新 |
-| DevTools MCP | 项目根 `.mcp.json`（Claude Code 项目级） | 与 Codex 同为 `chrome-devtools-mcp@1.9.0` 及相同隐私参数；独立启动握手成功，34 项工具含 `list_extensions`、`reload_extension`、`trigger_extension_action` |
-| 规则入口 | `CLAUDE.md` 导入 `AGENTS.md` | Claude 专用差异只写在 `CLAUDE.md` |
-
-- Claude Code：在仓库内启动后批准项目 MCP（`/mcp` 可查看状态）；浏览器授权步骤同下文。
-- Claude 桌面版（Cowork）不读取项目 `.mcp.json`。2026-10-02 已在 `~/Library/Application Support/Claude/claude_desktop_config.json` 加入 `chrome-devtools`（改前备份为同目录 `.bak-*`），命令为 `/bin/bash DocReview/.claude/chrome-devtools-mcp.sh`，由它 exec 到 `.claude/chrome-devtools-mcp-launcher.mjs`。
-  - 关键限制：Claude 通过 `Claude.app/Contents/Helpers/disclaimer` 启动本地 MCP，**不继承 Claude 的 TCC 权限**；给 Claude 开完全磁盘访问权限无效。Chrome 资料夹受 TCC 保护，读 `DevToolsActivePort` 返回 EPERM；Chrome 147+ 默认资料夹的 `/json/version` 返回 404，不能绕开端口文件。
-  - 现行做法：用户已给 `~/.local/share/mise/installs/node/24.21.0/bin/node` 开完全磁盘访问权限。启动器在 node 进程内检查端口文件：可读 → `--autoConnect` 连日常 Chrome；不可读（如 Node 升级后授权失效）→ `--userDataDir ~/.cache/chrome-devtools-mcp/docreview-profile` 启动独立调试 Chrome。
-  - 日志：`.output/claude-setup/chrome-devtools-mcp.log`（只记时间、node 路径与模式，及 MCP stderr）。2026-10-02 验证 `list_extensions` 成功，确认 DocReview 2.1.42 已启用。
-  - 撤除：系统设置里关闭 node 的完全磁盘访问权限（自动退回独立 Chrome）；或从 Claude 配置删除 `chrome-devtools` 项。
-- 官方页面写法为 `claude mcp add chrome-devtools --scope project -- npx chrome-devtools-mcp@latest --categoryExtensions --autoConnect`；本项目固定版本并关闭统计/CrUX/更新检查、开启敏感头脱敏，升级（当前最新 1.10.1）按开发工具变更评估。
-
 ### MCP 启动方式
 
 使用本机 Codex 已提供的 Node/pnpm，以绝对路径启动固定版本，避免桌面进程找不到终端 PATH。注册服务执行的等价命令为：
@@ -90,4 +74,4 @@ DISABLE_TELEMETRY=1 pnpm dlx modern-web-guidance@0.0.187 retrieve \
 - [Chrome DevTools：客户端配置](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/client-configurations.md)
 - [Codex：MCP 配置](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
 
-本文件记录开发环境接入；真实写入验收使用 `docs/tasks/current.md`。
+本文件记录开发环境接入；真实写入验收见 `docs/pilot/acceptance.md` 与当前活动任务卡。

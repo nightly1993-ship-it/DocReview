@@ -10,7 +10,7 @@
 
 1. 由用户在 `chrome://extensions` 找到 DocReview，确认加载目录是 `.output/chrome-mv3`，点击“重新加载”。不要卸载或清理扩展存储。
 2. 先保存公文里需要保留的改动，再刷新整个公文页，确认侧栏显示的运行版本与当前候选一致，避免旧页继续运行旧脚本。
-3. 按 `docs/tasks/current.md` 的待验收项在测试公文/副本中验收。AI 对话只讨论；套用后由用户保存、刷新再检查已保存来源。
+3. 按 `docs/pilot/acceptance.md`（及活动任务卡或最近归档任务卡）的待验收项在测试公文/副本中验收。AI 对话只讨论；套用后自动按当前编辑器复查，是否保存由用户决定。
 
 扩展 ID 自 2.1.46 起固定为 `eggpallcomdofimbkpkcfghieabkeold`，与安装目录无关（见 `fixed-id-migration.md`）。
 
@@ -28,5 +28,5 @@
 
 1. 更新 package.json 的数字版本以及 config/manifest.ts 的 version_name，记录本轮变更。
 2. 覆盖构建前，把当前 `.output/chrome-mv3` 复制到 `.output/backups/chrome-mv3-<旧版本>-before-<任务>-<日期>`。
-3. 运行 `pnpm check`；只把实际通过的结果记入 `CHANGELOG.md` 与 `docs/tasks/current.md`。构建校验会检查 MV3 权限、脚本和打包内容。
+3. 运行 `pnpm check`；只把实际通过的结果记入 `CHANGELOG.md` 与对应任务卡（`docs/tasks/current.md` 或任务归档）。构建校验会检查 MV3 权限、脚本和打包内容。
 4. 通过人工矩阵后再决定是否标记稳定或扩大试用；提交、推送按用户要求进行，不自动发布或更新别人的扩展。

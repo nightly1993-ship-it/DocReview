@@ -22,7 +22,7 @@ export default defineConfig(
     },
   },
   {
-    files: ['scripts/**/*.mjs', '.claude/**/*.mjs'],
+    files: ['scripts/**/*.mjs'],
     languageOptions: {
       globals: {
         console: 'readonly',

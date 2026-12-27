@@ -4,7 +4,7 @@
 
 ## 当前试用
 
-当前候选版本以 [`PROJECT.md`](PROJECT.md) 的“扩展候选版本”和 [`CHANGELOG.md`](CHANGELOG.md) 首条为准，真实场景验收尚未完成；待验收项见 [`docs/tasks/current.md`](docs/tasks/current.md)。
+当前候选版本以 [`PROJECT.md`](PROJECT.md) 的“扩展候选版本”和 [`CHANGELOG.md`](CHANGELOG.md) 首条为准，真实场景验收尚未完成；待验收项见 [`docs/pilot/acceptance.md`](docs/pilot/acceptance.md) 与最近归档的任务卡（`docs/archive/tasks/`，活动任务时见 `docs/tasks/current.md`）。
 
 - [迭代与验收入口](docs/pilot/README.md)
 - [安装、更新和回退](docs/pilot/installation.md)
@@ -22,7 +22,7 @@ pnpm check
 ```
 
 - `pnpm dev`：启动 WXT 开发环境；
-- `pnpm check`：依次执行 lint、typecheck、test 和 build；
+- `pnpm check`：依次执行 lint、typecheck、test、build 和 desktop:build；
 - 正式构建输出位于 `.output/chrome-mv3/`。
 
 ## 目录
@@ -38,6 +38,7 @@ pnpm check
 | `src/testing/` | 按 `review/` 和 `wps/` 隔离的自动化 Fake |
 | `tests/` | 与产品分域对应的自动化测试和夹具 |
 | `experiments/` | 不进入正式构建的本机 Gateway Spike 与 OA/WPS 探针 |
+| `wps-desktop/` | WPS 桌面版 JS 加载项源码、脚本与同步基线（详见 [`wps-desktop/README.md`](wps-desktop/README.md)） |
 | `docs/` | 架构、决策、合同、证据、任务和历史文档 |
 
 实验项目的运行边界见 [`experiments/README.md`](experiments/README.md)。

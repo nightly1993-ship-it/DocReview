@@ -1,6 +1,6 @@
 # DocReview WPS 桌面版
 
-本机安装的 WPS 中运行的 JS 加载项（功能区按钮 + 右侧任务窗格）。当前为 D3（部分）：「AI 核稿」页填写 DeepSeek Key（右键粘贴）后核稿，按正文位置显示建议卡，单条接受或一键接受（逐条写前复核、写后复读，出错即停）、忽略，Key 只在侧栏内存；「版式检查」页按 GB/T 9704 检查当前文档，并可「套用标准格式」（只改格式、确认后执行、自动复查）。
+本机安装的 WPS 中运行的 JS 加载项（功能区按钮 + 右侧任务窗格）。当前版本 `0.12.6`（D0–D3 已实现，已同步至网页版 `2.1.69`）：「AI 核稿」页填写 DeepSeek Key（右键粘贴，按厂商保存在本机侧栏 `localStorage`）后核稿，按正文位置显示建议卡，支持单条接受、一键接受（逐条写前复核、写后复读，结构性拒写自动跳过，异常即停锁定）、定位与忽略；「格式规范」页按 GB/T 9704 检查当前文档（含编号字体与字体颜色），并可「一键规范」（调整格式白名单、字体颜色黑字、编号字体、空行、空格与全角/半角标点数字，确认后执行并自动复查）。
 
 - 移植范围、阶段和待决事项：[PLAN.md](PLAN.md)
 - 网页版改动如何带到桌面版、调试与排障：[SYNC.md](SYNC.md)
@@ -12,9 +12,9 @@
 | `index.html`、`src/addin/` | WPS 隐藏加载的入口页；`ribbon.xml` 的回调（打开/收起任务窗格） |
 | `taskpane.html`、`src/taskpane/` | 任务窗格（React） |
 | `src/host/` | WPS 对象模型的最小类型、读取与受保护的单处写入；只在这里接触 `wps` 全局对象 |
-| `src/model/` | DeepSeek 设置与调用（复用网页版模型调用器与传输），Key 仅内存 |
+| `src/model/` | DeepSeek 设置与调用（复用网页版模型调用器与传输），Key 按厂商保存在本机侧栏 `localStorage` |
 | `src/review/` | 核稿流程控制器：读取→请求→复读→建议卡→接受门禁 |
-| `src/layout/` | 版式检查：对象模型读取与单位换算（`layout-reader.ts`）、移植自网页版的规则（`live-rules.ts`）；只改格式的套用（`layout-apply.ts`） |
+| `src/layout/` | 版式检查：对象模型读取与单位换算（`layout-reader.ts`）、移植自网页版的规则（`live-rules.ts`）；格式与空行/空格/全半角套用（`layout-apply.ts`、`text-plan.ts`） |
 | `src/debug/` | 白名单诊断事件、复制诊断信息、`window.DocReviewDesktopDebug` |
 | `src/build-info.ts` | 构建时注入的版本与同步基线 |
 | `src/update/` | 侧栏检测新发布并提示「立即更新」 |
@@ -46,7 +46,7 @@ pnpm desktop:release
 
 然后从菜单「WPS Office → 退出 WPS Office」完全退出再打开（Mac 上关窗口不会退出进程）。首次加载 WPS 会问「是否信任」，点「确定」即可；之后的更新不再询问（只有功能区本身改了才会再问一次，见 `SYNC.md`）。功能区出现「公文助手」选项卡，点「打开助手」。
 
-Claude 的 shell 里用 `pnpm_config_verify_deps_before_run=false corepack pnpm <脚本>` 代替 `pnpm <脚本>`（见根目录 `CLAUDE.md`）。
+若当前 shell 未直接安装 `pnpm`，可用 `pnpm_config_verify_deps_before_run=false corepack pnpm <脚本>` 代替 `pnpm <脚本>`。
 
 ## 与网页扩展的边界
 
