@@ -19,6 +19,7 @@
  * - `target-changed`: the frame holds another document (nothing injected);
  * - `no-wps-api`: the injected script could not read `Application` (first
  *   check, before page margins);
+ * - `read-only`: refused before touching page margins or paragraphs;
  * - `payload-invalid`: the request never reached the layout applier.
  * `api-unsupported` is deliberately NOT listed: the paragraphs-collection
  * check that raises it runs after `applyPageMargins` has already written.
@@ -27,6 +28,7 @@ export const PRE_WRITE_LAYOUT_APPLY_ERRORS: readonly string[] = [
   'target-ambiguous',
   'target-changed',
   'no-wps-api',
+  'read-only',
   'payload-invalid',
 ] as const;
 

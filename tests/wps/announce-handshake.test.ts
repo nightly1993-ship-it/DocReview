@@ -84,11 +84,11 @@ describe('shouldAcceptAck (child side)', () => {
     ).toBe(false);
   });
 
-  it('rejects an ack from an unapproved origin', () => {
+  it.each(['http://evil.example:8089', WPS_ORIGIN, 'http://10.20.11.21:65501'])('rejects an ack from a non-OA origin %s', (eventOrigin) => {
     expect(
       shouldAcceptAck({
         eventSourceIsTop: true,
-        eventOrigin: 'http://evil.example:8089',
+        eventOrigin,
         ackFrameInstanceId: 'frame-1',
         ownFrameInstanceId: 'frame-1',
       }),

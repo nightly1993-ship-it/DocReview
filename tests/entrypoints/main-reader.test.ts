@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 vi.mock('wxt/utils/define-content-script', () => ({ defineContentScript: (value: unknown) => value }));
 import reader from '../../entrypoints/wps-reader-main.content';
 import {
-  createReadRequest, createFrameAnnounce, createFrameDepart, createFrameReadResultFail,
+  createReadRequest, createFrameAnnounce, createFrameDepart, createFrameReadResultFail, createFrameReadResultOk,
 } from '../../src/wps/read-protocol';
 
 const ORIGIN = 'http://192.168.1.2:8089';
@@ -29,6 +29,20 @@ function harness() {
 
 beforeEach(() => vi.useFakeTimers());
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+
+it.each([CHILD_ORIGIN, 'http://10.20.11.21:65501'])('reads from a registered WPS child at %s through the OA wrapper', async (origin) => {
+  const h = harness();
+  const wrapper = { postMessage: vi.fn() };
+  const editor = { postMessage: vi.fn() };
+  h.emit(createFrameAnnounce('wrapper'), wrapper, ORIGIN);
+  h.emit(createFrameAnnounce('editor'), editor, origin);
+  h.read('nested');
+  await vi.advanceTimersByTimeAsync(600);
+  expect(editor.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'frame-read-request' }), origin);
+  h.emit(createFrameReadResultFail('nested', 'wrapper', 'no-wps-api'), wrapper, ORIGIN);
+  h.emit(createFrameReadResultOk('nested', 'editor', '合成正文'), editor, origin);
+  expect(h.output.at(-1)).toMatchObject({ type: 'read-result', requestId: 'nested', ok: true, text: '合成正文' });
+});
 
 it('reads an API initialized after the reader started, including retry after failure', async () => {
   const h = harness();
@@ -111,4 +125,57 @@ it('fails closed if the late-initializing host API getter throws', async () => {
   h.read('getterfailure1');
   await vi.advanceTimersByTimeAsync(600);
   expect(h.output.at(-1)).toMatchObject({ requestId: 'getterfailure1', ok: false, errorCode: 'unknown' });
+});
+
+it('retires detached preview proxies on the next read, never from a frozen snapshot', async () => {
+  const h = harness();
+  const old = { postMessage: vi.fn(), closed: false, parent: window as Window | null };
+  const editor = { postMessage: vi.fn(), closed: false, parent: window };
+  const origin = 'http://10.20.11.21:65501';
+  h.emit(createFrameAnnounce('oldpreview'), old, origin);
+  h.emit(createFrameAnnounce('neweditor'), editor, origin);
+  h.read('frozen');
+  await vi.advanceTimersByTimeAsync(600);
+  old.closed = true;
+  old.parent = null;
+  h.emit(createFrameReadResultOk('frozen', 'neweditor', '编辑稿'), editor, origin);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(h.output.at(-1)).toMatchObject({ requestId: 'frozen', errorCode: 'timeout' });
+  old.postMessage.mockClear();
+  h.read('afterchange');
+  await vi.advanceTimersByTimeAsync(600);
+  expect(old.postMessage).not.toHaveBeenCalled();
+  h.emit(createFrameReadResultOk('afterchange', 'oldpreview', '旧稿'), old, origin);
+  h.emit(createFrameReadResultOk('afterchange', 'neweditor', '新稿'), editor, origin);
+  expect(h.output.at(-1)).toMatchObject({ ok: true, requestId: 'afterchange', text: '新稿' });
+});
+
+it.each([
+  { closed: true, parent: {} },
+  { closed: false, parent: null },
+  { closed: true, get parent(): never { throw new Error('inaccessible'); } },
+])('does not drop an unresponsive or inaccessible frame on partial evidence %#', async (state) => {
+  const h = harness(); h.ready();
+  const child = Object.assign(Object.create(state) as object, { postMessage: vi.fn() });
+  h.emit(createFrameAnnounce('required'), child, CHILD_ORIGIN);
+  h.read('silent');
+  await vi.advanceTimersByTimeAsync(3600);
+  expect(h.output.at(-1)).toMatchObject({ ok: false, errorCode: 'timeout' });
+});
+
+it('requires a new quiet period on detecting a detached editor after a settled read', async () => {
+  const h = harness(); h.ready();
+  const old = { closed: false, parent: window as Window | null, postMessage: vi.fn() };
+  h.emit(createFrameAnnounce('wrapper'), old, ORIGIN);
+  h.read('settled');
+  await vi.advanceTimersByTimeAsync(600);
+  h.emit(createFrameReadResultFail('settled', 'wrapper', 'no-wps-api'), old, ORIGIN);
+  expect(h.output.at(-1)).toMatchObject({ requestId: 'settled', ok: true });
+  old.closed = true;
+  old.parent = null;
+  h.read('replaced');
+  await vi.advanceTimersByTimeAsync(599);
+  expect(h.output.at(-1)).toMatchObject({ requestId: 'settled' });
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.output.at(-1)).toMatchObject({ requestId: 'replaced', ok: true });
 });

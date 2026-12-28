@@ -4,6 +4,22 @@
 
 状态（2026-11-05）：构建器 `lib/builder.js`、生成器 `make.mjs` 与样本 S1–S8（`samples/*.mjs`，含 S2L 极长版、S8a–S8d）均已可用；样本说明与预期见 `SAMPLES.md`。
 
+## 新版编辑器复测（2026-12-28）
+
+新增 S9 系列的两份文内附件、内嵌 PNG、纯图片及行内图文样稿，S10 系列覆盖单次核稿字符上限。运行 `node experiments/live-fixtures/make.mjs s3 s9 s9a s9b s10 s10a` 可在本地生成这些样本并更新说明。S3 的单元格顺序按父格文字、内表、父格结束空段计算，逐格比较时保留文档顺序。
+
+本次在已授权的 test 中通过 DevTools 逐篇建样，核对新版资源、文档身份和空闲状态后使用 WPS 原始 HTML 粘贴模式（第三个参数为 0）。省略模式时曾出现智能粘贴等待。建样后以实际段落、节、表格和图像对象为准。样本定义中的纸型、样式和修订须另外核实，直接粘贴不保证带入。旧版构建器的运行说明仅供历史参考。详见[实测记录](../../docs/archive/tasks/oa-structural-20261228.md)。
+
+## 一键接受与版式补测（2026-12-28）
+
+运行 `node experiments/live-fixtures/make.mjs s11 s11a s11b s11c s11d s12 s12a s12b` 生成新样稿。S11c 和 S11d 文字相同，后者在粘贴时显式写入固定 28 磅行距。S12 系列复用 S3 的嵌套表和 S6 的附件说明。浮动图用 S9b 在 WPS 内转换后验证，以宿主的实际图形计数和原始锚点为准。测试操作和各篇结果见[补测记录](../../docs/archive/tasks/oa-batch-and-layout-20261228.md)。
+
+## 百处校对和复杂结构压力测试（2026-12-28）
+
+运行 `node experiments/live-fixtures/make.mjs s13 s13a s13b s14 s14a s14b s14c`。S13、S13a 各有 60、40 个预埋问题。S13b 合并同一批样例，用来比较一次核稿与分篇核稿的差异。生成文件中 `expect.body` 为输入，`expectAfterEdits.body` 只作本地逐段比对，编辑器仅粘贴 `html`。一键接受后分别统计完全匹配、原样未改、其他改写和对照区变化。
+
+S14 系列包含三级表和表内图、跨页合并、混合字符、硬分页记录册。页数、合并行数和实际图形以 WPS 排版后的读数为准。页眉页脚、页码、水印、批注、书签、超链接、脚注、尾注在 S14b 建好后另用宿主创建。见[压力测试记录](../../docs/archive/tasks/oa-stress-20261228.md)。
+
 ## 进度记录（第二次暂停时）
 
 - 运行：`node experiments/live-fixtures/serve.mjs` → `node experiments/live-fixtures/make.mjs` → 在 DocReview 的 service worker 中运行 `lib/runner.sw.js`（`op: 'start'` 后台构建、`'job'` 取结果；`'verify'` 只读核对）。S1 构建 2.3 秒、45 条命令，20 段逐字一致、格式抽查全部符合。

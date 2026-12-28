@@ -351,6 +351,19 @@ describe('createDeepSeekReviewer (vendor-agnostic client)', () => {
     expect(await reviewer.review(request())).toMatchObject({ ok: false, error: 'schema-invalid' });
   });
 
+  it('accepts 100 items and rejects the whole over-limit reply with a fixed reason', async () => {
+    const items = Array.from({ length: 100 }, (_, i) => ({
+      ruleId: 'typo-correction', originalText: `原文${i}`, suggestedText: `修改${i}`, explanation: '校对',
+    }));
+    const fake = createFakeGatewayTransport({
+      responses: [chatResponse(modelContent(items)), chatResponse(modelContent([...items, items[0]]))],
+    });
+    const reviewer = createDeepSeekReviewer({ transport: fake.transport, getCredentialContext: ctx() });
+    const full = await reviewer.review(request());
+    expect(full.ok && full.value.issues.length).toBe(100);
+    expect(await reviewer.review(request())).toEqual({ ok: false, error: 'schema-invalid', detail: 'too-many-issues' });
+  });
+
   it('overwrites the untrusted model requestId with the inbound id', async () => {
     const fake = createFakeGatewayTransport({
       responses: [

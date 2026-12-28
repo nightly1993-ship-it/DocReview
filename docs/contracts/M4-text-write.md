@@ -38,7 +38,7 @@
 3. 对该条 `originalText`/`suggestedText`/`ruleId` 在**新鲜**归一化文本上跑 `resolveIssues`：必须恰好一条 `resolved`，且 `originalText` 仍等于命中处。
 4. `suggestedText !== originalText`；两者均为纯文本；长度不超过 Schema 上限。
 5. raw Range 来自本地边界映射，不是模型 offset。请求保留该条完整 `originalText`/`suggestedText` 上下文，不能在 Content Script 缩成空格、标点等短差异后丢掉定位依据。
-6. 目标 WPS frame 恰好一个：`http://192.168.1.7:8089`；0 或多个 → 失败。2.1.54 起还必须是本会话读取时的那份文档：Chrome 的 frameId 跨导航不变，每次读取成功后页面记录编辑器文档身份（frame 当前 `documentId` 与去掉片段的地址摘要，不透明，只做相等比较，不进模型、诊断、日志或存储）。接受前重新查询比对：换了文档则不派发并使会话失效（侧栏提示重新读取），无法确认则拒写；写入与恢复请求都带该身份，Background 再核对一次。2.1.55 起会话读取前后各查一次身份，一致才提交快照（读取期间换了文档则该次读取失败，无法识别时仍可阅读与核稿，但修改类操作拒绝）；写入、恢复与定位请求必须带身份，缺少即 `payload-invalid`；Background 发现身份不一致返回 `target-changed`（注入前，未写入），页面据此使会话失效并提示重新读取、不锁，无法确认唯一可识别的编辑器仍为 `target-ambiguous`。
+6. 在 `APPROVED_WPS_ORIGINS` 中的所有编辑器来源（见 [M2](M2-wps-read.md)）合计必须恰好匹配一个 WPS frame。没有匹配、多个匹配或新旧编辑器同时存在时拒绝派发。2.1.54 起还必须是本会话读取时的那份文档：Chrome 的 frameId 跨导航不变，每次读取成功后页面记录编辑器文档身份（frame 当前 `documentId` 与去掉片段的地址摘要，不透明，只做相等比较，不进模型、诊断、日志或存储）。接受前重新查询比对：换了文档则不派发并使会话失效（侧栏提示重新读取），无法确认则拒写；写入与恢复请求都带该身份，Background 再核对一次。2.1.55 起会话读取前后各查一次身份，一致才提交快照（读取期间换了文档则该次读取失败，无法识别时仍可阅读与核稿，但修改类操作拒绝）；写入、恢复与定位请求必须带身份，缺少即 `payload-invalid`；Background 发现身份不一致返回 `target-changed`（注入前，未写入），页面据此使会话失效并提示重新读取、不锁，无法确认唯一可识别的编辑器仍为 `target-ambiguous`。
 
 纯空白原文（空格、制表符、换行等）只作为手动处理提示，不允许接受或跳转；侧栏显示空白种类/数量及缺少上下文的原因，保留忽略功能。两入口在发出复读/MAIN 请求前再次保护。模型提示只在明显误断段、重复空行影响语义时允许提出有两侧文字上下文的跨段修改；本地保护不依赖模型遵循提示。
 
@@ -105,7 +105,7 @@ Background 不保留事务账本：串行、去重与失败关闭全部在页面
 #### 已核对构建的原生门禁（2.1.48，2026-10-02 用户要求在安全前提下实现）
 
 - 依据：2026-10-02 只读探查（`docs/evidence/poc.md`）显示，当前部署的公开 Range 缺少 Style/ListFormat/Tables/Fields/Revisions/Bookmarks/Hyperlinks/InlineShapes，Font.Name/Size 与 ParagraphFormat 各属性不可读，上述公开门禁在此永远拒写；测试公文处于修订模式。
-- 启用条件：仅 `revision-stable-read.ts` 的四个已核对构建，WPSOpenApi 与宿主文档对象一致，原生全文长度 1–500000 且 `final.collectPapxs/collectChpxs` 连续覆盖全文（各段 `good`、位置衔接）。否则返回 null，沿用公开门禁。原生全文在本范围必须与经复核的 Range 读数（修订文档为宿主公开投影对应的原生文本）逐字相等，否则拒写。
+- 启用条件：仅限 [M2](M2-wps-read.md) 定义的已核对构建，WPSOpenApi 与宿主文档对象一致，原生全文长度 1–500000 且 `final.collectPapxs/collectChpxs` 连续覆盖全文（各段 `good`、位置衔接）。否则返回 null，沿用公开门禁。原生全文在本范围必须与经复核的 Range 读数（修订文档为宿主公开投影对应的原生文本）逐字相等，否则拒写。
 - 门禁（同样 2.5 秒上限，只读）：
   - TrackRevisions 为 false；为 true 时宿主必须处于隐藏修订的最终状态视图（`isRevisionHiddenMode() === true`），其他值拒写。
   - 文档 Shapes/InlineShapes/Fields 及范围 ContentControls 的 Count 为 0。
@@ -139,7 +139,11 @@ Background 不保留事务账本：串行、去重与失败关闭全部在页面
 
 呈现阶段零匹配提示 `source-not-found`，多匹配提示 `source-ambiguous` 与精确匹配数。短标识符套在更长标识符内时只计完整标识符一处；单处命中后可扩展前后文直至 substring 唯一，供 MAIN 复核。两处完整相同仍 `source-ambiguous`，不猜测。零匹配时可在内存忽略空白计算相似次数，仅用于解释空格/换行差异，不返回位置、不生成可写卡、不改变接受门禁。
 
-`not-trusted`、`document-changed`、`source-not-found`、`source-ambiguous`、`no-change`、`target-ambiguous`、`range-mismatch`、`write-failed`、`verify-failed`、`restore-failed`、`uncertain`、`write-locked`。
+`not-trusted`、`document-changed`、`source-not-found`、`source-ambiguous`、`no-change`、`target-ambiguous`、`range-mismatch`、`read-only`、`write-failed`、`verify-failed`、`restore-failed`、`uncertain`、`write-locked`。
+
+`read-only` 仅用于首次赋值前已确认只读的情况。本条未写，批量停止，不锁页。分段修改已发生过赋值后转只读，仍按 `verify-failed` 处理，不重放。
+
+已核对宿主的原始文本含 U+001A 或 U+001B 原生公式标记时，涉及该段的文字写入在赋值前转为 `boundary-unsupported / special-content`，其余普通段仍按原有写前检查处理。
 
 ## 8. MAIN 侧 Range 坐标校准（写入与跳转共用）
 
@@ -157,7 +161,7 @@ Background 不保留事务账本：串行、去重与失败关闭全部在页面
 - Background 注入独立 one-shot MAIN（`docreview-reveal`），唯一 WPS frame。核对应 Range.Text 后只调用 `Select`/`SetRange`。禁止赋值 Text、Font、ParagraphFormat、Highlight，禁止 Save/Undo。2.1.54 起核稿卡片与格式检查的定位同样绑定会话读取时的文档身份（规则同第 2 节第 6 条），最长等待 30 秒，超时按定位失败处理。
 - 失败不进入 `uncertain`、不锁写入。无跳转能力返回 `api-unsupported`。
 - 不持久化位置；每次点击重新定位。
-- 隐藏修订（2.1.53）：四个已核对构建上文档含隐藏的删除修订时，先用与写入相同的稳定可见正文把原文定位到可见坐标，再按隐藏区间映射为原生坐标；只有该坐标的 `Range.Text` 恰好等于宿主投影才选中，否则回到下述 Range 校准。核稿卡片与格式检查段落定位共用此路径，仍只调用 `Select`/`SetRange`。
+- 隐藏修订（2.1.53）：已核对构建上文档含隐藏的删除修订时，先用与写入相同的稳定可见正文把原文定位到可见坐标，再按隐藏区间映射为原生坐标；只有该坐标的 `Range.Text` 恰好等于宿主投影才选中，否则回到下述 Range 校准。核稿卡片与格式检查段落定位共用此路径，仍只调用 `Select`/`SetRange`。
 - 跳转从新鲜复读开始到 MAIN 返回结束占用页面操作槽，与接受、版式套用互斥；期间侧栏禁用新的跳转、接受、重新读取。不得覆盖前一次复读的回调，不排队自动写入。
 - 跳转结果绑定 document/session 与 review generation；文档失效后清除定位提示并丢弃迟到反馈。接受开始即清除旧定位提示。
 - 跳转成功不代表可以接受：跳转允许的多处/容忍匹配不用于写入授权。写前读取失败与该条无法唯一定位分别提示，仍按原有门禁拒写。
@@ -180,7 +184,7 @@ Background 不保留事务账本：串行、去重与失败关闭全部在页面
 
 ## 隐藏修订的坐标对应（2.1.32）
 
-- 核稿的稳定可见正文与 WPS 原生字符坐标不同。仅在 `revision-stable-read.ts` 已核对的四个构建脚本及全部只读元数据校验通过时，MAIN 以同一可见正文确认完整原文唯一性，再按被隐藏字符的位置映射原生范围；未知构建继续使用原公开 API 校准路径。
+- 核稿的稳定可见正文与 WPS 原生字符坐标不同。仅在完整匹配已核对构建且全部只读元数据校验通过时，MAIN 以同一可见正文确认完整原文唯一性，再按被隐藏字符的位置映射原生范围；未知构建继续使用原公开 API 校准路径。
 - 只读能力沿用稳定读取的 `APP.data.doc`、`final.collectChpxs`、`specHidden.prime/getText/hiddens` 与宿主修订可见性判断。完整上下文与两侧 Range 读数必须逐字等于同范围宿主公开投影，才能以对应原生文本做最小差异计算；不能去掉未知额外字符或用全文长度差猜坐标。
 - 未修改的上下文可以含隐藏历史，实际一次赋值区间必须连续、无隐藏字符、与 Range.Text 逐字相等。若最小改动跨过隐藏字符，返回 `range-mismatch/revision-overlap` 并转手动。跨段修改（2.1.48 起）同样进入 §4.1 已核对构建的原生门禁，不在此路径另行放宽。
 - 每次复核重新确认原生正文、文档对象及完整修订可见性；允许缓存补齐已知删除修订，新增未知隐藏范围拒绝。最终赋值 Range 仍最后创建，直接读数与原文相等并再次确认原生快照后才赋值。没有修订接受/拒绝、视图/缓存修改、额外原生命令或自动保存。

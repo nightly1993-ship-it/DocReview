@@ -117,8 +117,13 @@ export function compile(sample) {
       return def.levels[Number(n) - 1].format === 'chinese' ? chineseCount(value) : String(value);
     });
   };
-  const paragraphHtml = (text, list, style = '') => {
-    const content = text === '' ? '<o:p>&nbsp;</o:p>' : inline(text);
+  const paragraphHtml = (text, list, style = '', picture) => {
+    let content = text === '' ? '<o:p>&nbsp;</o:p>' : inline(text);
+    if (picture) {
+      if (!/^[A-Za-z0-9+/]+=*$/u.test(picture.png) || !text.includes('\u0001')) throw new Error('invalid fixture image');
+      content = content.replace(`<img width=24 height=24 src="${IMG}">`,
+        `<img width=${picture.width} height=${picture.height} src="data:image/png;base64,${picture.png}">`);
+    }
     if (!list) return `<p class=MsoNormal style='margin:0;${style}'>${content}</p>`;
     return `<p class=MsoListParagraph style='margin:0;mso-list:${list.id} level${list.level} lfo${Object.keys(lists).indexOf(list.id) + 1};${style}'>`
       + `<span style='mso-list:Ignore'>#<span>&nbsp;</span></span>${content}</p>`;
@@ -138,6 +143,7 @@ export function compile(sample) {
   // 单元格段落的读取顺序：逐行逐格；纵向合并的续格是空格；嵌套表在格内文字之后，格末另有一个空段。
   const collectCells = (table) => {
     const spans = [];
+    const result = [];
     table.rows.forEach((row, r) => {
       let col = 0;
       const out = [];
@@ -152,9 +158,9 @@ export function compile(sample) {
         col += c.colspan ?? 1;
       }
       while (spans[r]?.[col]) { out.push(''); col++; }
-      cells.push(...out);
+      result.push(...out);
     });
-    return [];
+    return result;
   };
   html.push(`<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word"><head><meta charset="utf-8"><style>${listCss(lists)}</style></head><body><div class=WordSection1>`);
   blocks.forEach((block, i) => {
@@ -162,7 +168,7 @@ export function compile(sample) {
       tables += 1;
       html.push(tableHtml(block.table));
       const before = cells.length;
-      collectCells(block.table);
+      cells.push(...collectCells(block.table));
       block._cells = cells.length - before;
       return;
     }
@@ -178,7 +184,8 @@ export function compile(sample) {
       return;
     }
     const text = block.text ?? '';
-    html.push(paragraphHtml(text, block.list));
+    const spacing = sample.pasteExactLine === 28 ? 'mso-line-height-rule:exactly;line-height:28pt;' : '';
+    html.push(paragraphHtml(text, block.list, spacing, block.picture));
     const std = block.role === 'raw' ? null : standardFormat(block.role ?? 'body', text, { date: block.role === 'signature' ? dateAfter(i) : undefined });
     const fmt = std ? { ...std, ...(block.fmt ?? {}) } : (block.fmt ?? null);
     if (fmt && block.list) delete fmt.style; // 对编号段设样式会不会去掉编号尚未核实，先不设

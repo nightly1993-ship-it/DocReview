@@ -231,6 +231,18 @@ describe('Sidebar (static render, expanded)', () => {
     expect(layout.match(/<button[^>]*disabled=""[^>]*>(?:开始检查|套用标准格式)</gu)).toHaveLength(2);
   });
 
+  it.each(['\u0001', '\ufffc'])('keeps the layout check for pictures without offering text review (%j)', mark => {
+    const snapshot = { ...READY_SNAPSHOT, rawText: mark + '\r\r', normalizedText: mark + '\n\n', charCount: 3, preview: mark + '\n\n' };
+    const render = (initialTab: 'review' | 'layout') => renderToStaticMarkup(createElement(Sidebar, {
+      snapshot, onRetry: noop, initialPaneState: 'expanded', initialTab, keyPresent: true }));
+    const review = render('review');
+    expect(review).toContain('没有可核稿的文字');
+    expect(review).not.toContain('共 3 字');
+    expect(review).not.toContain('开始核稿');
+    expect(review).not.toContain('查看读取的正文');
+    expect(render('layout')).toMatch(/<button[^>]*class="docreview-layout-start"[^>]*>开始检查/u);
+  });
+
   it('keeps both layout buttons available while a document with body text is shown', () => {
     const html = renderToStaticMarkup(createElement(Sidebar, {
       snapshot: READY_SNAPSHOT, onRetry: noop, initialPaneState: 'expanded', initialTab: 'layout' }));

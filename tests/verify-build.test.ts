@@ -61,6 +61,7 @@ describe('scripts/production-jsx-gate', () => {
 
 describe('scripts/content-script-gate', () => {
   const MAIN_MATCHES = [
+    'http://10.20.11.21:65501/*',
     'http://192.168.1.2:8089/*',
     'http://192.168.1.7:8089/*',
   ];
@@ -145,6 +146,10 @@ describe('scripts/content-script-gate', () => {
   });
 
   it('still rejects widened matches and wrong frame targeting', () => {
+    const incomplete = baseManifest();
+    entryOf(incomplete, 0).matches = MAIN_MATCHES.slice(1);
+    expect(() => assertContentScripts(incomplete)).toThrow(/MAIN-world content script must match/);
+
     const widened = baseManifest();
     entryOf(widened, 1).matches = [ISOLATED_MATCHES[0]!, 'https://*/*'];
     expect(() => assertContentScripts(widened)).toThrow(/Isolated content script must match/);

@@ -1,3 +1,5 @@
+import { WPS_READ_MATCHES } from '../src/wps/origins';
+
 /**
  * Formal extension manifest source for M0–M6. M6 keeps vendor API/login hosts
  * optional: Popup requests only each concrete origin and Background checks it
@@ -6,7 +8,7 @@
  */
 export const extensionManifest = {
   name: 'DocReview',
-  version_name: '2.1.69 试用候选',
+  version_name: '2.1.70 试用候选',
   description: '泛微 OA 公文 AI 核稿扩展',
   // Floor of what the build actually needs: static MAIN-world content scripts
   // (Chrome 111) and Vite 8's default JS target (chrome111); also covers
@@ -25,8 +27,7 @@ export const extensionManifest = {
   permissions: ['storage', 'scripting', 'webNavigation', 'identity'],
   host_permissions: [
     'https://api.deepseek.com/*',
-    'http://192.168.1.2:8089/*',
-    'http://192.168.1.7:8089/*',
+    ...WPS_READ_MATCHES,
   ],
   optional_host_permissions: ['https://*/*', 'http://*/*'],
 };

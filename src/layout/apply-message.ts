@@ -24,6 +24,7 @@ export function describeLayoutApplyResult(result: {
   const characterLeft = Number(/字距缩放:未完成(\d+)段/u.exec(summary)?.[1] ?? 0);
   const colorLeft = Number(/字体颜色:未完成(\d+)段/u.exec(summary)?.[1] ?? 0);
   const headingSpans = Number(/标题分段:未完成(\d+)段/u.exec(summary)?.[1] ?? 0);
+  const objects = Number(/图文跳过:(\d+)段/u.exec(summary)?.[1] ?? 0);
   const unread = Number(/段落读取:未完成(\d+)段/u.exec(summary)?.[1] ?? 0);
   // 编辑器在套用中途重新载入了公文（2026-11-06 真机）：从该段起没有套用。
   const reloaded = /编辑器重载:(第(\d+)段|收尾)/u.exec(summary);
@@ -35,6 +36,8 @@ export function describeLayoutApplyResult(result: {
     reloaded === null ? ''
       : reloaded[2] !== undefined ? `编辑器在套用过程中重新载入了公文，第 ${reloaded[2]} 段起未套用完，请再点一次「套用标准格式」。`
         : '编辑器在套用过程中重新载入了公文，附件说明、表格等收尾调整未完成，请再点一次「套用标准格式」。'
+  }${
+    objects > 0 ? `已跳过 ${objects} 个含图片或其他对象的段落，请手动检查图片、公式、嵌入对象和同行文字。` : ''
   }${
     unread > 0 ? `另有 ${unread} 段读取不到，未套用，请稍后再点「套用标准格式」。` : ''
   }${

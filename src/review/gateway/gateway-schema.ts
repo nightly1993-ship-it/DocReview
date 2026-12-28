@@ -45,7 +45,7 @@ export type ValidationErrorCode =
   | 'contains-cr';
 
 const MAX_VALIDATION_ERRORS = 32;
-const MAX_ISSUES = 100;
+export const MAX_ISSUES = 100;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const RULE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;

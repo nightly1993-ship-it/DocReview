@@ -111,6 +111,21 @@ describe('Sidebar review section (expanded)', () => {
     const done = render({ ...state, batch: { total: 1, completed: 1, manual: 1, status: 'complete' } });
     expect(done).toContain('已完成：成功修改 1 处；1 条需手动处理。');
   });
+  it('does not count an unverified batch write as unchanged', () => {
+    const state: SidebarReviewState = {
+      status: 'ready', issues: [ISSUE, { ...ISSUE, candidateIndex: 1 }, { ...ISSUE, candidateIndex: 2 }],
+      accepted: [0], ignored: [], rejectedCount: 0, message: null,
+      batch: { total: 3, completed: 1, manual: 0, status: 'failed' },
+    };
+    const html = render({ ...state, writeStatus: 'uncertain', writeLocked: true });
+    expect(html).toContain('已确认修改 1 处');
+    expect(html).toContain('当前修改结果无法确认');
+    expect(html).not.toContain('处未修改');
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>一键接受/u);
+    const refused = render({ ...state, writeStatus: 'failed' });
+    expect(refused).not.toContain('结果无法确认');
+    expect(refused).toContain('2 处未完成');
+  });
   it('shows one combined before/after card per paragraph in document order', () => {
     const text = '首段事顶，应当办理。\n末段错误。';
     const issues = organizeParagraphReview([

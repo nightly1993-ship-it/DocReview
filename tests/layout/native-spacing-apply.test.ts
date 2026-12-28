@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
 
@@ -77,8 +78,9 @@ describe('native spacing fallback', () => {
     expect(ranges[0]!.Font).toEqual({});
     expect(executor.exec.mock.calls.every(([c]) => c.param.pos >= rows[1]!.pos)).toBe(true);
   });
-  it('groups equal heading spacing and reads real model fields', async () => {
+  it.each([['original', buildFiles], ['upgraded', OA_20261228]] as const)('groups equal heading spacing on the %s editor', async (_version, files) => {
     const { rows, ranges, executor } = setup();
+    vi.mocked(performance.getEntriesByType).mockReturnValue(files.map(name => ({ name: `https://wps.example/${name}` })) as PerformanceEntry[]);
     const before = ranges.map(r => r.Text);
     const result = await executeOneShotLayoutApply();
     expect(result).toMatchObject({ ok: true, counts: { spacing: { success: 3 } } });
@@ -109,7 +111,9 @@ describe('native spacing fallback', () => {
       if (mode === 'missing-host') vi.stubGlobal('APP', undefined);
       if (mode === 'protection') app.restrictEditHandler.isRestrictProtectOn = true;
       if (mode === 'content-control') app.data.doc.contentControls.collect = () => [{}];
-      expect(await executeOneShotLayoutApply()).toMatchObject({ ok: true, counts: { spacing: { success: 0 } } });
+      expect(await executeOneShotLayoutApply()).toMatchObject(mode === 'read-only'
+        ? { ok: false, errorCode: 'read-only' }
+        : { ok: true, counts: { spacing: { success: 0 } } });
       expect(executor.exec).not.toHaveBeenCalled();
     },
   );
@@ -312,6 +316,25 @@ describe('widow control and blank paragraph repair', () => {
     expect(rows.every(r => r.prop.widow_control === false && r.prop.keep_next === true && r.prop.page_break_before === true)).toBe(true);
     expect(executor.exec.mock.calls.filter(([c]) => c.param.opType === 115)).toHaveLength(1);
   });
+  it.each([
+    ['original', buildFiles, '前\u0003选项\u0004后。\r'],
+    ['upgraded', OA_20261228, '前\u0003选项\u0004后。\r'],
+    ['index only', OA_20261228, '没有边界标记。\r'],
+  ] as const)(
+    'isolates content controls without blocking widow repair in adjacent body paragraphs on %s', async (_version, files, text) => {
+      const { rows, app, executor } = setup(['第一段。\r', text, '第三段。\r', '第四段。\r']);
+      vi.mocked(performance.getEntriesByType).mockReturnValue(files.map(name => ({ name: `https://wps.example/${name}` })) as PerformanceEntry[]);
+      for (const row of rows) row.prop.widow_control = true;
+      const control = rows[1]!;
+      const touches = (pos: number, len: number) => pos < control.pos + control.len && pos + len > control.pos;
+      app.data.doc.contentControls.collect = (pos = 0, len = 0) => touches(pos, len) ? [{}] : [];
+      const result = await executeOneShotLayoutApply();
+      expect(result.ok).toBe(true);
+      expect(rows.map(row => row.prop.widow_control)).toEqual([false, true, false, false]);
+      expect(executor.exec.mock.calls.every(([c]) => !touches(c.param.pos, c.param.len))).toBe(true);
+      expect(executor.exec.mock.calls.filter(([c]) => c.param.opType === 115)).toHaveLength(2);
+    },
+  );
   it('formats whitespace-only paragraphs without changing text, fonts, indent or alignment', async () => {
     const { rows, ranges, executor } = setup(['（一）标题\r', '\r', '　 \t\r', '（二）标题\r']);
     for (const r of rows) Object.assign(r.prop, { widow_control: true, line_spacing: { rule: 'auto', value: 240 } });

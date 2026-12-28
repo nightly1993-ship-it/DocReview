@@ -3,7 +3,7 @@
 - **里程碑**：M2 WPS 只读 + 页面侧栏（V0.1）
 - **状态**：与 M2 代码实现同步
 - **依据**：`PROJECT.md` 2.1、`docs/architecture/overview.md` §里程碑归属、`docs/adr/ADR-002-trusted-wps-write.md`、`docs/adr/ADR-003-runtime-session-lifecycle.md`、`docs/evidence/poc.md`
-- **批准访问范围**：OA 顶层页 `http://192.168.1.2:8089/*`；WPS 编辑器 `http://192.168.1.7:8089/*`（真实环境二者为不同源）
+- **批准访问范围**：OA 顶层页为 `http://192.168.1.2:8089/*`。WPS 编辑器支持 `http://192.168.1.7:8089/*` 和 `http://10.20.11.21:65501/*`（2026-12-28 用户授权新增并保留旧址）。
 - **批准生命周期边界**：检测到的 frame 刷新/离开立即使旧结果失效；无法检测的同 frame SPA 切文档、renderer 崩溃（无 pagehide）或静默跨源跳转作为 M2 只读残余风险；M3/M4 使用任何快照前必须 fresh reread + fingerprint
 - **批准 HTTP 指纹边界**：优先 Web Crypto SHA-256；普通 HTTP 下 `crypto.subtle` 不可用时允许无依赖、无网络的纯 TypeScript SHA-256 fallback，保持同一 framing 与 `sha256:` 格式；Web Crypto 可用但执行失败时必须失败关闭，不静默回退
 
@@ -12,9 +12,9 @@
 ## 1. 信任边界
 
 - 页面与 MAIN world 都不是授权来源：所有输入按不可信处理。
-- 正式扩展只访问用户批准的两个源：`http://192.168.1.2:8089`（OA 顶层）与 `http://192.168.1.7:8089`（WPS 编辑器）；不出现 `<all_urls>`、其他域名或额外 host permission。
+- 正文读取只使用上述三个精确来源。站点权限、MAIN 脚本匹配范围和读消息的来源列表共用 `src/wps/origins.ts`。只有 OA 顶层能协调读取，WPS 编辑器只能作为子页面参与。
 - 正文、规范化正文与本地 fingerprint 只保存在当前页面内存；不进入 storage、日志、DOM 属性、错误文本或 Popup；侧栏预览固定上限 `MAX_PREVIEW_CHARS = 200`。
-- OA URL、frame 标识、DocumentSession id 与 fingerprint 不发送到任何网络目的地；M2 无网络调用。跨 frame 路由只在页面消息通道进行，路由决策只用两个批准 origin，绝不把 origin 写入正文/载荷。
+- OA URL、frame 标识、DocumentSession id 与 fingerprint 不发送到任何网络目的地；M2 无网络调用。跨 frame 路由只在页面消息通道进行，路由决策只用批准的精确 origin，绝不把 origin 写入正文/载荷。
 - 所有 `window.postMessage` 调用使用精确 `targetOrigin`，且只从 `APPROVED_READ_ORIGINS` 中选择，绝不使用 `*`。
 - 安全随机 id（`crypto.randomUUID` 或 `crypto.getRandomValues`）不可用时失败关闭（抛出），不提供 `Math.random`/`Date.now` 回退。
 
@@ -54,7 +54,7 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 
 ## 3. 消息协议与 flat registry（window.postMessage + 同帧 CustomEvent）
 
-所有消息信封带 `ns: 'docreview'`、`v: 1`。所有接收方先经对应 `parse*` 校验；`isPlainObject` 只接受原型为 `Object.prototype` 或 `null` 的普通对象；**所有解析器都做 exact-key 校验**：只接受契约声明的自有字符串键，要求每个键都是自有 **data property**（拒绝 accessor/setter 且不执行 getter，拒绝缺失键、额外键、非枚举额外键与 symbol 键）。所有发送方使用精确 `targetOrigin`，从 `APPROVED_READ_ORIGINS = ['http://192.168.1.2:8089', 'http://192.168.1.7:8089']` 中选择，不得使用 `*`。特例：子 frame 的 `frame-announce`/`frame-depart` 固定使用 `OA_TOP_ORIGIN = 'http://192.168.1.2:8089'` 这一个精确 origin（`APPROVED_READ_ORIGINS` 的子集），不做探测；注册、读取结果与 Manifest 仍同时覆盖 1.2 与 1.7。
+所有消息信封带 `ns: 'docreview'`、`v: 1`。所有接收方先经对应 `parse*` 校验；`isPlainObject` 只接受原型为 `Object.prototype` 或 `null` 的普通对象；**所有解析器都做 exact-key 校验**：只接受契约声明的自有字符串键，要求每个键都是自有 **data property**（拒绝 accessor/setter 且不执行 getter，拒绝缺失键、额外键、非枚举额外键与 symbol 键）。所有发送方使用精确 `targetOrigin`，从 `APPROVED_READ_ORIGINS` 中选择，不得使用 `*`。子 frame 的 `frame-announce` 和 `frame-depart` 只发往 `OA_TOP_ORIGIN`。
 
 ### 消息类型
 
@@ -75,8 +75,9 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 ### 登记与生命周期（`src/wps/frame-registry.ts`）
 
 - 每个批准源 MAIN frame 启动后生成安全 `frameInstanceId`，直接向 `window.top` 发送 `frame-announce`。顶层始终是 OA 顶层页，其 origin 固定为 `OA_TOP_ORIGIN = 'http://192.168.1.2:8089'`（Isolated 侧栏只在该 origin 运行，WPS 编辑器是子 frame），因此 `frame-announce` 只向这一个精确 `targetOrigin` 发送，**不做逐批准 origin 探测**，浏览器不会对不匹配 targetOrigin 记录错误。
-- **announce 握手（防漏登记）**：子 frame 先用 `location.ancestorOrigins` 末项判断顶层源（`shouldAnnounceToTop`）：已知且不是 `OA_TOP_ORIGIN` 时不发 announce/depart（无 OA 注册表可回 ack，避免 targetOrigin 不匹配错误）；无法获知时照常发送。允许发送时立即 announce，然后按 `announceRetryDelayMs` 重发：前约 10 秒每 `ANNOUNCE_RETRY_MS = 250` ms（覆盖顶层延迟初始化），之后翻倍退避到 `ANNOUNCE_RETRY_MAX_MS = 4000` ms 稳定慢速，不永久停止；页面重新可见时重启快速窗口。直到收到来自 `window.top`、批准 origin、匹配自身 `frameInstanceId` 的 `frame-ack`，或 `pagehide`。（2026-10-02 安全与稳定加固 ④）顶层只在 registry 返回 `registered`/`replaced`/`duplicate` 时向该 `WindowProxy` 的精确 `event.origin` 回 `frame-ack`；`rejected-capacity`/`rejected-unapproved` 一律不回 ack（被拒绝的 frame 不会被告知登记成功）。
+- **announce 握手（防漏登记）**：子 frame 先用 `location.ancestorOrigins` 末项判断顶层源（`shouldAnnounceToTop`）：已知且不是 `OA_TOP_ORIGIN` 时不发 announce/depart（无 OA 注册表可回 ack，避免 targetOrigin 不匹配错误）；无法获知时照常发送。允许发送时立即 announce，然后按 `announceRetryDelayMs` 重发：前约 10 秒每 `ANNOUNCE_RETRY_MS = 250` ms（覆盖顶层延迟初始化），之后翻倍退避到 `ANNOUNCE_RETRY_MAX_MS = 4000` ms 稳定慢速，不永久停止；页面重新可见时重启快速窗口。直到收到来自 `window.top`、来源为 `OA_TOP_ORIGIN`、匹配自身 `frameInstanceId` 的 `frame-ack`，或 `pagehide`。（2026-10-02 安全与稳定加固 ④）顶层只在 registry 返回 `registered`/`replaced`/`duplicate` 时向该 `WindowProxy` 的精确 `event.origin` 回 `frame-ack`；`rejected-capacity`/`rejected-unapproved` 一律不回 ack（被拒绝的 frame 不会被告知登记成功）。
 - `pagehide` 时发送 `frame-depart`，回发目标为 `departTargetOrigin(topOrigin)`：已捕获 ack 的 `topOrigin` 时用该精确 origin，否则用固定 `OA_TOP_ORIGIN`；同样只发一个精确 origin，不做探测。
+- 新读取通过账本校验后、决定登记等待期前，顶层检查已登记的子窗口。只有 `closed === true` 且 `parent === null` 才按对应实例的离开处理，递增 epoch 并重新等待 600 ms。访问异常、单项信号或超时均不得删除分支。不能从已冻结的读取中移除分支，也不能解除容量锁定。
 - 顶层 `FrameRegistry` 以 `WindowProxy` 为键、固定容量 `MAX_REGISTRY_FRAMES = 64`（真实页面约 22 frame，留有裕量）：
   - 新 source → `registered`，epoch+1；
   - 同 source 新 instance → `replaced`（旧实例被替换），epoch+1；
@@ -99,7 +100,7 @@ window.WPSOpenApi.Application.ActiveDocument.Content.Text
 3. 首次读取、上次读取失败或 registry epoch 变化后，等待有界 registration quiet period（`QUIET_PERIOD_MS = 600`），期间迟到 announce 被吸收进快照。2.1.56 起，只有同一 epoch 已完成成功读取，后续请求才省去重复等待；每次仍冻结新快照、重新读取全部分支，不复用旧正文。冻结后迟到 announce 仍使活动读取或已发布快照失效。
 4. 冻结 `registryEpoch` 与 registry 快照；本地顶层 frame 作为本地分支直接读取。
 5. 向快照中每个非本地 frame 的 `WindowProxy` 用其记录的精确 origin 发送 `frame-read-request`（绑定 `requestId`、该 frame 的 `frameInstanceId`、`maxTextLength`）。
-6. 每个 frame 只接受 `event.source === window.top`、批准 origin、`frameInstanceId` 等于自身的请求，读取后直接返回顶层 `frame-read-result`（回发目标用收到的 `event.origin`，即顶层 origin）。
+6. 每个子 frame 只接受 `event.source === window.top`、`event.origin === OA_TOP_ORIGIN`、`frameInstanceId` 等于自身的请求，读取后直接返回顶层 `frame-read-result`（回发目标用收到的 `event.origin`，即顶层 origin）。
 7. 顶层只接受快照中匹配 source、origin、instance、`requestId` 的首个结果；本地与全部快照 frame 都完成后才聚合。
 8. 读中 `registryEpoch` 变化 → `document-changed`。
 
@@ -185,7 +186,9 @@ interface DocumentSessionSnapshot {
 
 ## 2.1.30 已核对构建的修订稳定读取
 
-当前四个宿主资源名精确匹配时（见 `src/wps/revision-stable-read.ts`），在公开 `Content.Text` 后执行只读核对。实测公开全文依赖final.specHidden缓存，缓存由glyph排版的load/updateHidden逐页更新，未排版时可能含删除修订。
+2026-12-28 起，已核对构建指完整匹配旧版 4 个或新版 8 个宿主资源名中的一整组。名称见 `src/wps/revision-stable-read.ts`，现场依据见 [PoC](../evidence/poc.md)。跨组凑数无效，站点权限也不能代替构建检查。M4、M7、M8 和实时编号共用这一判断，各自的文档和操作校验仍然生效。
+
+命中已核对构建时，在公开 `Content.Text` 后执行只读核对。实测公开全文依赖final.specHidden缓存，缓存由glyph排版的load/updateHidden逐页更新，未排版时可能含删除修订。
 
 - 公共全文必须与同宿主当前specHidden读取完全一致，原始主文档长度与文本相符；完整字符段连续覆盖主文档，受长度和数量上限保护。
 - 使用宿主viewSettings.utils.isRevisionHiddenChp判断应隐藏修订，结合既有隐藏区间，在本地字符串上取区间并集；没有关键词过滤、视图修改、修订接受/删除或宿主缓存更新。

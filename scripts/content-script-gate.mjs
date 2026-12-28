@@ -5,10 +5,10 @@
 
 // User-approved access scope. The formal extension must never widen this.
 export const APPROVED_OA_MATCH = 'http://192.168.1.2:8089/*';
-export const APPROVED_WPS_MATCH = 'http://192.168.1.7:8089/*';
-// MAIN-world reader targets both approved origins in all frames; the Isolated
-// sidebar coordinator stays scoped to the OA top page only.
-export const APPROVED_MAIN_MATCHES = [APPROVED_OA_MATCH, APPROVED_WPS_MATCH];
+export const APPROVED_WPS_MATCHES = ['http://192.168.1.7:8089/*', 'http://10.20.11.21:65501/*'];
+// MAIN-world reader targets all approved origins in all frames; the Isolated
+// sidebar coordinator stays scoped to the OA top page only. WXT sorts matches.
+export const APPROVED_MAIN_MATCHES = [APPROVED_OA_MATCH, ...APPROVED_WPS_MATCHES].sort();
 export const APPROVED_ISOLATED_MATCHES = [APPROVED_OA_MATCH];
 
 export const MAIN_BUNDLE = 'content-scripts/wps-reader-main.js';

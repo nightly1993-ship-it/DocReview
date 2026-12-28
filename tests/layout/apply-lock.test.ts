@@ -28,6 +28,7 @@ describe('shouldLockAfterLayoutApply', () => {
       'target-ambiguous',
       'target-changed',
       'no-wps-api',
+      'read-only',
       'payload-invalid',
     ]);
   });

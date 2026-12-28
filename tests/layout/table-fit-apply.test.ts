@@ -1,14 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
+import { OA_20261228 } from '../fixtures/wps-build';
 
 const files = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
   'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
 type Reply = { cmdName: string; error: number; success: boolean };
 type Command = { name: string; param: { pos: number; len: number; mode: number } };
 
-function setup(count = 2) {
-  const text = Array.from({ length: count }, () => '单元格\r\r').join('');
-  const size = '单元格\r\r'.length;
+function setup(count = 2, nested = false) {
+  const unit = nested ? '外\r内甲\r内乙\r\r\r右\r\r' : '单元格\r\r';
+  const text = unit.repeat(count);
+  const size = unit.length;
   let currentText = text;
   // Native positions of hidden (tracked-deleted) characters: excluded from Range.Text
   // and the host projection, still present in the raw text.
@@ -20,6 +22,13 @@ function setup(count = 2) {
     { good: true, pos: i * size + size - 1, len: 1, prop: { nest_level: 1, para_type: 2,
       table_row: { rgdxa: [0, 1000, 2000], tableCells: [{}, {}] } } as Record<string, unknown> },
   ]).flat();
+  if (nested) {
+    const grid = (width: number) => ({ rgdxa: [0, width / 2, width], tableCells: [{ vertMerge: 0 }, { vertMerge: 0 }] });
+    rows.splice(0, rows.length, ...[
+      [0, 2, 1, 0], [2, 3, 2, 1], [5, 3, 2, 1], [8, 1, 2, 2], [9, 1, 1, 1], [10, 2, 1, 1], [12, 1, 1, 2],
+    ].map(([pos, len, depth, type]) => ({ good: true, pos: pos!, len: len!,
+      prop: { nest_level: depth, para_type: type, ...(type === 2 ? { table_row: grid(depth === 2 ? 4000 : 8600) } : {}) } })));
+  }
   const chars = Array.from({ length: count }, (_, i) => ({ good: true, pos: i * size, len: size, prop: { font: 12 } }));
   const range = (start: number, end: number) => ({ Start: start, End: end,
     get Text() { return visible(start, end - start); }, Information: () => true });
@@ -66,7 +75,7 @@ function setup(count = 2) {
   } } };
   vi.useFakeTimers();
   vi.stubGlobal('APP', app); vi.stubGlobal('WPSOpenApi', api);
-  vi.spyOn(performance, 'getEntriesByType').mockReturnValue(files.map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
+  vi.spyOn(performance, 'getEntriesByType').mockReturnValue((nested ? OA_20261228 : files).map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
   const run = async () => { const promise = executeOneShotLayoutApply(); await vi.runAllTimersAsync(); return promise; };
   return { app, api, rows, chars, logic, info, section, send, state, callbacks, run, hidden,
     changeText: () => { currentText = currentText.replace('单', '变'); },
@@ -138,7 +147,9 @@ describe('inherited page margins and compatibility table layout', () => {
     if (mode === 'control') f.app.data.doc.contentControls.collect = () => [{}];
     if (mode === 'callback') f.callbacks.set('formatOp', 'busy');
     if (mode === 'invalid') f.margins.top = NaN;
-    expect(await f.run()).toMatchObject({ ok: true, counts: { pageMargins: { skipped: 4 } } });
+    expect(await f.run()).toMatchObject(mode === 'readonly'
+      ? { ok: false, errorCode: 'read-only' }
+      : { ok: true, counts: { pageMargins: { skipped: 4 } } });
     expect(f.send).not.toHaveBeenCalled();
     if (mode === 'callback') expect(f.callbacks.get('formatOp')).toBe('busy');
   });
@@ -218,7 +229,9 @@ describe('table fit page', () => {
       if (reason === 'structure') f.rows[0]!.pos = 1;
       if (reason === 'missing-chars') f.logic.collectChpxs = () => [];
       if (reason === 'char-gap') f.chars[0]!.len -= 1;
-      expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 0 } } });
+      expect(await f.run()).toMatchObject(reason === 'readonly'
+        ? { ok: false, errorCode: 'read-only' }
+        : { ok: true, counts: { tables: { autofit: 0 } } });
       expect(f.send).not.toHaveBeenCalled();
     },
   );
@@ -228,6 +241,44 @@ describe('table fit page', () => {
     expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 2, autofit: 1 } } });
     expect(f.send).toHaveBeenCalledTimes(1);
     expect(f.send.mock.calls[0]![0].param.pos).toBe(5);
+  });
+
+  it('expands the outer grid only once with a fully verified two-level table', async () => {
+    const f = setup(1, true);
+    // The WPS auto-fit command redistributes space to the column holding
+    // the nested table. The ordinary sibling column becomes narrower.
+    f.state.mutate = () => { (f.rows[6]!.prop.table_row as { rgdxa: number[] }).rgdxa[1] = 5931; };
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { detected: 1, autofit: 1 } } });
+    expect(f.rows[3]!.prop.table_row).toMatchObject({ rgdxa: [0, 2000, 4000] });
+    expect(f.send).toHaveBeenCalledTimes(1);
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 1 } } });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['depth', 'shrink', 'merged', 'no-inner-row', 'old-build', 'hidden'])('does not dispatch for an unsafe nested table (%s)', async why => {
+    const f = setup(1, true);
+    if (why === 'depth') f.rows[1]!.prop.nest_level = 3;
+    if (why === 'shrink') f.section.getPageWidth = () => 10000;
+    if (why === 'merged') (f.rows[3]!.prop.table_row as { tableCells: { vertMerge: number }[] }).tableCells[0]!.vertMerge = 1;
+    if (why === 'no-inner-row') Object.assign(f.rows[3]!.prop, { para_type: 1, table_row: undefined });
+    if (why === 'old-build') vi.mocked(performance.getEntriesByType).mockReturnValue(files.map(name => ({ name })) as PerformanceEntry[]);
+    if (why === 'hidden') f.hidden.add(2);
+    expect(await f.run()).toMatchObject({ ok: true, counts: { tables: { autofit: 0 } } });
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('stops without replay if a table command changes the inner grid', async () => {
+    const f = setup(1, true);
+    f.state.mutate = () => { (f.rows[3]!.prop.table_row as { rgdxa: number[] }).rgdxa[1] = 1950; };
+    expect(await f.run()).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops without replay when the host narrows a cell containing a nested table', async () => {
+    const f = setup(1, true);
+    f.state.mutate = () => { (f.rows[6]!.prop.table_row as { rgdxa: number[] }).rgdxa[1] = 4250; };
+    expect(await f.run()).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+    expect(f.send).toHaveBeenCalledTimes(1);
   });
 
   it.each(['reject', 'throw', 'timeout', 'error', 'wrong-reply', 'width', 'text', 'paragraph', 'font', 'session', 'moved', 'disconnected'])(

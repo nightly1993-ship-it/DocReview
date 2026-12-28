@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readRevisionStableText } from '../../src/wps/revision-stable-read';
 import { readActiveDocumentText } from '../../src/wps/wps-read';
@@ -105,6 +106,19 @@ describe('revision visibility independent of lazy glyph layout', () => {
     const f = fixture(); f.finishLayout();
     expect(readRevisionStableText(f.api, f.publicText(), 5, f.environment))
       .toEqual({ ok: false, errorCode: 'text-too-large' });
+  });
+
+  it('filters the upgraded editor only for a complete set of its own resources', () => {
+    const f = fixture();
+    const useFiles = (files: string[]) => {
+      f.environment.performance.getEntriesByType = () => files.map(name => ({ name: `https://wps.example/${name}` }) as PerformanceEntry);
+    };
+    useFiles(OA_20261228);
+    expect(f.read()).toEqual({ ok: true, text: '正文\r\r' });
+    for (const missing of OA_20261228) {
+      useFiles([...OA_20261228.filter(name => name !== missing), ...scripts.slice(0, 3)]);
+      expect(f.read()).toBeNull();
+    }
   });
 
   it('keeps the public API path on unknown builds or another API instance', () => {

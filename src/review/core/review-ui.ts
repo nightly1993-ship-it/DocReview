@@ -6,7 +6,7 @@
 
 import type { ReviewFailureCode } from '../messages';
 import type { RuleCatalog } from './rule-catalog';
-import type { ValidatedGatewayIssue } from '../gateway/gateway-schema';
+import { MAX_ISSUES, type ValidatedGatewayIssue } from '../gateway/gateway-schema';
 import type { ReviewStatus } from './review-session';
 import type { WriteErrorCode, WriteStatus } from './write-transaction';
 import type { SourceEvidence, ReviewTiming } from './review-diagnostics';
@@ -215,6 +215,7 @@ export function describeReviewFailure(
  */
 export function reviewFailureDetailKind(detail: string | null | undefined): string | null {
   if (detail === undefined || detail === null || detail.length === 0) return null;
+  if (detail === 'too-many-issues') return 'too-many-issues';
   for (const prefix of [
     'watchdog', 'source-read', 'extension-invalidated', 'background-unreachable',
     'response-too-large', 'response-interrupted', 'response-unavailable', 'origin-permission',
@@ -246,6 +247,9 @@ export function formatReviewFailure(
   failureReason: ReviewFailureCode | 'gateway-failed' | 'schema-invalid' | null,
   detail?: string,
 ): string {
+  if (failureReason === 'schema-invalid' && detail === 'too-many-issues') {
+    return `AI 返回的修改建议和核实提醒合计超过 ${MAX_ISSUES} 条，整份结果未采用。请将公文分成较短的稿件后分别核稿。`;
+  }
   switch (reviewFailureDetailKind(detail)) {
     case 'watchdog':
       return '长时间没有收到核稿进度，已停止等待。请检查网络后重试；仍无响应时，请在扩展管理页重新加载 DocReview。';
@@ -306,6 +310,12 @@ export function describeStale(): string {
  */
 export function hasBodyText(text: string | null | undefined): boolean {
   return typeof text === 'string' && text.replaceAll('\u0007', '').trim().length > 0;
+}
+
+// A drawing is content for the layout pass, but its anchor is not text
+// for the model. Leave the source and its range coordinates untouched.
+export function hasReviewableText(text: string | null | undefined): boolean {
+  return hasBodyText(text?.replaceAll('\u0001', '').replaceAll('\ufffc', '').replaceAll('\u000f', ''));
 }
 
 export function describeIdleBlock(
@@ -453,6 +463,8 @@ export function describeWriteError(errorCode: WriteErrorCode | null): string {
       return '无法在编辑器中准确找到这段文字，已取消修改，请手动修改。';
     case 'boundary-unsupported':
       return '这条修改涉及分段、编号、表格或修订等内容，无法自动修改，请手动修改。';
+    case 'read-only':
+      return '当前公文为只读，本条未写入。请切换到可编辑状态后再试。';
     case 'write-failed':
       return '修改失败，请重试。';
     case 'inject-failed':
@@ -488,7 +500,7 @@ export function describeBoundaryReason(reason: string | null | undefined): strin
     case 'objects':
       return '公文中含有图形、域或内容控件，跨段修改可能影响它们，请手动修改。';
     case 'special-content':
-      return '这段内容含有分页符、表格标记或域等特殊内容，请手动修改。';
+      return '这段内容含有公式、分页符、表格标记或域等特殊内容，请手动修改。';
     case 'size':
       return '这条修改涉及的段落过多或文字过长（超过 4 段或 2048 字），请手动修改。';
     case 'view':

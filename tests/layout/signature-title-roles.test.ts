@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
 import { executeOneShotLiveLayoutRead } from '../../src/wps/one-shot-live-layout-read';
+import { officialDocuments } from '../fixtures/official-documents';
+import { OA_20261228 } from '../fixtures/wps-build';
 import { buildLayoutReport } from '../../src/layout/report';
 import { buildLayoutView } from '../../src/ui/layout-view';
 
@@ -36,7 +38,7 @@ interface Command {
     rgs: { pos: number; len: number }[] };
 }
 
-function applyHost(texts: string[], native = true) {
+function applyHost(texts: string[], native = true, scripts = buildFiles) {
   let offset = 0;
   const rows = texts.map((text) => {
     const row = { good: true, pos: offset, len: text.length, text, prop: {
@@ -63,6 +65,8 @@ function applyHost(texts: string[], native = true) {
   const write = (command: Command): boolean => {
     const p = command.param;
     for (const row of logic.collectPapxs(p.pos, p.len)) {
+      if (p.opType === 101 && p.unit === 0) Object.assign(row.prop, { left_indent_abs: Math.round(Number(p.value) * 20), left_indent_chars: 0 });
+      if (p.opType === 102 && p.unit === 0) Object.assign(row.prop, { first_line_indent_abs: Math.round(Number(p.value) * 20), first_line_indent_chars: 0 });
       // Inspected executor _setIndent with Unit_ref=4.
       if (p.opType === 103 && p.unit === 4) {
         row.prop.right_indent_chars = Math.round(Number(p.value) * 100);
@@ -89,13 +93,27 @@ function applyHost(texts: string[], native = true) {
   };
   const api = { Application: { WhenStacksEmpty: vi.fn(), ActiveDocument: {
     Content: { Paragraphs: { Count: ranges.length, Item: (i: number) => ranges[i - 1] ? { Range: ranges[i - 1] } : undefined } },
-    Range: (start: number, end: number) => ({ Text: all().slice(start, end), Start: start, End: end,
-      Font: {}, ParagraphFormat: { SetAlignment: vi.fn(), SetFixedLineSpacing: vi.fn() } }),
+    Range: (start: number, end: number) => {
+      // Native builds batch consecutive paragraphs. Reflect writes to the shared Range
+      // on each fully covered paragraph so assertions can use the same per-line view.
+      const covered = ranges.filter(r => start <= r.Start && end >= r.End);
+      const Font = new Proxy({}, {
+        set(target, key, value) {
+          for (const range of covered) Reflect.set(range.Font, key, value);
+          return Reflect.set(target, key, value);
+        },
+      });
+      const SetAlignment = (value: number) => {
+        for (const r of covered) (r.ParagraphFormat.SetAlignment as (n: number) => void)(value);
+      };
+      return { Text: all().slice(start, end), Start: start, End: end,
+        Font, ParagraphFormat: { SetAlignment, SetFixedLineSpacing: vi.fn() } };
+    },
   } } };
   if (native) vi.stubGlobal('APP', app);
   vi.stubGlobal('WPSOpenApi', api);
   vi.spyOn(performance, 'getEntriesByType').mockReturnValue(
-    (native ? buildFiles : []).map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
+    (native ? scripts : []).map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
   const rightIndentCalls = () => executor.exec.mock.calls.filter(([c]) => c.param.opType === 103)
     .map(([c]) => [rows.findIndex(r => r.pos === c.param.pos), c.param.value, c.param.unit, c.param.len]);
   const alignment = (index: number) => (ranges[index]!.ParagraphFormat.SetAlignment as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0];
@@ -201,7 +219,7 @@ function liveProps(values: Record<string, unknown> = {}) {
   return Object.assign(values, { getPropVal(this: Record<string, unknown>, key: string): unknown { return this[key] ?? liveDefaults[key]; } });
 }
 
-function liveHost(texts: string[]) {
+function liveHost(texts: string[], scripts = buildFiles) {
   vi.useFakeTimers();
   let offset = 0;
   const ps = texts.map(text => { const p = { good: true, pos: offset, len: text.length, prop: liveProps() }; offset += text.length; return p; });
@@ -219,7 +237,7 @@ function liveHost(texts: string[]) {
     typoinfo: { pageCount: 1, stablePageCount: 1, isupdating: false } },
   fontService: { _fontTable: { getFamilyByName: (name: string) => ({ drawName: name, matchFamily: '',
     faces: new Map([[0, { _dataStatus: { data: {}, error: 0 } }]]) }) } } });
-  vi.spyOn(performance, 'getEntriesByType').mockReturnValue(buildFiles.map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
+  vi.spyOn(performance, 'getEntriesByType').mockReturnValue(scripts.map(name => ({ name: `https://example.invalid/${name}` })) as PerformanceEntry[]);
   // Format the title like the apply path does: centered, 22 pt, 小标宋.
   for (const index of [0, 1]) {
     Object.assign(ps[index]!.prop, { horizontal_align_mode: 2, first_line_indent_chars: 0, first_line_indent_abs: 0 });
@@ -438,5 +456,59 @@ describe('live check: roles of the signature block', () => {
     expect(await liveDetail('alignment', 8)).toMatchObject({ status: 'mismatch', expected: '居中' });
     expect(await liveDetail('alignment', 9)).toMatchObject({ status: 'mismatch', expected: '右对齐' });
     expect(await liveDetail('alignment', 10)).toMatchObject({ status: 'mismatch', expected: '右对齐' });
+  });
+});
+
+describe('upgraded OA: synthetic official documents', () => {
+  it.each(officialDocuments)('checks and applies the same roles in $kind', async ({ lines, ending, opening }) => {
+    const texts = lines.map(line => line + '\r');
+    const { ps, cs } = liveHost(texts, OA_20261228);
+    // A bad wrap must be reported on the second title line, not on the first body line.
+    ps[1]!.prop.horizontal_align_mode = 1;
+    cs[1]!.prop.font_size_normal = 320;
+    const before = await executeOneShotLiveLayoutRead();
+    const detail = (id: string, line: number) =>
+      before.items.find(i => i.id === 'live-' + id)?.details?.find(d => d.paragraph === line);
+    expect(detail('alignment', 2)).toMatchObject({ status: 'mismatch', expected: '居中' });
+    expect(detail('size', 2)).toMatchObject({ status: 'mismatch', expected: '22磅' });
+    expect(detail('alignment', 4)).toMatchObject({ status: 'match', expected: '两端对齐' });
+    const date = lines.length - (lines.at(-1)!.startsWith('（联系人') ? 2 : 1);
+    const signature = lines.length - ending.length + 3;
+    expect(detail('alignment', date + 1)).toMatchObject({ status: 'mismatch', expected: '右对齐' });
+
+    const host = applyHost(texts, true, OA_20261228);
+    const work = executeOneShotLayoutApply();
+    await vi.runAllTimersAsync();
+    expect(await work).toMatchObject({ ok: true });
+    expect(host.ranges.map(r => r.Text)).toEqual(texts);
+    for (const i of [0, 1]) {
+      expect(host.ranges[i]!.Font).toMatchObject({ NameFarEast: '方正小标宋简体', Size: 22 });
+      expect(host.alignment(i)).toBe(2);
+    }
+    expect(host.alignment(3)).toBe(4);
+    if (opening.length === 5) expect(host.ranges[3]!.ParagraphFormat.CharacterUnitFirstLineIndent).toBe(0);
+    for (let i = signature; i <= date; i++) expect(host.alignment(i)).toBe(3);
+    expect(host.rows[date]!.prop.right_indent_chars).toBe(400);
+    for (const [i, line] of lines.entries()) {
+      if (line.startsWith('附件')) expect(host.alignment(i)).toBe(4);
+      if (line.startsWith('附件：1.')) {
+        expect(host.rows[i]!.prop).toMatchObject({ left_indent_abs: 1920, first_line_indent_abs: -1280 });
+        expect(host.rows[i + 1]!.prop).toMatchObject({ left_indent_abs: 1920, first_line_indent_abs: -320 });
+      }
+      if (line.includes('表1：')) expect(host.alignment(i)).toBe(2);
+      if (line === '一、工作安排') expect(host.ranges[i]!.Font.NameFarEast).toBe('黑体');
+      if (line === '（一）前期准备') expect(host.ranges[i]!.Font.NameFarEast).toBe('楷体_GB2312');
+    }
+    // Replay only recorded formatting properties into the independent read model.
+    const verify = liveHost(texts, OA_20261228);
+    for (const i of [0, 1, 3, date]) {
+      verify.ps[i]!.prop.horizontal_align_mode = host.alignment(i);
+      verify.cs[i]!.prop.font_size_normal = Number(host.ranges[i]!.Font.Size) * 20;
+    }
+    const after = await executeOneShotLiveLayoutRead();
+    for (const id of ['live-size', 'live-alignment']) {
+      const rows = after.items.find(item => item.id === id)?.details;
+      for (const i of [0, 1, 3, date]) expect(rows?.find(row => row.paragraph === i + 1)?.status).toBe('match');
+    }
   });
 });

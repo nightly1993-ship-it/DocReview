@@ -290,3 +290,34 @@ describe('UTF-16 surrogate pair integrity in writes (W07)', () => {
     expect(f.writes).toHaveLength(0);
   });
 });
+
+describe('editor read-only transitions', () => {
+  const initial = '甲乙丙丁戊己庚';
+  const replacement = '甲一丙丁戊二庚';
+  it.each(['write', 'restore'] as const)('refuses %s before even accessing Range', async phase => {
+    const Range = vi.fn();
+    vi.stubGlobal('WPSOpenApi', { Application: { ActiveDocument: { ReadOnly: Promise.resolve(true), Range } } });
+    expect(await executeOneShotWrite({ phase, rawStart: 0, rawEnd: initial.length,
+      originalText: initial, suggestedText: replacement })).toEqual({ ok: false, errorCode: 'read-only' });
+    expect(Range).not.toHaveBeenCalled();
+  });
+  it.each([0, 1])('keeps the uncertainty boundary after %i assignments', async count => {
+    const f = tracked(initial, []);
+    Object.assign((globalThis as unknown as { APP: object }).APP, { isReadOnly: () => f.writes.length >= count });
+    expect(await write(initial, initial, replacement)).toEqual({ ok: false, errorCode: count ? 'verify-failed' : 'read-only' });
+    expect(f.writes).toHaveLength(count);
+  });
+});
+
+describe('native math in a verified document', () => {
+  it.each(['\u001a', '\u001b'])('refuses a change inside the formula paragraph marked by %j', async mark => {
+    const raw = '通报\r' + mark + '甲乙丙\r普通正文\r';
+    const f = tracked(raw, []);
+    expect(await write(raw, '甲乙丙', '甲丁丙')).toEqual({
+      ok: false, errorCode: 'boundary-unsupported', reason: 'special-content',
+    });
+    expect(f.writes).toHaveLength(0);
+    expect(await write(raw, '普通正文', '普通段落')).toMatchObject({ ok: true });
+    expect(f.visible()).toBe(raw.replace('普通正文', '普通段落'));
+  });
+});

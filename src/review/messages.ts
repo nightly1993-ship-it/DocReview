@@ -956,7 +956,7 @@ export function parseLayoutApplyResponse(
 export const LAYOUT_APPLY_FAIL_STAGES: readonly LayoutApplyFailStage[] = ['margins', 'title-blanks',
   'signature-spacing', 'signature-whitespace', 'attachment', 'width', 'paragraph', 'leading-spaces', 'recipient-blank', 'group-write',
   'finish', 'numbered-line', 'table-fit'];
-const LAYOUT_APPLY_MAIN_ERRORS: readonly OneShotLayoutApplyErrorCode[] = ['no-wps-api', 'api-unsupported', 'apply-failed', 'unknown'];
+const LAYOUT_APPLY_MAIN_ERRORS: readonly OneShotLayoutApplyErrorCode[] = ['no-wps-api', 'read-only', 'api-unsupported', 'apply-failed', 'unknown'];
 const LAYOUT_READ_MAIN_ERRORS: readonly string[] = ['no-wps-api', 'api-unsupported', 'unknown'];
 
 /**
@@ -1199,6 +1199,7 @@ const WRITE_OUTCOME_ERROR_CODES = [
   'boundary-unsupported',
   'range-mismatch',
   'no-wps-api',
+  'read-only',
   'write-failed',
   'verify-failed',
   'inject-failed',

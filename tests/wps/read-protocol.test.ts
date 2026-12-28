@@ -52,13 +52,17 @@ describe('read-protocol: identifiers', () => {
     expect(isValidFrameInstanceId(null)).toBe(false);
   });
 
-  it('treats exactly the two approved origins as approved', () => {
+  it('accepts only the OA origin and the two exact WPS origins', () => {
     expect(APPROVED_READ_ORIGINS).toEqual([
       'http://192.168.1.2:8089',
       'http://192.168.1.7:8089',
+      'http://10.20.11.21:65501',
     ]);
     expect(isApprovedOrigin('http://192.168.1.2:8089')).toBe(true);
     expect(isApprovedOrigin('http://192.168.1.7:8089')).toBe(true);
+    expect(isApprovedOrigin('http://10.20.11.21:65501')).toBe(true);
+    expect(isApprovedOrigin('http://10.20.11.21:65502')).toBe(false);
+    expect(isApprovedOrigin('https://10.20.11.21:65501')).toBe(false);
     expect(isApprovedOrigin('http://evil.example:8089')).toBe(false);
     expect(isApprovedOrigin('https://192.168.1.7:8089')).toBe(false);
   });

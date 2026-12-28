@@ -2452,3 +2452,25 @@ describe('executeOneShotLayoutApply', () => {
     expect(result).toMatchObject({ ok: true, applied: 2 });
   });
 });
+
+describe('layout read-only preflight', () => {
+  it('checks ReadOnly before page setup and paragraph writes', async () => {
+    const font = {}, format = {}, setup = vi.fn();
+    const api = makeApi('正文', font, format, { ReadOnly: Promise.resolve(true) });
+    Object.defineProperty(api.Application.ActiveDocument, 'PageSetup', { get: setup });
+    expect(await runWith(api)).toEqual({ ok: false, errorCode: 'read-only' });
+    expect(setup).not.toHaveBeenCalled();
+    expect([font, format]).toEqual([{}, {}]);
+  });
+  it('locks on a switch after preflight even when the public flag was false', async () => {
+    const scripts = ['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'];
+    const font = {}, format = {};
+    vi.stubGlobal('performance', { getEntriesByType: () => scripts.map(name => ({ name: 'https://wps.example/' + name })) });
+    vi.stubGlobal('APP', { isReadOnly: vi.fn().mockReturnValueOnce(false).mockReturnValue(true) });
+    try {
+      expect(await runWith(makeApi('正文', font, format, { ReadOnly: false }))).toMatchObject({ ok: false, errorCode: 'apply-failed' });
+      expect([font, format]).toEqual([{}, {}]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+});

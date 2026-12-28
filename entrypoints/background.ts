@@ -1,4 +1,5 @@
 import { executeOneShotLiveLayoutRead } from '../src/wps/one-shot-live-layout-read';
+import { APPROVED_WPS_ORIGINS } from '../src/wps/origins';
 import { executeOneShotNumberingRead } from '../src/wps/one-shot-numbering-read';
 import {
   executeOneShotNumberingConvert,
@@ -206,12 +207,9 @@ const modelDiscovery: ModelDiscoveryRuntime = {
   },
 };
 
-/** The exact WPS editor origin; the write targets exactly one such frame. */
-const WPS_ORIGIN = 'http://192.168.1.7:8089';
-
 /**
  * Finds the single approved WPS frame in the sender tab. Returns the frameId
- * only when exactly one frame has the WPS origin; 0 or >1 is ambiguous and
+ * only when exactly one frame across all WPS origins matches. Zero or >1 is ambiguous and
  * fails closed. Never writes to all frames. `target` is the opaque identity of
  * the frame's current document (see wps-target.ts).
  */
@@ -232,7 +230,8 @@ async function findWpsFrameId(
   }
   const wpsFrames = (frames ?? []).filter((frame) => {
     try {
-      return new URL(frame.url).origin === WPS_ORIGIN;
+      const url = new URL(frame.url);
+      return url.protocol === 'http:' && APPROVED_WPS_ORIGINS.includes(url.origin);
     } catch {
       return false;
     }

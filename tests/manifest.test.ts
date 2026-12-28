@@ -18,6 +18,7 @@ describe('formal extension manifest source config', () => {
       'https://api.deepseek.com/*',
       'http://192.168.1.2:8089/*',
       'http://192.168.1.7:8089/*',
+      'http://10.20.11.21:65501/*',
     ]);
   });
 

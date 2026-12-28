@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotLayoutApply } from '../../src/wps/one-shot-layout-apply';
 import { describeLayoutApplyResult } from '../../src/layout/apply-message';
+import { OA_20261228 } from '../fixtures/wps-build';
 
 const buildFiles = [
   'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
@@ -245,7 +246,7 @@ function documentHost(texts: string[], options: { native?: boolean; inert?: bool
     },
     color: (index: number) => paragraphs[index]!.color,
     font: (index: number) => paragraphs[index]!.font,
-    app: () => (globalThis as unknown as { APP: { isReadOnly: () => boolean } }).APP,
+    app: () => (globalThis as unknown as { APP: typeof app }).APP,
     commands,
     hiddenText: () => paragraphs.filter(p => p.hidden !== undefined).map(p => p.text.slice(p.hidden![0], p.hidden![1])), textWrites, spans, rightIndents,
     change: (index: number, text: string) => { paragraphs[index]!.text = text; } };
@@ -673,6 +674,20 @@ describe('apply: full-width and half-width (2.1.67)', () => {
 });
 
 describe('apply: heading bold through the native format command (2.1.67)', () => {
+  it('keeps a leading page break and the original split position in typed headings', async () => {
+    const lines = [...head, '\u000f一、总体要求\r', '\u000f　1.准备。接续正文。\r', '\u000f1.5万元。\r'];
+    const host = documentHost(lines, { idleHost: true });
+    host.setBold(4, true);
+    const result = await executeOneShotLayoutApply();
+    expect(result.ok).toBe(true);
+    expect(host.texts()).toEqual(lines);
+    expect(host.textWrites).toHaveLength(0);
+    expect(host.bold(4)?.slice(1, 7)).toEqual(Array(6).fill(false));
+    expect(host.bold(5)?.slice(2, 7)).toEqual(Array(5).fill(true));
+    expect(host.bold(5)?.slice(7, 12)).toEqual(Array(5).fill(false));
+    expect(host.bold(6)?.some(Boolean)).toBeFalsy();
+  });
+
   it('removes bold from first- and second-level headings and bolds a third-level heading part', async () => {
     const host = documentHost([...head, '一、总体要求\r', '（一）有效化解风险。该车辆使用年限久远。\r', '1.加强领导。成立专班。\r']);
     host.setBold(4, true);
@@ -832,10 +847,18 @@ describe('apply: character spacing and scaling through the editor commands (2026
     expect(await executeOneShotLayoutApply()).toMatchObject({ ok: false, errorCode: 'apply-failed' });
   });
 
-  it('reports the paragraph for the user when the editor cannot be written before any command', async () => {
+  it('refuses the whole apply in read-only mode before issuing commands', async () => {
     const host = documentHost([...head, body]);
     host.setCharacter(head.length, 20, 90);
     host.app().isReadOnly = () => true;
+    expect(await executeOneShotLayoutApply()).toEqual({ ok: false, errorCode: 'read-only' });
+    expect(characterCommands(host)).toEqual([]);
+  });
+
+  it('reports the paragraph when restricted protection prevents native commands', async () => {
+    const host = documentHost([...head, body]);
+    host.setCharacter(head.length, 20, 90);
+    host.app().restrictEditHandler.isRestrictProtectOn = true;
     const result = await executeOneShotLayoutApply();
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error('apply failed');
@@ -904,10 +927,18 @@ describe('apply: font colour through the editor command (2026-12-10)', () => {
     expect(await executeOneShotLayoutApply()).toMatchObject({ ok: false, errorCode: 'apply-failed' });
   });
 
-  it('reports the paragraph for the user when the editor cannot be written before any command', async () => {
+  it('refuses the whole apply in read-only mode before issuing commands', async () => {
     const host = documentHost([...head, body]);
     host.setColor(head.length, '#333333');
     host.app().isReadOnly = () => true;
+    expect(await executeOneShotLayoutApply()).toEqual({ ok: false, errorCode: 'read-only' });
+    expect(colorCommands(host)).toEqual([]);
+  });
+
+  it('reports the paragraph when restricted protection prevents native commands', async () => {
+    const host = documentHost([...head, body]);
+    host.setColor(head.length, '#333333');
+    host.app().restrictEditHandler.isRestrictProtectOn = true;
     const result = await executeOneShotLayoutApply();
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error('apply failed');
@@ -964,6 +995,34 @@ describe('apply: attachment alignment follows the laid-out first line (2.1.67)',
     expect(result.ok && result.summary).toContain('附件空行:已删1');
     expect(host.texts().slice(head.length)).toEqual(['附件：1.总经理办公会议纪要\r', '2.联审联签表\r']);
     expect(host.prop(head.length + 1)).toMatchObject({ left_indent_abs: 1863, first_line_indent_abs: -321 });
+  });
+
+  it.each([1, 2])('aligns only the visible attachment after %i confirmed deleted blank lines', async n => {
+    const lead = '附件：1.总经理办公会议纪要\r', item = '2.联审联签表\r';
+    const lines = [...head, lead, '\r'.repeat(n) + item];
+    const leadPos = head.join('').length;
+    const host = documentHost(lines, { track: true, finalView: true,
+      layout: begin => begin === leadPos ? squeezed : undefined, hidden: { [head.length + 1]: [0, n] } });
+    vi.mocked(performance.getEntriesByType).mockReturnValue(OA_20261228.map(name => ({ name: 'https://example.invalid/' + name })) as PerformanceEntry[]);
+    const result = await executeOneShotLayoutApply();
+    expect(result.ok && result.summary).not.toContain('附件对齐:未完成');
+    expect(host.prop(head.length + 1)).toMatchObject({ left_indent_abs: 1863, first_line_indent_abs: -321 });
+    const start = leadPos + lead.length + n;
+    const writes = host.commands.filter(c => c.param.pos >= leadPos + lead.length &&
+      c.param.opType === 101 && Math.round(Number(c.param.value) * 20) === 1863);
+    expect(writes.map(c => c.param.rgs)).toEqual([[{ pos: start, len: item.length }]]);
+    expect(host.texts()).toEqual(lines);
+    expect(host.hiddenText()).toEqual(['\r'.repeat(n)]);
+  });
+
+  it.each(['原文\r', '\r原文', '\r\r\r\r'])('rejects a merged attachment with an unverified prefix %j', async prefix => {
+    const lines = [...head, '附件：1.工作清单\r', prefix + '2.进度表\r'];
+    const host = documentHost(lines, { track: true, finalView: true,
+      layout: () => squeezed, hidden: { [head.length + 1]: [0, prefix.length] } });
+    vi.mocked(performance.getEntriesByType).mockReturnValue(OA_20261228.map(name => ({ name: 'https://example.invalid/' + name })) as PerformanceEntry[]);
+    const result = await executeOneShotLayoutApply();
+    expect(result.ok && result.summary).toContain('附件对齐:未完成1行');
+    expect(host.texts()).toEqual(lines);
   });
 
   // 2026-11-06 真机（S6，修订开启）：删掉附件之间的空行后，被删的段落标记 `\r` 作为隐藏文字并入
@@ -1615,4 +1674,49 @@ describe('2026-12-26 audit regressions: addresses, controls, attachments, recipi
     await executeOneShotLayoutApply();
     expect(nbspHost.textWrites).toHaveLength(0);
   });
+});
+
+describe('inline object protection', () => {
+  it('protects hidden floating anchors even on blank lines and in attachment post-processing', async () => {
+    const lines = [...head, '  图前\u0001图后,\r', '\u0001\r', '附件：1.清单\r', '2.复核\u0001记录\r', '普通段落。\r'];
+    const host = documentHost(lines, { idleHost: true, layout: () => [{ x: 40, widths: [20, 20, 20, 10, 10, 20] }],
+      hidden: { 4: [4, 5], 5: [0, 1], 7: [4, 5] } });
+    vi.mocked(performance.getEntriesByType).mockReturnValue(OA_20261228.map(name => ({ name: 'https://example.invalid/' + name })) as PerformanceEntry[]);
+    const result = await executeOneShotLayoutApply();
+    expect(result.ok && result.summary).toContain('图文跳过:3段');
+    expect(host.texts()).toEqual(lines);
+    for (const i of [4, 5, 7]) {
+      const start = lines.slice(0, i).join('').length;
+      const end = start + lines[i]!.length;
+      expect(host.commands.filter(({ param: p }) => p.pos < end && p.pos + p.len > start)).toEqual([]);
+      expect(host.font(i)).toEqual({});
+    }
+  });
+
+  it.each(['\u0001', '\ufffc'])('keeps the entire image paragraph out of text, grouping and format passes (%j)', async mark => {
+    const protectedLines = [mark + '\r', '  图前,' + mark + '图后！\r', '附件：1.示意图' + mark + '\r'];
+    const lines = [...head, ...protectedLines, '图后正常正文。\r'];
+    const host = documentHost(lines, { idleHost: true });
+    const result = await executeOneShotLayoutApply();
+    expect(result).toMatchObject({ ok: true, applied: 4 });
+    expect(result.ok && result.summary).toContain('图文跳过:3段');
+    expect(host.texts()).toEqual(lines);
+    const start = head.join('').length, end = start + protectedLines.join('').length;
+    expect(host.commands.filter(({ param: p }) => p.pos < end && p.pos + p.len > start)).toEqual([]);
+    for (let i = 4; i <= 6; i++) expect(host.font(i)).toEqual({});
+    expect(host.font(7).Size).toBe(16);
+  });
+});
+
+it('leaves a native formula and neighbouring embedded objects untouched, including hidden markers', async () => {
+  const lines = [...head, '  算式\u001a22+17+27\u001b72\u001b,\r', '分式\u001b分母\r', '\u0001汇总表\r', '\u0001复核单\r', '实际正文。\r'];
+  const host = documentHost(lines, { idleHost: true, hidden: { 4: [4, 5], 5: [2, 3] } });
+  vi.mocked(performance.getEntriesByType).mockReturnValue(OA_20261228.map(name => ({ name: 'https://example.invalid/' + name })) as PerformanceEntry[]);
+  const result = await executeOneShotLayoutApply();
+  expect(result.ok && result.summary).toContain('图文跳过:4段');
+  const start = head.join('').length, end = lines.slice(0, 8).join('').length;
+  expect(host.commands.filter(({ param: p }) => p.pos < end && p.pos + p.len > start)).toEqual([]);
+  for (let i = 4; i < 8; i++) expect(host.font(i)).toEqual({});
+  expect(host.font(8).Size).toBe(16);
+  expect(host.texts()).toEqual(lines);
 });

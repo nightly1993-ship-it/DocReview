@@ -23,12 +23,19 @@ interface RevisionHost {
   } };
 }
 
-const VERIFIED_SCRIPTS = [
-  'index-pc.e0da7130.chunk.zh-CN.js',
-  'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-  'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js',
-  'uilManager_pc.eecedca4.chunk.zh-CN.js',
-];
+// Chrome serializes each one-shot in isolation. Match a whole deployment, never a mix.
+const matchesVerifiedBuild = (resources: ReadonlySet<string | undefined>): boolean => [
+  [
+    'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+    'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
+  ],
+  [
+    'index-pc.217f3671.chunk.zh-CN.js', 'doc_application_pc.566f24f7.chunk.zh-CN.js',
+    'doc_rc_handler_pc.843453cc.chunk.zh-CN.js', 'uilManager_pc.d50b276c.chunk.zh-CN.js',
+    'app-ready-common.5036283c.chunk.zh-CN.js', 'app-ready-common-writer_core.53da242c.chunk.zh-CN.js',
+    'pc.72d6c1eb.chunk.zh-CN.js', 'openapi.ccc77c06.chunk.zh-CN.js',
+  ],
+].some(build => build.every(name => resources.has(name)));
 
 /**
  * This deployment fills specHidden while glyph pages are laid out. Content.Text
@@ -48,7 +55,7 @@ export function readRevisionStableText(
     const scripts = new Set(environment.performance?.getEntriesByType('resource').map(entry =>
       new URL(entry.name).pathname.split('/').pop(),
     ));
-    if (!VERIFIED_SCRIPTS.every(name => scripts.has(name))) return null;
+    if (!matchesVerifiedBuild(scripts)) return null;
     const app = environment.APP as RevisionHost;
     const doc = app.data.doc;
     const length = doc.getMainTextLength();

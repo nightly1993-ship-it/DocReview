@@ -22,6 +22,9 @@
  * before use.
  */
 
+import { APPROVED_READ_ORIGINS } from './origins';
+export { APPROVED_READ_ORIGINS, OA_TOP_ORIGIN } from './origins';
+
 export const PROTOCOL_NS = 'docreview' as const;
 export const PROTOCOL_VERSION = 1 as const;
 
@@ -76,22 +79,6 @@ export type ProtocolMessageType = (typeof MESSAGE_TYPES)[number];
 
 /** DOM CustomEvent name for the same-frame MAIN-reader handshake. */
 export const WPS_READ_READY_EVENT = 'docreview:wps:ready' as const;
-
-/** The only origins the formal extension may read from / route between. */
-export const APPROVED_READ_ORIGINS: readonly string[] = [
-  'http://192.168.1.2:8089',
-  'http://192.168.1.7:8089',
-];
-
-/**
- * Fixed origin of the OA top page. The Isolated sidebar coordinator only runs
- * on this origin, and `window.top` is always the OA top page (the WPS editor
- * lives in a child frame), so child frames announce directly to this single
- * exact origin instead of probing every approved origin. The WPS origin is
- * still part of `APPROVED_READ_ORIGINS` for frame registration, read results
- * and the Manifest.
- */
-export const OA_TOP_ORIGIN = 'http://192.168.1.2:8089' as const;
 
 export function isApprovedOrigin(origin: string): boolean {
   return APPROVED_READ_ORIGINS.includes(origin);

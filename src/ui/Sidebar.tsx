@@ -31,6 +31,7 @@ import { REVIEW_THINKING_PREVIEW_CHARS } from '../review/provider/thinking';
 import {
   describeIdleBlock,
   hasBodyText,
+  hasReviewableText,
   describeStale,
   manualReviewReason,
   displayManualReason,
@@ -346,6 +347,7 @@ export function Sidebar({
   const isReading = snapshot.status === 'reading';
   const isReady = snapshot.status === 'ready';
   const hasBody = hasBodyText(snapshot.normalizedText);
+  const hasText = hasReviewableText(snapshot.normalizedText);
   const togglePane = (): void => {
     const next = toggleSidebarPane(paneState);
     setPaneState(next);
@@ -494,7 +496,8 @@ export function Sidebar({
         )}
         {isReady && (
           <p className="docreview-status docreview-ready">
-            {hasBody ? `已读取公文，共 ${String(snapshot.charCount)} 字` : '已读取公文，公文没有正文'}
+            {!hasBody ? '已读取公文，公文没有正文'
+              : hasText ? `已读取公文，共 ${String(snapshot.charCount)} 字` : '已读取公文，没有可核稿的文字'}
           </p>
         )}
         {isReady && listLabelsMessage !== null && listLabelsMessage.length > 0 && (
@@ -590,7 +593,7 @@ export function Sidebar({
                   onToggleIgnore={onToggleIgnore}
                   mutationOwner={mutationOwner}
                 />
-                {snapshot.preview !== null && hasBody && (
+                {snapshot.preview !== null && hasText && (
                   <details className="docreview-preview">
                     <summary className="docreview-preview-label">查看读取的正文</summary>
                     <p className="docreview-preview-text"><VisibleBreaks text={numberedPreview ?? snapshot.preview} /></p>
@@ -753,6 +756,9 @@ function ReviewSection({
   }
 
   // idle: show the block reason or the start button.
+  if (hasBodyText(snapshot.normalizedText) && !hasReviewableText(snapshot.normalizedText)) {
+    return <p className="docreview-review-status docreview-review-blocked">AI 核稿只处理文字，无法识别图片内容。</p>;
+  }
   const blockMessage = describeIdleBlock(keyPresent, textLength, MAX_TEXT_UTF16, hasBodyText(snapshot.normalizedText));
   if (blockMessage !== null) {
     return <p className="docreview-review-status docreview-review-blocked">{blockMessage}</p>;
@@ -789,7 +795,7 @@ function ReviewElapsed({ startedAt }: { startedAt: number | null }) {
   );
 }
 
-function batchStatusText(batch: NonNullable<SidebarReviewState['batch']>): string {
+function batchStatusText(batch: NonNullable<SidebarReviewState['batch']>, writeStatus: SidebarReviewState['writeStatus']): string {
   const left = batch.total - batch.completed;
   const manual = batch.manual > 0 ? `；${batch.manual} 条需手动处理` : '';
   switch (batch.status) {
@@ -799,9 +805,13 @@ function batchStatusText(batch: NonNullable<SidebarReviewState['batch']>): strin
     case 'complete':
       return `已完成：成功修改 ${batch.completed} 处${manual}。`;
     case 'failed':
-      return `已中止：成功修改 ${batch.completed} 处，${left} 处未修改，请查看上方提示${manual}。`;
+      // A dispatched write can land even when its verification fails.
+      if (writeStatus === 'uncertain') {
+        return `已中止，已确认修改 ${batch.completed} 处。当前修改结果无法确认，请核对公文${manual}。`;
+      }
+      return `已中止，已确认修改 ${batch.completed} 处，${left} 处未完成，请查看上方提示${manual}。`;
     case 'stopped':
-      return `已停止：成功修改 ${batch.completed} 处，${left} 处未修改${manual}。`;
+      return `已停止，已确认修改 ${batch.completed} 处，${left} 处未完成${manual}。`;
   }
 }
 
@@ -986,7 +996,7 @@ const ReviewResults = memo(function ReviewResults({
       {pending.length > 0 && (
         <section className="docreview-issue-group">
           {batch !== undefined && batch !== null && <p role="status" className="docreview-batch-status">
-            {batchStatusText(batch)}
+            {batchStatusText(batch, review.writeStatus)}
           </p>}
           {(batch === undefined || batch === null) && safeCount > 0 &&
             <p className="docreview-batch-status">逐条修改公文，跳过手动项，遇错即停。</p>}

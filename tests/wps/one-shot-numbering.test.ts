@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { executeOneShotNumberingRead } from '../../src/wps/one-shot-numbering-read';
@@ -268,8 +269,8 @@ describe('automatic number to typed number (verified builds)', () => {
 });
 
 describe('serialized into a fresh MAIN world', () => {
-  it('both numbering one-shots reference no module scope', async () => {
-    const editor = numberingEditor(DOC, { lists, paragraph: numbered([0, 2]) });
+  it.each(['original', 'upgraded'])('both numbering one-shots reference no module scope on %s', async version => {
+    const editor = numberingEditor(DOC, { lists, paragraph: numbered([0, 2]), scripts: version === 'original' ? undefined : OA_20261228 });
     const globals = globalThis as unknown as { APP: unknown; WPSOpenApi: unknown; performance: unknown };
     const context = { WPSOpenApi: globals.WPSOpenApi, APP: globals.APP, performance: globals.performance, URL, setTimeout, clearTimeout };
     const read = runInNewContext(`(${executeOneShotNumberingRead.toString()})`, context) as typeof executeOneShotNumberingRead;

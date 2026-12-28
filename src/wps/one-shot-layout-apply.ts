@@ -107,6 +107,7 @@ export interface OneShotLayoutApplyOutcome {
 
 export type OneShotLayoutApplyErrorCode =
   | 'no-wps-api'
+  | 'read-only'
   | 'api-unsupported'
   | 'apply-failed'
   | 'target-ambiguous'
@@ -144,6 +145,19 @@ export interface OneShotLayoutApplyOptions {
 export async function executeOneShotLayoutApply(
   options: OneShotLayoutApplyOptions = {},
 ): Promise<LayoutApplyOutcome> {
+  // Chrome serializes each one-shot in isolation. Match a whole deployment, never a mix.
+  const matchesVerifiedBuild = (resources: ReadonlySet<string | undefined>): boolean => [
+    [
+      'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
+    ],
+    [
+      'index-pc.217f3671.chunk.zh-CN.js', 'doc_application_pc.566f24f7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.843453cc.chunk.zh-CN.js', 'uilManager_pc.d50b276c.chunk.zh-CN.js',
+      'app-ready-common.5036283c.chunk.zh-CN.js', 'app-ready-common-writer_core.53da242c.chunk.zh-CN.js',
+      'pc.72d6c1eb.chunk.zh-CN.js', 'openapi.ccc77c06.chunk.zh-CN.js',
+    ],
+  ].some(build => build.every(name => resources.has(name)));
   // 2.1.60: tables are identified only from the current editor. On the
   // verified builds the native paragraph model says definitively whether a
   // range is in a table (including tables not yet saved); elsewhere the
@@ -190,8 +204,20 @@ export async function executeOneShotLayoutApply(
     return false;
   };
   const DEADLINE_ERROR = { deadlineExceeded: true };
+  let stoppedForReadOnly = false;
+  let becameReadOnly: (() => boolean) | undefined;
   const assertBeforeDeadline = (): void => {
     if (isExpired()) throw DEADLINE_ERROR;
+  };
+  // A successful WPS command may temporarily report read-only while it
+  // settles. Polling must still wait for it, without sending a second command.
+  const assertBeforeMutation = (): void => {
+    assertBeforeDeadline();
+    // Past preflight even a read-only transition may follow partial writes.
+    if (stoppedForReadOnly || becameReadOnly?.()) {
+      stoppedForReadOnly = true;
+      throw GROUP_STRICT_ERROR;
+    }
   };
   // 组写必要字段/命令失败时的唯一控制流标记：已开始组写后不逐段重放，
   // 由遍历按既有 apply-failed 失败关闭（页面锁定）。必须在函数内声明，
@@ -361,11 +387,16 @@ export async function executeOneShotLayoutApply(
 
   // 序号标题：与实时检查、已保存检查同一组规则（全角/半角括号与数字，
   // 含百千零〇；“1.5亿元”这类小数开头不算三级标题）。
-  const headingKindOf = (value: string): 'h1' | 'h2' | 'h3' | 'h4' | undefined =>
-    /^[零〇一二三四五六七八九十百千]+、/u.test(value) ? 'h1'
-      : /^[（(][零〇一二三四五六七八九十百千]+[）)]/u.test(value) ? 'h2'
-        : /^[0-9０-９]+[.．](?![0-9０-９])/u.test(value) ? 'h3'
-          : /^[（(][0-9０-９]+[）)]/u.test(value) ? 'h4' : undefined;
+  const headingKindOf = (value: string): 'h1' | 'h2' | 'h3' | 'h4' | undefined => {
+    // 分页后的手打序号仍按四级标题识别。分段、格式范围和复读保留原始偏移。
+    let start = 0;
+    while (start < value.length && '\u000f \t\u3000'.includes(value[start]!)) start++;
+    const label = value.slice(start);
+    return /^[零〇一二三四五六七八九十百千]+、/u.test(label) ? 'h1'
+      : /^[（(][零〇一二三四五六七八九十百千]+[）)]/u.test(label) ? 'h2'
+        : /^[0-9０-９]+[.．](?![0-9０-９])/u.test(label) ? 'h3'
+          : /^[（(][0-9０-９]+[）)]/u.test(label) ? 'h4' : undefined;
+  };
   const isOrdinalPrefix = (value: string): boolean => headingKindOf(value) !== undefined;
 
   // WPS 在 Range.Text 尾部附加 \u0007 段落标记。用 replaceAll 剥离，
@@ -393,8 +424,12 @@ export async function executeOneShotLayoutApply(
 
   // 成文日期、发文机关署名、联系人（附注）与标题续行：只看本段及相邻段的
   // 文字。与实时检查、已保存检查使用同一组规则。表格单元格（含 \u0007）不参与。
+  // WPS inline drawing mark and the Unicode object replacement character.
+  // WPS stores native fractions with hidden U+001A / U+001B markers.
+  const hasInlineObject = (value: string): boolean => value.includes('\u0001') || value.includes('\ufffc')
+    || value.includes('\u001a') || value.includes('\u001b');
   const roleLine = (value: string): string | undefined =>
-    value.includes('\u0007') ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
+    value.includes('\u0007') || hasInlineObject(value) ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
   // 整段只有日期：阿拉伯数字或汉字数字，月、日可留空待填（如“2026年9月  日”）；
   // 正文中含日期的句子不算。
   const isSignatureDateLine = (value: string): boolean => {
@@ -975,7 +1010,7 @@ export async function executeOneShotLayoutApply(
   const groupRightIndent = (kind: ParagraphKind): number | undefined => kind === 'date' ? 4 : undefined;
 
   const assign = (holder: unknown, property: string, value: unknown): boolean => {
-    assertBeforeDeadline();
+    assertBeforeMutation();
     if (!isObjectLike(holder)) return false;
     const startedAt = Date.now();
     try {
@@ -994,7 +1029,7 @@ export async function executeOneShotLayoutApply(
     args: readonly unknown[],
   ): Promise<boolean> =>
     timed('writeMs', async (): Promise<boolean> => {
-      assertBeforeDeadline();
+      assertBeforeMutation();
       if (!isObjectLike(holder)) return false;
       let method: unknown;
       try {
@@ -1003,7 +1038,7 @@ export async function executeOneShotLayoutApply(
         return false;
       }
       if (typeof method !== 'function') return false;
-      assertBeforeDeadline();
+      assertBeforeMutation();
       try {
         await maybeAwait(
           (method as (...values: unknown[]) => unknown).apply(
@@ -1744,7 +1779,7 @@ export async function executeOneShotLayoutApply(
     if (methodName !== undefined) {
       for (const variant of variants) {
         const accepted = await timed('writeMs', async (): Promise<boolean> => {
-          assertBeforeDeadline();
+          assertBeforeMutation();
           try {
             const method = readLive(paragraphFormat, methodName);
             if (typeof method !== 'function') return false;
@@ -1815,17 +1850,13 @@ export async function executeOneShotLayoutApply(
 
   // Internal fallback is pinned to the inspected deployment, not a public API.
   // A WPS upgrade disables it until its command/range semantics are rechecked.
-  const nativeBuildMatches = (): boolean => {
+  const nativeBuildMatches = (upgradedOnly = false): boolean => {
     try {
       const paths = new Set(performance.getEntriesByType('resource').map((entry) =>
         new URL(entry.name).pathname.split('/').pop(),
       ));
-      return [
-        'index-pc.e0da7130.chunk.zh-CN.js',
-        'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js',
-        'uilManager_pc.eecedca4.chunk.zh-CN.js',
-      ].every((name) => paths.has(name));
+      // Exclude the older build from the two new, narrowly scoped layout paths.
+      return (!upgradedOnly || !paths.has('index-pc.e0da7130.chunk.zh-CN.js')) && matchesVerifiedBuild(paths);
     } catch { return false; }
   };
   interface NativeParagraph {
@@ -1860,6 +1891,7 @@ export async function executeOneShotLayoutApply(
     } } };
   }
   const nativeBuildSupported = nativeBuildMatches();
+  const upgradedLayout = nativeBuildSupported && nativeBuildMatches(true);
   const nativeRuntime = globalThis as { APP?: NativeSpacingHost };
   const nativeInitialHost = nativeRuntime.APP;
   const nativeInitialDoc = nativeInitialHost?.data?.doc;
@@ -2086,6 +2118,7 @@ export async function executeOneShotLayoutApply(
   // service supplies the rendered label; never insert it into Range.Text.
   type NumberingRead = { state: 'unavailable' | 'none' | 'unknown' }
     | { state: 'numbered'; label: string; kind: 'h1' | 'h2' | 'h3' | 'h4' };
+  let objectParagraphs = 0;
   const numberingCounts = { recognized: 0, skipped: 0 };
   // 未能确认编号而跳过的段落序号（前 5 个），写进提示便于用户核对（2026-11-06）。
   const numberingSkippedAt: number[] = [];
@@ -2326,7 +2359,7 @@ export async function executeOneShotLayoutApply(
       let timer: ReturnType<typeof setTimeout> | undefined;
       const until = Date.now() + 15_000;
       try {
-        assertBeforeDeadline();
+        assertBeforeMutation();
         issued = true;
         if (send.call(executor, { name: 'formatOp', param: { pos: 0, len: 1, opType: 200, unit: 0,
           left, right, top, bottom, broadcast: true, scope: 0 } }, callback) !== true) throw GROUP_STRICT_ERROR;
@@ -2416,24 +2449,69 @@ export async function executeOneShotLayoutApply(
           && Number.isSafeInteger(pageWidth) && pageWidth > 0 && width() === pageWidth
           && logic.specHidden.getText(start, end - start).text === text;
       };
-      const snapshot = (): { format: string; widths: number[] } | undefined => {
+      const snapshot = (): { format: string; widths: number[]; outerCells?: number[][]; parentWidths: number[] } | undefined => {
         const paragraphs = logic.collectPapxs(start, end - start);
         if (!Array.isArray(paragraphs) || !paragraphs.length || paragraphs.length > 10000) return;
+        const nested = paragraphs.some(p => p.prop.nest_level === 2);
+        // The editor exposes the range of the outer table only. For a two-level
+        // table require complete rows, no merged cells or hidden content, and
+        // include the entire inner grid in the immutable format snapshot.
+        if (nested && (!upgradedLayout || text.length !== end - start || hasInlineObject(text)
+          || paragraphs[0]?.prop.nest_level !== 1 || paragraphs.at(-1)?.prop.nest_level !== 1
+          || paragraphs.at(-1)?.prop.para_type !== 2)) return;
+        const outerCells: number[][] = [];
+        const parentWidths: number[] = [];
+        const nestedIn = new Map<number, number>();
+        let inInner = false, innerRowEnded = false, innerCells = 0, outerCount = 0;
         let position = start;
         const widths: number[] = [];
         const formats: unknown[] = [];
         for (const p of paragraphs) {
           if (p.good !== true || p.pos !== position || !Number.isSafeInteger(p.len) || p.len <= 0
-            || p.pos + p.len > end || p.prop.nest_level !== 1
+            || p.pos + p.len > end || (p.prop.nest_level !== 1 && !(nested && p.prop.nest_level === 2))
             || (p.prop.para_type !== undefined && p.prop.para_type !== 0
               && p.prop.para_type !== 1 && p.prop.para_type !== 2)) return;
           const { table_row: row, ...props } = p.prop;
+          const inner = p.prop.nest_level === 2;
+          if (nested) {
+            if (inInner && !inner && (!innerRowEnded || p.prop.para_type === 2)) return;
+            inInner = inner;
+            innerRowEnded = inner && p.prop.para_type === 2;
+            if (p.prop.para_type === 1) {
+              if (inner) innerCells++;
+              else outerCount++;
+            }
+          }
           if (p.prop.para_type === 2) {
             if (!isObjectLike(row)) return;
             const grid = readLive(row, 'rgdxa');
             const cells = readLive(row, 'tableCells');
             if (!Array.isArray(grid) || grid.length < 2 || !grid.every(Number.isSafeInteger)
               || !grid.every((v, i) => i === 0 || v > grid[i - 1]) || !Array.isArray(cells)) return;
+            if (nested) {
+              if (grid.length > 256 || cells.length !== grid.length - 1
+                || cells.some(cell => readLive(cell, 'vertMerge') !== 0)
+                || cells.length !== (inner ? innerCells : outerCount)) return;
+              if (inner) {
+                // A depth-one cell ends at its para_type=1 marker, after its
+                // inner table. Count completed cells to find the parent column.
+                nestedIn.set(outerCount, Math.max(nestedIn.get(outerCount) ?? 0, grid[grid.length - 1] - grid[0]));
+                innerCells = 0;
+                formats.push({ pos: p.pos, len: p.len, props: p.prop });
+                position += p.len;
+                continue;
+              }
+              outerCount = 0;
+              const sizes = grid.slice(1).map((v: number, i: number) => v - grid[i]);
+              if (grid[0] !== 0 || (outerCells.length > 0 && sizes.length !== outerCells[0]!.length)) return;
+              for (const [column, innerWidth] of nestedIn) {
+                const size = sizes[column];
+                if (size === undefined || innerWidth > size + 2) return;
+                parentWidths.push(size);
+              }
+              nestedIn.clear();
+              outerCells.push(sizes);
+            }
             // In compatibility mode WPS may fit the outside cells' text
             // edges. Require both overhangs to match their own padding.
             const left = readLive(row, 'defCellInnerMarginLeft'), right = readLive(row, 'defCellInnerMarginRight');
@@ -2452,7 +2530,7 @@ export async function executeOneShotLayoutApply(
           formats.push({ pos: p.pos, len: p.len, props });
           position += p.len;
         }
-        if (position !== end || widths.length === 0) return;
+        if (position !== end || widths.length === 0 || (nested && !parentWidths.length)) return;
         // WPS 样式层 logic.collectChpxs(pos, len) 的缓存辅助函数在命中/未命中交替时只单步
         // 调用 upstream.movePapxToNext(c)，不会跳到当前段；autoAdjustTable 的 doModifyPapx
         // 把各行标记（para_type=2）逐出 chpxTable 后，表内多段再调 collectChpxs 会把先前单元格
@@ -2483,7 +2561,7 @@ export async function executeOneShotLayoutApply(
             }
             return value;
           });
-          return { format, widths };
+          return { format, widths, parentWidths, ...(nested ? { outerCells } : {}) };
         } finally {
           if (useUpstreamChars && Array.isArray(chars)) {
             for (const c of chars) {
@@ -2498,6 +2576,9 @@ export async function executeOneShotLayoutApply(
       if (!before) return false;
       // 已与版心同宽（与写后核对同一 2 twips 容差）时直接跳过，避免重复派发命令与增加修订记录。
       if (before.widths.every(w => Math.abs(w - pageWidth) <= 2)) return true;
+      // Widen a regular outer grid only. Shrinking it could squeeze a nested table.
+      if (before.outerCells && (before.widths.some(w => w >= pageWidth)
+        || before.outerCells.some(row => row.some((size, i) => size !== before.outerCells![0]![i])))) return false;
       let timer: ReturnType<typeof setTimeout> | undefined;
       let resolveReply!: (reply: unknown) => void;
       const reply = new Promise<unknown>(resolve => { resolveReply = resolve; });
@@ -2513,7 +2594,7 @@ export async function executeOneShotLayoutApply(
           timer = setTimeout(() => reject(deadlineAt !== undefined && Date.now() >= deadlineAt ? DEADLINE_ERROR : GROUP_STRICT_ERROR), remainingMs);
         });
         // No awaits between the last validation and dispatch.
-        assertBeforeDeadline();
+        assertBeforeMutation();
         if (!safe()) return false;
         issued = true;
         if (send.call(executor, { name: 'autoAdjustTable', param: { pos: start, len: end - start, mode: 0 } }, callback) !== true) {
@@ -2538,6 +2619,9 @@ export async function executeOneShotLayoutApply(
               const after = snapshot();
               if (after?.format === before.format) {
                 if (after.widths.every(w => Math.abs(w - pageWidth) <= 2)) {
+                  if (before.outerCells && (!after.outerCells || after.outerCells.length !== before.outerCells.length
+                    || after.parentWidths.length !== before.parentWidths.length
+                    || after.parentWidths.some((size, i) => size < before.parentWidths[i]!))) throw GROUP_STRICT_ERROR;
                   fitted = true;
                   return;
                 }
@@ -2664,7 +2748,7 @@ export async function executeOneShotLayoutApply(
       const dispatch = (param: { pos: number; len: number; opType: number; value: number | boolean;
         rule?: number; unit?: number; rgs: { pos: number; len: number }[] },
       matches: (p: NativeParagraph) => boolean): void => {
-        assertBeforeDeadline();
+        assertBeforeMutation();
         if (!verifiedParagraphs()) throw GROUP_STRICT_ERROR;
         issued = true;
         lastNativeFormatIssued = true;
@@ -2783,7 +2867,7 @@ export async function executeOneShotLayoutApply(
         const param: { pos: number; len: number; opType: number; value: number; unit: number;
           isAuto: boolean; rgs: { pos: number; len: number }[] } = { pos: start, len: end - start, opType, value: 0, unit: 0,
           isAuto: false, rgs: [{ pos: start, len: end - start }] };
-        assertBeforeDeadline();
+        assertBeforeMutation();
         issued = true;
         lastNativeFormatIssued = true;
         // Use the normal executor (permission/composition/transaction checks),
@@ -2950,7 +3034,7 @@ export async function executeOneShotLayoutApply(
           const part = chars.slice(run.from, run.to);
           if (part.every(c => c.bold === span.value)) continue;
           const first = part[0]!.at;
-          assertBeforeDeadline();
+          assertBeforeMutation();
           issued = true;
           const accepted = exec.call(executor, { name: 'formatOp',
             param: { pos: first, len: part.length, opType: 0, value: span.value, rgs: [{ pos: first, len: part.length }] } });
@@ -3046,7 +3130,7 @@ export async function executeOneShotLayoutApply(
         for (const run of contiguousRuns(offChars.map(c => c.at))) {
           const part = offChars.slice(run.from, run.to);
           const first = part[0]!.at;
-          assertBeforeDeadline();
+          assertBeforeMutation();
           issued = true;
           const accepted = exec.call(executor, { name: 'formatOp',
             param: { pos: first, len: part.length, opType: target.opType, value: target.value,
@@ -3351,6 +3435,7 @@ export async function executeOneShotLayoutApply(
     return [
       // 失败、跳过、重载与未确认告警统一排在最前，防止 120 字截断吞掉告警（B-15）。
       ...(editorReloaded ? [reloadedAtParagraph > 0 ? `编辑器重载:第${String(reloadedAtParagraph)}段` : '编辑器重载:收尾'] : []),
+      ...(objectParagraphs > 0 ? [`图文跳过:${objectParagraphs}段`] : []),
       ...(unreadParagraphs > 0 ? [`段落读取:未完成${String(unreadParagraphs)}段`] : []),
       ...(headingSpansSkipped > 0 ? [`标题分段:未完成${String(headingSpansSkipped)}段`] : []),
       ...(headingBoldSkipped > 0 ? [`标题加粗:未完成${String(headingBoldSkipped)}段`] : []),
@@ -3469,6 +3554,14 @@ export async function executeOneShotLayoutApply(
     const activeDocument = await maybeAwait(activeDocumentRef);
     if (!isObjectLike(activeDocument)) {
       return { ok: false, errorCode: 'api-unsupported' };
+    }
+    // Only this point precedes all writes, including the page margins.
+    const appFlags = (globalThis as { APP?: { isReadOnly?: () => boolean } }).APP;
+    if (typeof appFlags?.isReadOnly === 'function' && nativeBuildMatches()) {
+      becameReadOnly = () => appFlags.isReadOnly?.() === true;
+    }
+    if (await maybeAwait(readLive(activeDocument, 'ReadOnly')) === true || becameReadOnly?.()) {
+      return { ok: false, errorCode: 'read-only' };
     }
     currentActiveDocument = activeDocument;
     const applicationCandidates: readonly unknown[] =
@@ -3830,7 +3923,7 @@ export async function executeOneShotLayoutApply(
             const ownRaw = clean ? visible : raw.slice(p.pos, stop);
             const endsWithCr = visible.charCodeAt(visible.length - 1) === 13;
             const visibleNoMark = endsWithCr ? visible.slice(0, -1) : visible;
-            const kind: Line['kind'] = table || !endsWithCr || visibleNoMark.includes('\r') || markerOnly(visible)
+            const kind: Line['kind'] = table || hasInlineObject(ownRaw) || !endsWithCr || visibleNoMark.includes('\r') || markerOnly(visible)
               || (visibleNoMark.length > 0 && /^[ \t\u3000\u00a0]*$/u.test(visibleNoMark) && !/^[ \t\u3000]*$/u.test(visibleNoMark)) ? 'barrier'
               : /^[ \t\u3000]*$/u.test(visibleNoMark) ? 'blank' : 'text';
             const numbered = paragraphNumbering(p.prop, kind === 'blank') !== false;
@@ -4583,7 +4676,7 @@ export async function executeOneShotLayoutApply(
     // Information 与 Tables.Count 信号，任一 yes 胜过全部 no——不得因某一
     // 层返回 false 提前 return 掩盖其他层的正信号；负数/小数/非数
     // Tables.Count 是无效值，不得当作 no。
-    const readTableSignal = async (range: unknown): Promise<'yes' | 'no' | 'unknown'> => {
+    const readTableSignal = async (range: unknown): Promise<'yes' | 'no' | 'object' | 'unknown'> => {
       // On the inspected build the native paragraph model decides, unsaved
       // tables included. Only complete, contiguous rows without any table
       // marker prove a non-table range; anything less falls through, where a
@@ -4596,7 +4689,8 @@ export async function executeOneShotLayoutApply(
           if (nativeRuntime.APP === nativeInitialHost && nativeInitialHost.data.doc === nativeInitialDoc
             && start !== undefined && end !== undefined && Number.isSafeInteger(start)
             && Number.isSafeInteger(end) && start >= 0 && end > start) {
-            const rows = nativeInitialDoc.getDataLogic('final').collectPapxs(start, end - start);
+            const logic = nativeInitialDoc.getDataLogic('final');
+            const rows = logic.collectPapxs(start, end - start);
             if (rows.some(({ prop }) => prop && ((prop.nest_level !== undefined && prop.nest_level !== 0)
               || (prop.para_type !== undefined && prop.para_type !== 0) || prop.table_row !== undefined))) return 'yes';
             let covered = rows.length > 0 && rows[0]!.pos <= start ? rows[0]!.pos : -1;
@@ -4608,7 +4702,17 @@ export async function executeOneShotLayoutApply(
               }
               covered += row.len;
             }
-            if (covered >= end) return 'no';
+            if (covered >= end) {
+              // Reuse these verified positions: floating drawing anchors are
+              // present only in the raw text, never in the public projection.
+              const prime = readLive(logic.specHidden, 'prime');
+              const get = readLive(prime, 'getText');
+              if (typeof get === 'function') {
+                const raw = get.call(prime, start, end - start) as unknown;
+                if (typeof raw === 'string' && hasInlineObject(raw)) return 'object';
+              }
+              return 'no';
+            }
           }
         } catch { /* Public positive signals still apply below. */ }
       }
@@ -4702,7 +4806,7 @@ export async function executeOneShotLayoutApply(
       rawText.length > 0 &&
       rawText.charCodeAt(rawText.length - 1) === 13 &&
       rawText.indexOf('\r') === rawText.length - 1 &&
-      !rawText.includes('\u0007');
+      !rawText.includes('\u0007') && !hasInlineObject(rawText);
     // 合并候选判定：可信 Start/End（非负 safe integer、end>start、长度相
     // 符，绝不把小数 offset floor 后当合法边界）、编辑器给出的可靠非表格
     // 证据（未知按逐段处理）、index 与 offset 都严格连续。明确表格正信号
@@ -4736,8 +4840,17 @@ export async function executeOneShotLayoutApply(
       const signal = await readTableSignal(holder);
       // 已知表格正信号始终禁止合并，且必须整段跳过；只有实际读到可靠非
       // 表格信息（已核对构建的原生模型或桥内明确信号）才允许合并。
-      if (signal === 'yes') return { action: 'tableYes' };
+      if (signal === 'yes' || signal === 'object') return { action: 'tableYes' };
       if (signal !== 'no') return { action: 'standalone' };
+      // A control anywhere in a group blocks native paragraph repairs for
+      // every member. Keep it on the guarded single-paragraph path instead.
+      // The public grouping path also runs on hosts without a control index.
+      // Markers split the run there too. Native writes still require the index.
+      if (rawText.includes('\u0003') || rawText.includes('\u0004') ||
+        (nativeBuildSupported && readLive(nativeInitialDoc, 'contentControls') !== undefined &&
+          !hasNoNativeControls(startValue, endValue - startValue))) {
+        return { action: 'standalone' };
+      }
       const last = pendingFormatRun[pendingFormatRun.length - 1];
       if (
         last !== undefined &&
@@ -4795,7 +4908,8 @@ export async function executeOneShotLayoutApply(
           range = resolvedLive;
         }
         // 复读时重新检查表格信号：从非表格变成表格的成员一律不写。
-        if ((await readTableSignal(range)) === 'yes') return undefined;
+        const structure = await readTableSignal(range);
+        if (structure === 'yes' || structure === 'object') return undefined;
         const current = await readTextStrict(range);
         if (current !== member.rawText) return undefined;
         const numbering = await readNumberingSettled(range, current);
@@ -5322,7 +5436,8 @@ export async function executeOneShotLayoutApply(
       }
       // 屏障后表格信号复核：readTableSignal 明确 yes 即返回 undefined 不写；
       // unknown 不当作 yes（与已批准的逐段兼容规则一致，只拦明确正信号）。
-      if ((await readTableSignal(relocated.range)) === 'yes') return undefined;
+      const structure = await readTableSignal(relocated.range);
+      if (structure === 'yes' || structure === 'object') return undefined;
       return { range: relocated.range };
     };
     let consecutiveMiss = 0;
@@ -5471,6 +5586,17 @@ export async function executeOneShotLayoutApply(
             // The live holder remains the only safe write candidate.
           }
         }
+        // A fixed 28 pt line can clip an inline picture. Do not touch any
+        // text or formatting in this paragraph or batch its two neighbours.
+        if (tableSignal === 'object' || hasInlineObject(rangeText)) {
+          await flushPendingFormatRun();
+          objectParagraphs++;
+          attachmentList = false;
+          attachmentNext = undefined;
+          lastParagraphWasEmpty = false;
+          pendingRecipientSkipText = undefined;
+          continue;
+        }
         const marker = nativeBuildSupported && markerOnly(rangeText);
         if (prefix.length === 0 || marker) {
           lastParagraphWasEmpty = true;
@@ -5557,7 +5683,7 @@ export async function executeOneShotLayoutApply(
         let paragraphRightIndent: number | undefined;
         if (numbering.state === 'numbered') {
           kind = numbering.kind;
-        } else if ((attachmentList || (attachmentNext !== undefined && attachmentOrdinal(trimmedPrefix) === attachmentNext))
+        } else if (!trimmedPrefix.startsWith('\u000f') && (attachmentList || (attachmentNext !== undefined && attachmentOrdinal(trimmedPrefix) === attachmentNext))
           && headingKindOf(trimmedPrefix) === 'h3') {
           kind = 'attachment';
         } else if (applied > 1 && /^附件[:：]/u.test(trimmedPrefix)) {
@@ -6038,7 +6164,7 @@ export async function executeOneShotLayoutApply(
           const text = logic.specHidden.getText(p.pos, p.len).text;
           if ((nativeValue(p.prop, 'nest_level') ?? 0) !== 0 || (nativeValue(p.prop, 'para_type') ?? 0) !== 0
             || p.prop.table_row !== undefined || !text.endsWith('\r') || text.slice(0, -1).includes('\r')
-            || text.trim() === '' || prime.getText(p.pos, p.len) !== text || p.len > 8192) continue;
+            || hasInlineObject(text) || text.trim() === '' || prime.getText(p.pos, p.len) !== text || p.len > 8192) continue;
           const chars = charSnapshot(logic, p.pos, p.len);
           if (chars === undefined) continue;
           targets.push({ pos: p.pos, len: p.len, text, chars });
@@ -6062,7 +6188,7 @@ export async function executeOneShotLayoutApply(
         };
         if (!editable() || !inNativeMainBody(target.pos, target.pos + target.len)
           || !hasNoNativeControls(target.pos, target.len) || current() === undefined) continue;
-        assertBeforeDeadline();
+        assertBeforeMutation();
         wrote = true;
         if (send.call(executor, { name: 'formatOp', param: { pos: target.pos, len: target.len, opType: 13,
           rule: 4, value: 28, unit: 0, rgs: [{ pos: target.pos, len: target.len }] } }) !== true) throw GROUP_STRICT_ERROR;
@@ -6077,8 +6203,8 @@ export async function executeOneShotLayoutApply(
     // 与“1.”、回行与附件名称首字差约 0.2 字。已核对构建在格式写完、排版稳定后
     // 读该行的实际排版位置（编辑器版面数据，只读），按“1.”与名称首字的实际
     // 位置重设“附件：”段与其后“N.”段的左缩进和首行缩进（只改段落属性）。
-    // 仅含段内隐藏删除字符（底层仍为单一原生段落、无隐藏 `\r`）的行带原始文本与字符运行
-    // 快照核对写入（2026-12-17）；读不到排版或含隐藏段落标记 `\r` 时保留按字数的缩进。
+    // 含隐藏修订的行核对原始文本和字符运行。新版允许跳过已删除的前置空段，
+    // 命令仅指向后面的可见附件行，其他跨段情形仍保留按字数的缩进。
     const alignAttachments = async (): Promise<void> => {
       if (!nativeBuildSupported || !nativeInitialHost || !nativeInitialDoc) return;
       const app = nativeInitialHost, doc = nativeInitialDoc;
@@ -6092,7 +6218,7 @@ export async function executeOneShotLayoutApply(
         && executor.exec === exec
         && typeof exec === 'function';
       const hasNoControls = hasNoNativeControls;
-      const preservation = (logic: NativeLogic, start: number, len: number): string | undefined => {
+      const preservation = (logic: NativeLogic, start: number, len: number, deletedPrefix = 0): string | undefined => {
         try {
           const end = start + len;
           const prime = readLive(logic.specHidden, 'prime');
@@ -6100,7 +6226,7 @@ export async function executeOneShotLayoutApply(
           if (typeof getText !== 'function' || typeof collect !== 'function') return undefined;
           const raw: unknown = getText.call(prime, start, len);
           const chars: unknown = collect.call(logic, start, len);
-          if (typeof raw !== 'string' || raw.length !== len || !raw.endsWith('\r') || raw.slice(0, -1).includes('\r')
+          if (typeof raw !== 'string' || raw.length !== len || !raw.endsWith('\r') || raw.slice(deletedPrefix, -1).includes('\r')
             || !Array.isArray(chars) || !chars.length || chars.length > 10000) return undefined;
           let position = start;
           for (const c of chars as NativeParagraph[]) {
@@ -6131,8 +6257,9 @@ export async function executeOneShotLayoutApply(
             const text = logic.specHidden.getText(p.pos, p.len).text;
             // 整段删除修订（无可见字符与段标）不打断附件列表，与逐段遍历及实时检查一致。
             if (topLevel && text === '') continue;
-            const body = topLevel && text.endsWith('\r') && !text.slice(0, -1).includes('\r');
             const raw = prime.getText(p.pos, p.len);
+            const body = topLevel && typeof raw === 'string' && !hasInlineObject(raw) && !hasInlineObject(text)
+              && text.endsWith('\r') && !text.slice(0, -1).includes('\r');
             const hidden = raw !== text;
             // 删掉附件之间的空行后，被删的段落标记 `\r` 并入下一行（2026-11-06 真机）：底层跨两个段落，不写。
             const mergedBreak = typeof raw !== 'string' || !raw.endsWith('\r') || raw.slice(0, -1).includes('\r');
@@ -6144,7 +6271,7 @@ export async function executeOneShotLayoutApply(
               if (next !== undefined) next += 1;
               gap = false;
             } else if (current && body && /^[0-9０-９]+[.．](?![0-9０-９])/u.test(line) && (!gap || attachmentOrdinal(line) === next)) {
-              // 含隐藏段落标记 `\r` 的行留在本组但不写，仅含段内删除字符的行照常带快照微调；其余各行照常对齐。
+              // 保留同组次序。下方逐行检查隐藏段标是否仅来自前置空行，再决定可写区间。
               current.items.push({ pos: p.pos, len: p.len, text, hidden, mergedBreak });
               next = (attachmentOrdinal(line) ?? 0) + 1;
               gap = false;
@@ -6236,33 +6363,50 @@ export async function executeOneShotLayoutApply(
               && nativeValue(p.prop, 'left_indent_abs') === target.left && nativeValue(p.prop, 'first_line_indent_abs') === target.first;
           };
           if (matches()) continue;
-          if (target.mergedBreak) { attachmentAlignSkipped += 1; continue; }
           const logic = doc.getDataLogic('final');
+          const prefix = target.len - target.text.length;
+          const deletedBlanks = (): boolean => {
+            if (!target.mergedBreak) return true;
+            if (!upgradedLayout || !target.hidden || prefix < 1 || prefix > 3 || !Number.isSafeInteger(prefix)
+              || !target.text.endsWith('\r') || target.text.slice(0, -1).includes('\r')) return false;
+            const utils = readLive(readLive(doc, 'viewSettings'), 'utils');
+            const final = readLive(utils, 'isRevisionHiddenMode');
+            if (typeof final !== 'function' || final.call(utils) !== true) return false;
+            const prime = readLive(logic.specHidden, 'prime');
+            const get = readLive(prime, 'getText');
+            if (typeof get !== 'function' || get.call(prime, target.pos, target.len) !== '\r'.repeat(prefix) + target.text
+              || logic.specHidden.getText(target.pos, prefix).text !== '') return false;
+            const chars = nativeVisibleChars(target.pos, target.pos + target.len, target.text);
+            return chars !== undefined && chars.every((c, i) => c.at === target.pos + prefix + i);
+          };
+          const skip = target.mergedBreak ? prefix : 0;
+          const pos = target.pos + skip, len = target.len - skip;
           const safeTarget = (): boolean => {
             if (!editable() || !inNativeMainBody(target.pos, target.pos + target.len) ||
               !hasNoControls(target.pos, target.len) || doc.getDataLogic('final') !== logic) return false;
             const p = logic.collectPapxs(target.pos, 1)[0];
             return p?.good === true && p.pos === target.pos && p.len === target.len &&
               (nativeValue(p.prop, 'nest_level') ?? 0) === 0 && (nativeValue(p.prop, 'para_type') ?? 0) === 0 &&
-              p.prop.table_row == null && logic.specHidden.getText(target.pos, target.len).text === target.text;
+              p.prop.table_row == null && logic.specHidden.getText(target.pos, target.len).text === target.text && deletedBlanks();
           };
           if (!safeTarget()) {
             attachmentAlignSkipped += 1;
             continue;
           }
-          const before = target.hidden ? preservation(logic, target.pos, target.len) : undefined;
+          const before = target.hidden ? preservation(logic, target.pos, target.len, skip) : undefined;
           if (target.hidden && before === undefined) { attachmentAlignSkipped += 1; continue; }
-          assertBeforeDeadline();
+          assertBeforeMutation();
           wrote = true;
           for (const [opType, value] of [[101, target.left], [102, target.first]] as const) {
             if (!safeTarget()) throw GROUP_STRICT_ERROR;
-            assertBeforeDeadline();
-            if (send.call(executor, { name: 'formatOp', param: { pos: target.pos, len: target.len, opType, value: value / 20,
-              unit: 0, rgs: [{ pos: target.pos, len: target.len }] } }) !== true) throw GROUP_STRICT_ERROR;
+            assertBeforeMutation();
+            if (send.call(executor, { name: 'formatOp', param: { pos, len, opType, value: value / 20,
+              unit: 0, rgs: [{ pos, len }] } }) !== true) throw GROUP_STRICT_ERROR;
+            if (skip && (!safeTarget() || preservation(logic, target.pos, target.len, skip) !== before)) throw GROUP_STRICT_ERROR;
           }
           const afterLogic = doc.getDataLogic('final');
           if (!safeTarget() || !matches()
-            || (before !== undefined && preservation(afterLogic, target.pos, target.len) !== before)) {
+            || (before !== undefined && preservation(afterLogic, target.pos, target.len, skip) !== before)) {
             throw GROUP_STRICT_ERROR;
           }
         }
@@ -6290,6 +6434,7 @@ export async function executeOneShotLayoutApply(
     failStage = 'numbered-line';
     failParagraph = 0;
     if (!reloadedNow()) await refixNumberedLineSpacing();
+    if (stoppedForReadOnly) return applyFailed(GROUP_STRICT_ERROR);
     return {
       ok: true,
       applied,

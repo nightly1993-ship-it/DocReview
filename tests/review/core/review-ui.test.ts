@@ -70,6 +70,12 @@ describe('blank-only review suggestions', () => {
 });
 
 describe('describeReviewFailure', () => {
+  it('only explains the issue limit when schema validation confirmed it', () => {
+    expect(reviewFailureDetailKind('too-many-issues')).toBe('too-many-issues');
+    expect(formatReviewFailure('schema-invalid', 'too-many-issues')).toContain('超过 100 条');
+    expect(formatReviewFailure('schema-invalid', 'too-many-issues;extra')).not.toContain('100 条');
+    expect(formatReviewFailure('upstream-failed', 'too-many-issues')).not.toContain('100 条');
+  });
   it('distinguishes key, network and format failures', () => {
     expect(describeReviewFailure('unauthorized')).toContain('Key');
     expect(describeReviewFailure('timeout')).toContain('超时');

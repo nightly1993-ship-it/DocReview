@@ -40,6 +40,19 @@ export type OneShotRevealOutcome =
 export async function executeOneShotReveal(
   args: OneShotRevealArgs,
 ): Promise<OneShotRevealOutcome> {
+  // Chrome serializes each one-shot in isolation. Match a whole deployment, never a mix.
+  const matchesVerifiedBuild = (resources: ReadonlySet<string | undefined>): boolean => [
+    [
+      'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
+    ],
+    [
+      'index-pc.217f3671.chunk.zh-CN.js', 'doc_application_pc.566f24f7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.843453cc.chunk.zh-CN.js', 'uilManager_pc.d50b276c.chunk.zh-CN.js',
+      'app-ready-common.5036283c.chunk.zh-CN.js', 'app-ready-common-writer_core.53da242c.chunk.zh-CN.js',
+      'pc.72d6c1eb.chunk.zh-CN.js', 'openapi.ccc77c06.chunk.zh-CN.js',
+    ],
+  ].some(build => build.every(name => resources.has(name)));
   const api = (globalThis as { WPSOpenApi?: unknown }).WPSOpenApi;
   if (api === null || typeof api !== 'object') {
     return { ok: false, errorCode: 'no-wps-api' };
@@ -259,8 +272,7 @@ export async function executeOneShotReveal(
       };
       if (env.WPSOpenApi !== api || env.APP == null) return null;
       const scripts = new Set(env.performance?.getEntriesByType('resource').map(entry => new URL(entry.name).pathname.split('/').pop()));
-      if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(name => scripts.has(name))) return null;
+      if (!matchesVerifiedBuild(scripts)) return null;
       const app = env.APP;
       const doc = app.data.doc;
       const length = doc.getMainTextLength();

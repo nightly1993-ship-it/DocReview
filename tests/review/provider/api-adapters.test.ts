@@ -53,6 +53,7 @@ describe('API adapters', () => {
     expect(prompt).toContain('不要使用 synthetic-mock');
     expect(prompt).toContain('originalText 必须逐字摘自正文');
     expect(prompt).toContain('suggestedText 保持原文');
+    expect(prompt).toContain('修改建议和核实提醒合计最多 100 条');
     expect(prompt).toContain('现就有关事项通知如下。');
   });
 

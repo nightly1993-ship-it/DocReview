@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotWrite, type OneShotWriteArgs } from '../../src/wps/one-shot-write';
 import { readActiveDocumentText } from '../../src/wps/wps-read';
@@ -163,11 +164,11 @@ describe('writes against the same revision-visible body as review', () => {
     expect(f.writes).toHaveLength(1);
   });
 
-  it('works when serialized into a fresh MAIN world without module bindings', async () => {
+  it.each([['original', scripts], ['upgraded', OA_20261228]] as const)('works when serialized into a fresh MAIN world without module bindings on %s', async (_version, files) => {
     const f = fixture(true);
     const globals = globalThis as unknown as { APP: unknown; performance: unknown };
     const injected = runInNewContext(`(${executeOneShotWrite.toString()})`, {
-      WPSOpenApi: f.api, APP: globals.APP, performance: globals.performance, URL,
+      WPSOpenApi: f.api, APP: globals.APP, performance: { getEntriesByType: () => files.map(name => ({ name: `https://wps.example/${name}` })) }, URL,
     }) as typeof executeOneShotWrite;
     expect(await injected(args)).toMatchObject({ ok: true });
     expect(f.writes).toHaveLength(1);

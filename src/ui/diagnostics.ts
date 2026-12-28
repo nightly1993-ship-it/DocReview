@@ -67,7 +67,7 @@ function applyNumbering(summary: string | undefined): { recognized: number; skip
 const CODES = new Set([
   'not-trusted', 'document-changed', 'source-not-found', 'source-ambiguous',
   'no-change', 'target-ambiguous', 'range-mismatch', 'boundary-unsupported',
-  'write-failed', 'verify-failed', 'restore-failed', 'uncertain', 'write-locked',
+  'read-only', 'write-failed', 'verify-failed', 'restore-failed', 'uncertain', 'write-locked',
   'payload-invalid', 'internal-error', 'inject-failed', 'no-wps-api',
   'api-unsupported', 'not-string', 'text-too-large', 'ambiguous-source', 'timeout',
   'unknown', 'rate-limited', 'network-error', 'unauthorized', 'invalid-response',

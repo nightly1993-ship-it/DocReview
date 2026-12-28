@@ -15,7 +15,7 @@ vi.mock('wxt/browser', () => ({ browser: {
     onChanged: { addListener: mocks.storageChanged } },
   runtime: { id: mocks.extensionId, onConnect: { addListener: mocks.connect }, onMessage: { addListener: mocks.listener },
     onInstalled: { addListener: mocks.installed },
-    getManifest: () => ({ host_permissions: ['https://api.deepseek.com/*', 'http://192.168.1.2:8089/*', 'http://192.168.1.7:8089/*'] }) },
+    getManifest: () => ({ host_permissions: ['https://api.deepseek.com/*', 'http://192.168.1.2:8089/*', 'http://192.168.1.7:8089/*', 'http://10.20.11.21:65501/*'] }) },
   permissions: { onAdded: { addListener: mocks.permissionsAdded }, getAll: mocks.getAllPermissions, remove: mocks.removePermissions },
   webNavigation: { getAllFrames: mocks.frames }, scripting: { executeScript: mocks.execute },
 } }));
@@ -63,6 +63,7 @@ describe('dispatched write reply loss', () => {
 
 describe('editor document binding (code review P1) and injection deadlines', () => {
   const WPS_FRAME = { frameId: 4, url: 'http://192.168.1.7:8089/synthetic', documentId: 'SYNTHETICDOC0001' };
+  const NEW_FRAME = { frameId: 5, url: 'http://10.20.11.21:65501/weboffice/office/w/synthetic', documentId: 'SYNTHETICDOC0002' };
   const reveal = { type: 'docreview-reveal', request: { rawStart: 0, rawEnd: 1, originalText: '甲' } };
   const targetOf = async () => (await sendFrom(OA_SENDER, { type: 'docreview-wps-target' })) as { ok: boolean; target?: string };
 
@@ -77,12 +78,25 @@ describe('editor document binding (code review P1) and injection deadlines', () 
     expect(await targetOf()).toEqual({ ok: false, error: 'target-ambiguous' });
   });
 
-  it('injects a bound write into that document only', async () => {
-    mocks.frames.mockResolvedValue([WPS_FRAME]);
+  it.each([WPS_FRAME, NEW_FRAME])('injects a bound write into $documentId only', async (frame) => {
+    mocks.frames.mockResolvedValue([{ frameId: 0, url: OA_SENDER.url }, frame]);
     const { target } = await targetOf();
+    expect(target).toBe(wpsTargetOf(frame.documentId, frame.url));
     mocks.execute.mockResolvedValue([{ result: { ok: true, textAfter: '乙' } }]);
     expect(await sendFrom(OA_SENDER, { ...message, target })).toEqual({ ok: true, outcome: { ok: true, textAfter: '乙' } });
-    expect(mocks.execute.mock.calls[0]![0].target).toEqual({ tabId: 1, documentIds: ['SYNTHETICDOC0001'] });
+    expect(mocks.execute.mock.calls[0]![0].target).toEqual({ tabId: 1, documentIds: [frame.documentId] });
+  });
+
+  it.each([
+    ['both editor origins', [WPS_FRAME, NEW_FRAME]],
+    ['another port', [{ ...NEW_FRAME, url: 'http://10.20.11.21:65502/synthetic' }]],
+    ['another protocol', [{ ...NEW_FRAME, url: 'https://10.20.11.21:65501/synthetic' }]],
+    ['a blob URL with the editor origin', [{ ...NEW_FRAME, url: 'blob:http://10.20.11.21:65501/synthetic' }]],
+  ] as const)('rejects ambiguous or unapproved editor targets with %s', async (_case, frames) => {
+    mocks.frames.mockResolvedValue(frames);
+    expect(await targetOf()).toEqual({ ok: false, error: 'target-ambiguous' });
+    expect(await send()).toEqual({ ok: true, outcome: { ok: false, errorCode: 'target-ambiguous' } });
+    expect(mocks.execute).not.toHaveBeenCalled();
   });
 
   it('injects every MAIN call into the one editor frame, never all frames', async () => {
@@ -108,6 +122,8 @@ describe('editor document binding (code review P1) and injection deadlines', () 
   it.each([
     [{ ok: true, applied: 2 }, { ok: true, applied: 2 }],
     [{ ok: false, errorCode: 'apply-failed', stage: 'table-fit@1:s' }, { ok: false, error: 'apply-failed', detail: 'table-fit@1:s' }],
+    [{ ok: false, errorCode: 'read-only' }, { ok: false, error: 'read-only' }],
+    [{ ok: false, errorCode: 'read-only', stage: 'margins@0:s' }, { ok: false, error: 'inject-failed' }],
     [{ ok: false, errorCode: 'no-wps-api' }, { ok: false, error: 'no-wps-api' }],
     [{ ok: false, errorCode: 'apply-failed', stage: '正文@1:s' }, { ok: false, error: 'inject-failed' }],
     [{ ok: false, errorCode: 'apply-failed' }, { ok: false, error: 'inject-failed' }],
@@ -132,6 +148,7 @@ describe('editor document binding (code review P1) and injection deadlines', () 
 
   it.each([
     ['loaded another document', { ...WPS_FRAME, documentId: 'SYNTHETICDOC0002' }],
+    ['switched editor origins', { ...WPS_FRAME, url: NEW_FRAME.url }],
     ['switched files in place', { ...WPS_FRAME, url: 'http://192.168.1.7:8089/another' }],
   ])('refuses a bound write, locate and apply after the frame %s', async (_name, frame) => {
     mocks.frames.mockResolvedValue([WPS_FRAME]);
@@ -188,6 +205,7 @@ describe('background sender policy and storage access', () => {
     ['popup', POPUP_SENDER],
     ['OA sub-frame', { ...OA_SENDER, frameId: 3 }],
     ['WPS origin', { ...OA_SENDER, origin: 'http://192.168.1.7:8089' }],
+    ['new WPS origin', { ...OA_SENDER, origin: 'http://10.20.11.21:65501' }],
     ['no documentId', { ...OA_SENDER, documentId: undefined }],
     ['another extension', { ...OA_SENDER, id: 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz' }],
   ])('refuses a write from %s before touching any frame', async (_name, sender) => {
@@ -221,7 +239,7 @@ describe('background sender policy and storage access', () => {
 describe('background origin pruning (⑦)', () => {
   const OPENAI = getProviderPreset('preset-openai')!.profile;
   const granted = ['https://api.deepseek.com/*', 'http://192.168.1.2:8089/*', 'http://192.168.1.7:8089/*',
-    'https://api.openai.com/*', 'https://old.example.test/*', 'https://*/*'];
+    'http://10.20.11.21:65501/*', 'https://api.openai.com/*', 'https://old.example.test/*', 'https://*/*'];
 
   async function profileChange(sessionData: Record<string, unknown> = {}, stored: { profiles: unknown } = { profiles: [OPENAI] }) {
     vi.useFakeTimers();

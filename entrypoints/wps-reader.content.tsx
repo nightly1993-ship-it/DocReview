@@ -109,6 +109,7 @@ import {
   describeWriteStatus,
   formatReviewFailure,
   describeChatFailure,
+  hasReviewableText,
   describeBoundaryReason,
   describeNumberingRefusal,
   isDocumentOperationCurrent,
@@ -167,6 +168,7 @@ const LIVE_READING_FRESH_MS = 3_000;
  * the shared sticky writeLocked is set at the same time (no “请重试” copy).
  */
 const LAYOUT_APPLY_UNKNOWN_MESSAGE = '无法确认套用结果，已暂停本页的修改功能。请检查公文后刷新页面。';
+const LAYOUT_READ_ONLY = '当前公文为只读，未套用格式。请切换到可编辑状态后再试。';
 const LAYOUT_RECHECK_UNAVAILABLE = '暂时无法复查当前格式，请稍后点「重新检查」。';
 /**
  * 2026-11-05 真机：320 段长文套用后编辑器要重排几十页，立即复查必然读不到。
@@ -180,6 +182,8 @@ function describeLayoutFailure(code: string, action: '格式检查' | '套用'):
   switch (code) {
     case 'target-ambiguous':
       return '页面上有多个公文编辑器，无法确定处理哪一个。请只打开一份公文后重试。';
+    case 'read-only':
+      return LAYOUT_READ_ONLY;
     case 'no-wps-api':
       return '没有找到公文编辑器，请确认公文已打开后重试。';
     case 'inject-failed':
@@ -1204,6 +1208,7 @@ export default defineContentScript({
           ...(applied.counts === undefined ? {} : { counts: applied.counts }),
           ...(applied.summary === undefined ? {} : { summary: applied.summary }),
         };
+        if (writeError === 'read-only' && applied.applied > 0) setWrite('idle');
         layoutApplyBase = describeLayoutApplyResult(applied);
         if (layoutReport !== null) {
           layoutReport = {
@@ -1303,7 +1308,7 @@ export default defineContentScript({
         snap.status !== 'ready' ||
         snap.normalizedText === null ||
         snap.fingerprint === null ||
-        snap.normalizedText.length === 0 ||
+        !hasReviewableText(snap.normalizedText) ||
         snap.normalizedText.length > MAX_TEXT_UTF16 ||
         !keyPresent
       ) {
@@ -1363,7 +1368,13 @@ export default defineContentScript({
       if (!currentReview()) return;
       if (!committedBefore) { failFreshRead('unknown'); return; }
       snap = documentSession.snapshot();
-      if (snap.normalizedText === null || snap.fingerprint === null || snap.normalizedText.length === 0 || snap.normalizedText.length > MAX_TEXT_UTF16) {
+      if (snap.normalizedText !== null && !hasReviewableText(snap.normalizedText)) {
+        review = initialReview();
+        timing = null;
+        render();
+        return;
+      }
+      if (snap.normalizedText === null || snap.fingerprint === null || snap.normalizedText.length > MAX_TEXT_UTF16) {
         failFreshRead('unknown'); return;
       }
       review = startReviewFlow(review, snap, requestId);
@@ -1598,6 +1609,10 @@ export default defineContentScript({
       reason: BoundaryReason | null = null,
       cause: string | null = null,
     ): void {
+      if (status === 'verified' && layoutApplyError === LAYOUT_READ_ONLY) {
+        layoutApplyError = null;
+        if (layoutErrorCode === 'read-only') layoutErrorCode = null;
+      }
       writeStatus = status;
       writeError = errorCode;
       writeMessage = message;
@@ -2136,6 +2151,7 @@ export default defineContentScript({
               | 'boundary-unsupported'
               | 'range-mismatch'
               | 'no-wps-api'
+              | 'read-only'
               | 'write-failed'
               | 'verify-failed'
               | 'inject-failed'
@@ -2204,6 +2220,11 @@ export default defineContentScript({
           // holds another document and this session must be read again.
           mutationState.dispatched = false;
           invalidateSession('document-changed');
+          return;
+        }
+        if (outcome.errorCode === 'read-only') {
+          mutationState.dispatched = false;
+          setWrite('failed', 'read-only');
           return;
         }
         if (outcome.errorCode === 'boundary-unsupported') {

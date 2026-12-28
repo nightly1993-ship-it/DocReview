@@ -49,6 +49,7 @@ export type OneShotWriteOutcome =
         | 'boundary-unsupported'
         | 'range-mismatch'
         | 'no-wps-api'
+        | 'read-only'
         | 'write-failed'
         | 'verify-failed'
         | 'inject-failed'
@@ -64,6 +65,19 @@ export type OneShotWriteOutcome =
 export async function executeOneShotWrite(
   args: OneShotWriteArgs,
 ): Promise<OneShotWriteOutcome> {
+  // Chrome serializes each one-shot in isolation. Match a whole deployment, never a mix.
+  const matchesVerifiedBuild = (resources: ReadonlySet<string | undefined>): boolean => [
+    [
+      'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
+    ],
+    [
+      'index-pc.217f3671.chunk.zh-CN.js', 'doc_application_pc.566f24f7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.843453cc.chunk.zh-CN.js', 'uilManager_pc.d50b276c.chunk.zh-CN.js',
+      'app-ready-common.5036283c.chunk.zh-CN.js', 'app-ready-common-writer_core.53da242c.chunk.zh-CN.js',
+      'pc.72d6c1eb.chunk.zh-CN.js', 'openapi.ccc77c06.chunk.zh-CN.js',
+    ],
+  ].some(build => build.every(name => resources.has(name)));
   const api = (globalThis as { WPSOpenApi?: unknown }).WPSOpenApi;
   if (api === null || typeof api !== 'object') {
     return { ok: false, errorCode: 'no-wps-api' };
@@ -160,6 +174,18 @@ export async function executeOneShotWrite(
     if (activeDocument === null || typeof activeDocument !== 'object') {
       return { ok: false, errorCode: 'no-wps-api' };
     }
+    // The public flag can be asynchronous. On verified builds recheck the
+    // synchronous flag immediately before each assignment, including restore.
+    if (await maybeAwait((activeDocument as { ReadOnly?: unknown }).ReadOnly) === true) {
+      return { ok: false, errorCode: 'read-only' };
+    }
+    const envFlags = globalThis as { APP?: { isReadOnly?: () => boolean } };
+    const observedApp = envFlags.APP;
+    const watchReadOnly = typeof observedApp?.isReadOnly === 'function' &&
+      matchesVerifiedBuild(new Set(performance.getEntriesByType('resource').map(entry =>
+        new URL(entry.name).pathname.split('/').pop())));
+    const nowReadOnly = (): boolean => watchReadOnly && observedApp?.isReadOnly?.() === true;
+    if (nowReadOnly()) return { ok: false, errorCode: 'read-only' };
     const rangeFn = (activeDocument as { Range?: unknown }).Range;
     if (typeof rangeFn !== 'function') {
       return { ok: false, errorCode: 'write-failed' };
@@ -169,6 +195,7 @@ export async function executeOneShotWrite(
     // positions still exist, including before the first visible paragraph. Keep
     // this adapter local: executeScript serializes this function without imports.
     // The build gate and visibility rules match revision-stable-read.ts.
+    let initialNativeText: string | undefined;
     const readRevisionSnapshot = (publicText: string, alwaysMap = false) => {
       const env = globalThis as unknown as {
         WPSOpenApi: unknown; APP?: { data: { doc: {
@@ -186,8 +213,7 @@ export async function executeOneShotWrite(
       };
       if (env.WPSOpenApi !== api || env.APP == null) return null;
       const scripts = new Set(env.performance?.getEntriesByType('resource').map(entry => new URL(entry.name).pathname.split('/').pop()));
-      if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(name => scripts.has(name))) return null;
+      if (!matchesVerifiedBuild(scripts)) return null;
       const app = env.APP;
       const doc = app.data.doc;
       const length = doc.getMainTextLength();
@@ -196,6 +222,9 @@ export async function executeOneShotWrite(
       const hidden = logic.specHidden;
       const raw = hidden.prime.getText(0, length);
       if (typeof raw !== 'string' || raw.length !== length || hidden.getText(0, length).text !== publicText) throw new Error('revision-source');
+      // Keep native coordinates even if there are no tracked deletions.
+      // Formula delimiters are omitted from the visible text.
+      initialNativeText ??= raw;
       const collected = logic.collectChpxs(0, length);
       if (!Array.isArray(collected) || collected.length > 50_000) throw new Error('revision-runs');
       const runs = collected.map(run => ({ pos: run.pos, len: run.len, prop: run.prop }));
@@ -321,8 +350,7 @@ export async function executeOneShotWrite(
       };
       if (env.WPSOpenApi !== api || env.APP?.data?.doc == null) return null;
       const scripts = new Set(env.performance?.getEntriesByType('resource').map(entry => new URL(entry.name).pathname.split('/').pop()));
-      if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-        'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(name => scripts.has(name))) return null;
+      if (!matchesVerifiedBuild(scripts)) return null;
       const doc = env.APP.data.doc;
       const logic = doc.getDataLogic?.('final');
       const utils = doc.viewSettings?.utils;
@@ -1055,6 +1083,17 @@ export async function executeOneShotWrite(
     };
     const editStart = resolved.start + localStart;
     const editEnd = resolved.start + localEnd;
+    // A digit inside a native equation can look like ordinary prose in
+    // Range.Text. Refuse the affected paragraph, not unrelated suggestions.
+    if (initialNativeText !== undefined) {
+      const native: string = initialNativeText;
+      const from = editStart === 0 ? 0 : native.lastIndexOf('\r', editStart - 1) + 1;
+      const next = native.indexOf('\r', editEnd);
+      const span = native.slice(from, next < 0 ? native.length : next);
+      if (span.includes('\u001a') || span.includes('\u001b')) {
+        return { ok: false, errorCode: 'boundary-unsupported', reason: 'special-content' };
+      }
+    }
     // Never pass a sliced or malformed UTF-16 span to the host (W07).
     if (
       scanUtf16(beforePart).malformed ||
@@ -1249,6 +1288,7 @@ export async function executeOneShotWrite(
       }
       // One assignment only. Extra Delete/InsertAfter/Font/ParagraphFormat calls
       // were observed to leak last-paragraph indent and freeze WPS undo/redo.
+      if (nowReadOnly()) return { ok: false, errorCode: 'read-only' };
       assigned = true;
       (range as { Text?: unknown }).Text = replacement;
       if (outsideBefore !== undefined && !(await keptAround(outsideBefore, editStart, editEnd))) {
@@ -1306,6 +1346,7 @@ export async function executeOneShotWrite(
           }
         }
         if (isExpired()) return { ok: false, errorCode: 'verify-failed' };
+        if (nowReadOnly()) return { ok: false, errorCode: assigned ? 'verify-failed' : 'read-only' };
         assigned = true;
         (target as { Text?: unknown }).Text = hunk.text;
         if (state !== undefined && !(await keptAround(state, hunk.start, hunk.end))) {

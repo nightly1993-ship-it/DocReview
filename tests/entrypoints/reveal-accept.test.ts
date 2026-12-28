@@ -274,6 +274,15 @@ describe('content coordinator reveal/accept serialization', () => {
     expect(count('docreview-layout-apply')).toBe(1);
   });
 
+  it('does not send a review when only a picture remains on the fresh read', async () => {
+    const sent = count('docreview-review');
+    text = '\u0001\r\r';
+    await props().onStartReview!();
+    expect(count('docreview-review')).toBe(sent);
+    expect(props().snapshot.normalizedText).toBe('\u0001\n\n');
+    expect(props().review?.status).toBe('idle');
+  });
+
   it('sends fresh text instead of a cached snapshot containing removed test text', async () => {
     text = '合成正文\rtest';
     issues = [];

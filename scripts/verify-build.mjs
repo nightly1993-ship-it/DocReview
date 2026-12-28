@@ -4,6 +4,8 @@ import { fileURLToPath, URL } from 'node:url';
 import {
   APPROVED_ISOLATED_MATCHES,
   APPROVED_MAIN_MATCHES,
+  APPROVED_OA_MATCH,
+  APPROVED_WPS_MATCHES,
   assertContentScripts,
 } from './content-script-gate.mjs';
 import { assertProductionJsxBundling } from './production-jsx-gate.mjs';
@@ -57,7 +59,7 @@ function assertExactArray(field, expected, label) {
 }
 
 // Cumulative M0–M6 permission set. New provider/login origins stay optional
-// and are requested as exact origins at runtime; fixed hosts remain unchanged.
+// and are requested as exact origins at runtime. Only the reader needs OA/WPS hosts.
 assertExactArray(
   'permissions',
   ['storage', 'scripting', 'webNavigation', 'identity'],
@@ -72,8 +74,8 @@ assertExactArray(
   'host_permissions',
   [
     'https://api.deepseek.com/*',
-    'http://192.168.1.2:8089/*',
-    'http://192.168.1.7:8089/*',
+    APPROVED_OA_MATCH,
+    ...APPROVED_WPS_MATCHES,
   ],
   'host_permissions',
 );

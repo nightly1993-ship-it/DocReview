@@ -1,6 +1,6 @@
 /**
  * M2 MAIN-world reader (Chromium `world: 'MAIN'`, injected in every matching
- * frame of the two approved origins). Runs beside the page and implements the
+ * frame of the approved OA and WPS origins). Runs beside the page and implements the
  * user-approved flat-registry flow:
  *
  * - every frame generates a secure `frameInstanceId` and announces directly to
@@ -37,6 +37,7 @@ import {
 } from '../src/wps/read-aggregator';
 import type { ReadOutcomeErrorCode } from '../src/wps/read-protocol';
 import { FrameRegistry } from '../src/wps/frame-registry';
+import { OA_TOP_ORIGIN, WPS_READ_MATCHES } from '../src/wps/origins';
 import {
   WPS_READ_READY_EVENT,
   createDocumentInvalidated,
@@ -64,13 +65,14 @@ const QUIET_PERIOD_MS = 600;
 const READ_TIMEOUT_MS = 3000;
 
 export default defineContentScript({
-  matches: ['http://192.168.1.2:8089/*', 'http://192.168.1.7:8089/*'],
+  matches: WPS_READ_MATCHES,
   runAt: 'document_idle',
   allFrames: true,
   world: 'MAIN',
   main() {
     const ownOrigin = window.location.origin;
     const isTopFrame = window === window.top;
+    if (!isApprovedOrigin(ownOrigin) || (isTopFrame && ownOrigin !== OA_TOP_ORIGIN)) return;
     const ownInstanceId = createSecureRandomId();
     // The host may expose or replace the API after document_idle. Capture one
     // current reference per read, never a page-lifetime snapshot of the API.
@@ -175,7 +177,7 @@ export default defineContentScript({
 
       window.addEventListener('message', (event: MessageEvent) => {
         if (event.source !== window.top) return;
-        if (!isApprovedOrigin(event.origin)) return;
+        if (event.origin !== OA_TOP_ORIGIN) return;
 
         const ack = parseFrameAck(event.data);
         if (ack !== null) {
@@ -316,6 +318,23 @@ export default defineContentScript({
       if (outcome !== null) finishRead(requestId, outcome, epoch);
     }
 
+    // OA can replace the preview iframe and its nested editor without a
+    // matching departure reaching the top. Only retire a detached proxy
+    // before freezing a NEW read. Never drop a silent branch from a read.
+    function reconcileDetachedFrames(): void {
+      for (const entry of registry.snapshot()) {
+        if (entry.source === window) continue;
+        const child = entry.source as Window;
+        try {
+          if (child.closed !== true || child.parent !== null) continue;
+        } catch {
+          // An inaccessible proxy is still a required branch.
+          continue;
+        }
+        if (registry.depart(entry.source, entry.instanceId) === 'departed') onRegistryChanged();
+      }
+    }
+
     function dispatchRead(requestId: string, maxTextLength: number): void {
       if (activeRequestId !== requestId) return;
       quietTimer = null;
@@ -387,6 +406,7 @@ export default defineContentScript({
         postToSelf(createFinalReadResultFail(requestId, 'read-limit-exceeded'));
         return;
       }
+      reconcileDetachedFrames();
       // After a successful read in this unchanged registry, dispatch a NEW
       // read immediately. Every branch still re-reads and all result/epoch
       // guards apply. First reads and topology changes keep the quiet period;

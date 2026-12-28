@@ -431,6 +431,16 @@ export function buildLayoutView(report: LayoutReport): LayoutView {
     const finding = liveById.get(id);
     if (finding !== undefined) entries.push({ label: field.label, item: buildLiveFieldItem(finding, field, anchors) });
   }
+  const objects = liveById.get('live-inline-objects');
+  if (objects) {
+    const match = /^跳过([1-9]\d{0,4})段；段号([1-9]\d{0,4}(?:、[1-9]\d{0,4}){0,5})$/u.exec(objects.observed ?? '');
+    const where = !match ? '部分段落' : Number(match[1]) > 6
+      ? `第 ${match[2]} 段等 ${match[1]} 个段落` : `第 ${match[2]} 段`;
+    entries.push({ label: '图文段落', item: {
+      key: objects.id, label: '图文段落', status: 'unchecked', current: null, expected: null, rows: [],
+      problem: `${where}含图片或其他对象，套用时会跳过整段。请手动检查图片、公式、嵌入对象和同行文字。`,
+    } });
+  }
   const numberFont = liveById.get('live-number-font');
   if (numberFont !== undefined) entries.push({ label: '编号字体', item: buildNumberFontItem(numberFont, anchors) });
   const fontResources = liveById.get('live-font-resources');

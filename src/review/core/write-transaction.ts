@@ -30,6 +30,7 @@ export type WriteErrorCode =
   | 'target-ambiguous'
   | 'range-mismatch'
   | 'boundary-unsupported'
+  | 'read-only'
   | 'write-failed'
   | 'verify-failed'
   | 'restore-failed'

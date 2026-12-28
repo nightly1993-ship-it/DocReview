@@ -7,6 +7,19 @@ export interface LiveLayoutReadResult {
 
 /** Serialized into the approved frame. No closures, setters, fetches or commands. */
 export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResult> {
+  // Chrome serializes each one-shot in isolation. Match a whole deployment, never a mix.
+  const matchesVerifiedBuild = (resources: ReadonlySet<string | undefined>): boolean => [
+    [
+      'index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js',
+    ],
+    [
+      'index-pc.217f3671.chunk.zh-CN.js', 'doc_application_pc.566f24f7.chunk.zh-CN.js',
+      'doc_rc_handler_pc.843453cc.chunk.zh-CN.js', 'uilManager_pc.d50b276c.chunk.zh-CN.js',
+      'app-ready-common.5036283c.chunk.zh-CN.js', 'app-ready-common-writer_core.53da242c.chunk.zh-CN.js',
+      'pc.72d6c1eb.chunk.zh-CN.js', 'openapi.ccc77c06.chunk.zh-CN.js',
+    ],
+  ].some(build => build.every(name => resources.has(name)));
   type Obj = Record<string, unknown>;
   type Kind = 'title' | 'recipient' | 'date' | 'signature' | 'note' | 'attachment' | 'caption' | 'h1' | 'h2' | 'h3' | 'h4' | 'body' | 'unknown';
   type Check = 'font' | 'size' | 'spacing' | 'scaling' | 'color' | 'indent' | 'alignment' | 'line' | 'before' | 'after' | 'widow' | 'width';
@@ -35,8 +48,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
   const began = performance.now();
   try {
     const paths = new Set(performance.getEntriesByType('resource').map(e => new URL(e.name).pathname.split('/').pop()));
-    if (!['index-pc.e0da7130.chunk.zh-CN.js', 'doc_application_pc.cb443fd7.chunk.zh-CN.js',
-      'doc_rc_handler_pc.c5fd2823.chunk.zh-CN.js', 'uilManager_pc.eecedca4.chunk.zh-CN.js'].every(p => paths.has(p))) {
+    if (!matchesVerifiedBuild(paths)) {
       return unavailable('当前编辑器版本尚未核对，暂不支持实时检查');
     }
     const app = runtime.APP, data = get(app, 'data'), doc = get(data, 'doc');
@@ -70,6 +82,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     const rows: Row[] = [];
     const fonts = new Set<string>();
     // `reused` stays in the state line (always 0) so its fixed format still parses.
+    const objectParagraphs: number[] = [];
     let skipped = 0, empty = 0, blankSpacing = 0, checked = 0, hiddenChars = 0;
     const reused = 0;
     const blankRows: { paragraph: number; checks: Partial<Record<Check, State>>; observed?: Partial<Record<Check, string>>; expected?: Partial<Record<Check, string>>; anchor?: string }[] = [];
@@ -144,8 +157,15 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     return text.length <= 60 && !/[，。；！？,;!?]/u.test(text)
       && /^(?:续)?表\s*[0-9０-９]+(?:[-－.．][0-9０-９]+)?(?:\s*[：:]\s*|\s+)\S/u.test(text);
   };
-    // Same ordinal rules as the apply path and the saved check.
-    const heading = (label: string): Kind | undefined => {
+    // WPS may put a page break at the start of a typed heading. Ignore it
+    // only when parsing the ordinal. All ranges still use the original text.
+    const headingLabel = (value: string): string => {
+      let start = 0;
+      while (start < value.length && '\u000f \t\u3000'.includes(value[start]!)) start++;
+      return value.slice(start);
+    };
+    const heading = (value: string): Kind | undefined => {
+      const label = headingLabel(value);
       if (/^[零〇一二三四五六七八九十百千]+、/u.test(label)) return 'h1';
       if (/^[（(][零〇一二三四五六七八九十百千]+[）)]/u.test(label)) return 'h2';
       if (/^[0-9０-９]+[.．](?![0-9０-９])/u.test(label)) return 'h3';
@@ -469,8 +489,12 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
     };
     // Same role rules as the apply path: dated line, signature lines right
     // above it, contact note and title continuation. Table cells never count.
+    // WPS inline drawing mark and the Unicode object replacement character.
+    // WPS stores native fractions with hidden U+001A / U+001B markers.
+    const hasInlineObject = (value: string): boolean => value.includes('\u0001') || value.includes('\ufffc')
+      || value.includes('\u001a') || value.includes('\u001b');
     const roleLine = (value: string): string | undefined =>
-      value.includes('\u0007') ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
+      value.includes('\u0007') || hasInlineObject(value) ? undefined : value.replace(/[\r\n]+/gu, ' ').trim();
     const isDateLine = (value: string): boolean => {
       const line = roleLine(value);
       return line !== undefined && line.length <= 24 &&
@@ -549,6 +573,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       const props = p.prop as Obj;
       if ((val(props, 'nest_level') ?? 0) !== 0 || (val(props, 'para_type') ?? 0) !== 0 || get(props, 'table_row') !== undefined) return undefined;
       const start = p.pos as number, stop = start + (p.len as number);
+      if (hasInlineObject(raw.slice(start, stop))) return undefined;
       let out = '';
       for (let j = fromChar; j < chars.length && (chars[j]!.pos as number) < stop; j++) {
         const c = chars[j]!;
@@ -690,6 +715,15 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
         continue;
       }
       tableOpen = false;
+      // A floating drawing keeps its U+0001 anchor in the raw paragraph
+      // even though the final projection and Range.Text omit it.
+      if (hasInlineObject(visible) || hasInlineObject(raw.slice(pos, end))) {
+        objectParagraphs.push(paragraphIndex + 1);
+        attachmentList = false;
+        attachmentNext = undefined;
+        lineLog.push({ kind: 'barrier', text: '' });
+        continue;
+      }
       // U+000F 独占一段时没有可判断字体的文字。仍检查段落属性，但不能
       // 把控制标记计入标题、附件或落款处可删除的空行（与套用路径一致）。
       const markerOnly = visible.includes('\u000f') && /^[ \t\u3000]*\r$/u.test(visible.replaceAll('\u000f', ''));
@@ -780,7 +814,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
           return after !== undefined && isDateLine(after) ? after : undefined;
         };
         let date: string | undefined;
-        kind = ((attachmentList || (attachmentNext !== undefined && attachmentOrdinal(trimmedVisible) === attachmentNext)) && heading(trimmedVisible) === 'h3' ? 'attachment'
+        kind = (!trimmedVisible.startsWith('\u000f') && (attachmentList || (attachmentNext !== undefined && attachmentOrdinal(trimmedVisible) === attachmentNext)) && heading(trimmedVisible) === 'h3' ? 'attachment'
           : rows.length > 0 && /^附件[:：]/u.test(trimmedVisible) ? 'attachment' : heading(trimmedVisible)) ?? (pp.horizontal_align_mode === 2 && (size === 440 || mainFont?.includes('小标宋')) || continuation ? 'title'
           : recipientWindow === 'open' && trimmedVisible.length >= 2 && isRecipientText(trimmedVisible) ? 'recipient'
           : isDateLine(visible) ? 'date'
@@ -939,7 +973,7 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       rows.push(row);
       {
         // 附件正文、另起的标题之后序号重新开始是正常的。
-        const shown = (label || visible).trim();
+        const shown = label ? label.trim() : headingLabel(visible.trim());
         if (role === 'title' || /^附件[0-9０-９一二三四五六七八九十]*[:：]?$/u.test(visible.trim())) sequenceRows.push({ paragraph: paragraphIndex + 1, level: 0, value: 0 });
         else if (role === 'h1' || role === 'h2' || role === 'h3' || role === 'h4') {
           const digits = /^[（(]?([零〇一二三四五六七八九十百千0-9０-９]+)/u.exec(shown)?.[1] ?? '';
@@ -1047,6 +1081,10 @@ export async function executeOneShotLiveLayoutRead(): Promise<LiveLayoutReadResu
       if (states.some(s => { const e = get(s, 'error'); return e !== undefined && e !== 0 && e !== false; })) resourceFailed++;
       else if (states.every(s => !!get(s, 'data') && !get(s, 'promise') && get(s, 'error') === 0)) resourceReady++;
       else resourceUnknown++;
+    }
+    if (objectParagraphs.length) {
+      items.push(item('inline-objects', '图文段落', '手动核对图片、公式、嵌入对象和同行文字',
+        `跳过${objectParagraphs.length}段；段号${objectParagraphs.slice(0, 6).join('、')}`));
     }
     items.push(item('font-names', '当前文字使用的字体', '中文与西文分别读取，包含混合字体', [...fonts].slice(0, 6).join('、') + (fonts.size > 6 ? '等' : '') || '无法确认'));
     items.push(item('font-resources', '字体资源与替代', '字体资源可用，字形替代需另行确认',

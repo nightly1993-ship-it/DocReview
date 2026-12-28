@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInNewContext } from 'node:vm';
 import { executeOneShotWrite, type OneShotWriteOutcome } from '../../src/wps/one-shot-write';
@@ -189,11 +190,11 @@ describe('native §4.1 gate on verified builds', () => {
     expect(h.visible()).toBe('第一段的文字\r第二段文字\r末段\r');
   });
 
-  it('works when serialized into a fresh MAIN world', async () => {
+  it.each([['original', scripts], ['upgraded', OA_20261228]] as const)('works when serialized into a fresh MAIN world on %s', async (_version, files) => {
     const h = editor('第一段的文字\r第二段文字\r末段\r');
     const globals = globalThis as unknown as { APP: unknown; performance: unknown };
     const injected = runInNewContext(`(${executeOneShotWrite.toString()})`, {
-      WPSOpenApi: h.api, APP: globals.APP, performance: globals.performance, URL, setTimeout, clearTimeout,
+      WPSOpenApi: h.api, APP: globals.APP, performance: { getEntriesByType: () => files.map(name => ({ name: `https://wps.example/${name}` })) }, URL, setTimeout, clearTimeout,
     }) as typeof executeOneShotWrite;
     const at = h.visible().indexOf('第一段的文字');
     expect(await injected({ phase: 'write', rawStart: at, rawEnd: at + 12, originalText: '第一段的文字\r第二段文字',

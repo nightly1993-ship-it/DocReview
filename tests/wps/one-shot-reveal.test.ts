@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { executeOneShotReveal } from '../../src/wps/one-shot-reveal';
@@ -476,8 +477,9 @@ describe('executeOneShotReveal across hidden revisions', () => {
     return { raw, hiddenRun, selected, request: { rawStart: at, rawEnd: at + originalText.length, originalText } };
   }
 
-  it('maps a span across deleted text to native coordinates and selects it', async () => {
+  it.each([['original', buildFiles], ['upgraded', OA_20261228]] as const)('maps a span across deleted text and selects it on %s', async (_version, files) => {
     const host = revisionHost();
+    vi.mocked(performance.getEntriesByType).mockReturnValue(files.map(name => ({ name: `https://wps.example/${name}` })) as PerformanceEntry[]);
     expect(await executeOneShotReveal(host.request)).toEqual({ ok: true });
     const start = host.raw.indexOf('2026');
     expect(host.selected).toEqual([[start, host.raw.indexOf('）') + 1]]);

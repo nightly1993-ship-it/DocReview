@@ -97,3 +97,7 @@ describe('re-check conclusion after apply', () => {
     expect(describeLayoutRecheck([item('page', '纸张与页边距')])).not.toContain('纸张大小');
   });
 });
+
+it('explains skipped inline object paragraphs even in picture-only documents', () => {
+  expect(describeLayoutApplyResult({ applied: 0, summary: '图文跳过:2段' })).toContain('已跳过 2 个含图片或其他对象的段落');
+});

@@ -301,7 +301,12 @@ export function createDeepSeekReviewer(options: DeepSeekReviewerOptions): DeepSe
       const candidate = coerceGatewayCandidate(extracted.value, request.requestId);
       const validated = validateGatewayResponse(candidate);
       phase('parsed');
-      if (!validated.ok) return { ok: false, error: 'schema-invalid' };
+      if (!validated.ok) {
+        // Validation paths may contain model-supplied keys. Only pass a fixed category.
+        return validated.errors.some(e => e.code === 'too-many-issues')
+          ? { ok: false, error: 'schema-invalid', detail: 'too-many-issues' }
+          : { ok: false, error: 'schema-invalid' };
+      }
       if (validated.value.requestId !== request.requestId) {
         return { ok: false, error: 'request-id-mismatch' };
       }

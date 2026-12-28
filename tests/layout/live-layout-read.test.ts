@@ -1,3 +1,4 @@
+import { OA_20261228 } from '../fixtures/wps-build';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { executeOneShotLiveLayoutRead } from '../../src/wps/one-shot-live-layout-read';
 import { parseLayoutReportResponse } from '../../src/review/messages';
@@ -283,6 +284,20 @@ describe('numbering and pagination diagnostics', () => {
     expect((await finding('number-font'))?.observed).toContain('无法确认1段');
     expect((await finding('number-font'))?.status).toBe('unchecked');
   });
+  it('checks the upgraded editor with Letter and A4 sections even if public PageSetup is missing', async () => {
+    const { doc, section } = setup();
+    vi.mocked(performance.getEntriesByType).mockReturnValue(OA_20261228.map(name => ({ name: `https://wps.example/${name}` })) as PerformanceEntry[]);
+    const first = { ...section, getPageWidth: () => 12240, getPageHeight: () => 15840,
+      getPageMargin: () => ({ top: 2097, bottom: 1984, left: 1587, right: 1474 }) };
+    const second = { ...first, getPageWidth: () => 11906, getPageHeight: () => 16838 };
+    doc.sections.getSection = (pos = 0) => pos > 0 ? second : first;
+    const live = await executeOneShotLiveLayoutRead();
+    expect(live.items.find(i => i.id === 'live-sections')).toMatchObject({ status: 'mismatch',
+      observed: '节2；不符1节；无法确认0节；第1节215.9×279.4毫米，上37、下35、左28、右26毫米' });
+    const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+    expect(view.source).toBe('live');
+    expect(view.problems.map(i => i.label)).toEqual(['纸张与页边距']);
+  });
   it('checks every section rather than assuming the first section applies throughout', async () => {
     const { doc, section } = setup();
     Object.assign(section, { getPageWidth: () => 11906, getPageHeight: () => 16838,
@@ -475,6 +490,19 @@ describe('live check: table width', () => {
 // 2026-11-11 用户要求：格式检查提示序号重号、跳号和中途重新起头（S4、S4b 实测：此前全靠 AI，
 // 而 AI 两次给的编号建议不一致）。按显示的序号核对，手打与自动编号一并看。
 describe('live check: number sequence', () => {
+  it('recognizes typed headings after a WPS page break without moving paragraph numbers', async () => {
+    setup(['\u000f一、情况\r', '\u000f　（一）范围\r', '\u000f1.内容\r', '\u000f（1）准备\r',
+      '\u000f1.5万元。\r', '二、安排\r', '正文\u000f三、说明\r', '\u000f四、反馈\r']);
+    const sequence = await finding('sequence');
+    expect(sequence?.observed).toBe('序号6处；重复0处；跳号1处；倒序或重新起头0处；起始非一0处');
+    expect(sequence?.details).toEqual([expect.objectContaining({ paragraph: 8, expected: '“三、”' })]);
+  });
+
+  it('does not carry an attachment list across a page break', async () => {
+    setup(['正文。\r', '附件：1.清单\r', '\u000f1.工作情况\r', '2.计划\r']);
+    expect(await finding('sequence')).toMatchObject({ status: 'match', observed: expect.stringContaining('序号2处') });
+  });
+
   it('flags duplicates, gaps and restarts among typed headings and shows them for locating', async () => {
     setup(['一、总体要求\r', '正文。\r', '二、主要任务\r', '二、保障措施\r', '四、工作要求\r', '一、其他事项\r']);
     const live = await executeOneShotLiveLayoutRead();
@@ -547,4 +575,35 @@ describe('live check: number sequence', () => {
     const font = live.items.find(i => i.id === 'live-font');
     expect(font?.status).toBe('unchecked');
   });
+});
+
+it('protects a floating picture whose anchor is absent from visible text', async () => {
+  const { logic } = setup(['正文。\r', '首轮进度\u0001复核节点\r', '下一段。\r']);
+  const get = logic.specHidden.getText;
+  logic.specHidden.getText = (start, len) => ({ text: get(start, len).text.replaceAll('\u0001', '') });
+  const live = await executeOneShotLiveLayoutRead();
+  expect(live.items.find(i => i.id === 'live-inline-objects')?.observed).toBe('跳过1段；段号2');
+  expect(live.items.find(i => i.id === 'live-font')?.details?.map(d => d.paragraph)).toEqual([1, 3]);
+});
+
+it('reports inline object paragraphs for manual inspection without font or spacing alarms', async () => {
+  setup(['标题通知\r', '\u0001\r', '同行文字\ufffc和图像\r', '图后文字。\r']);
+  const live = await executeOneShotLiveLayoutRead();
+  for (const check of ['live-font', 'live-alignment', 'live-line', 'live-width']) {
+    expect(live.items.find(i => i.id === check)?.details?.map(d => d.paragraph).sort()).toEqual([1, 4]);
+  }
+  const layout = { ...buildLayoutReport({}), items: live.items };
+  expect(parseLayoutReportResponse({ ok: true, layout })).not.toBeNull();
+  expect(buildLayoutView(layout).uncertain.find(item => item.key === 'live-inline-objects')?.problem).toContain('第 2、3 段');
+});
+
+it('lists a native fraction and two OLE paragraphs even when math markers are invisible', async () => {
+  const { logic } = setup(['通报\r', '\u001a22+17+27\u001b72\u001b\r', '复核材料\r', '\u0001汇总表\r', '\u0001签名复核单\r', '落款\r']);
+  const get = logic.specHidden.getText;
+  logic.specHidden.getText = (start, len) => ({ text: get(start, len).text.replaceAll('\u001a', '').replaceAll('\u001b', '') });
+  const live = await executeOneShotLiveLayoutRead();
+  expect(live.items.find(i => i.id === 'live-inline-objects')?.observed).toBe('跳过3段；段号2、4、5');
+  expect(live.items.find(i => i.id === 'live-line')?.details?.map(d => d.paragraph)).toEqual([1, 3, 6]);
+  const view = buildLayoutView({ ...buildLayoutReport({}), items: live.items });
+  expect(view.uncertain.find(item => item.key === 'live-inline-objects')?.problem).toContain('公式');
 });

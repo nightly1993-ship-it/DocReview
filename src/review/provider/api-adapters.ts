@@ -14,6 +14,7 @@ import { codexThinkingEffort } from './codex-thinking';
 import type { ChatWireMessage } from '../core/chat';
 import { MAX_ASSISTANT_CHARS, clipChatText } from '../core/chat';
 import type { GatewayReviewRequest } from '../gateway/gateway-contract';
+import { MAX_ISSUES } from '../gateway/gateway-schema';
 import { OFFICIAL_RULE_IDS } from '../core/official-rule-catalog';
 import type { ApiType, ProviderProfile } from './provider-profile';
 import { mapThinkingToDeepSeek, mapThinkingToGlm, type ThinkingLevel } from './thinking';
@@ -40,6 +41,7 @@ export function reviewUserPrompt(request: GatewayReviewRequest): string {
     `每条建议都要能指出具体的错误、歧义、前后不一致或不合规范之处；原文通顺、意思明确、符合公文用语习惯的，不要只为换一种说法、调整语气或个人用词偏好而提出修改。` +
     `只返回完整 JSON：` +
     `{"schemaVersion":1,"issues":[{"ruleId":"...","originalText":"...","suggestedText":"...","explanation":"..."}]}。` +
+    `issues 中的修改建议和核实提醒合计最多 ${MAX_ISSUES} 条。问题较多时优先列出明确的错误，避免重复列出同一处问题。` +
     `ruleId 只能取：${allowed}。不要使用 synthetic-mock。错漏字/语病用 typo-correction，赘余用 redundant-word，其他问题选择相应类别。` +
     `originalText 必须逐字摘自正文，保留全角/半角、空格、标点和换行，并包含足够的相邻文字以定位；不使用省略号代替原文，不只摘录空白。` +
     `suggestedText 给出这一片段的建议改法，保留未修改的上下文；每个片段最多2048字。explanation 说明问题和修改理由。` +

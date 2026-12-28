@@ -13,7 +13,7 @@
  *   when the top-level origin is the OA top (or unknown), and re-announces on
  *   a fast-then-slow schedule instead of a fixed 250 ms forever.
  * - `shouldAcceptAck`: a child accepts a `frame-ack` only when it comes from
- *   `window.top`, from an approved origin, and names this frame's own
+ *   `window.top`, from the OA origin, and names this frame's own
  *   instance id.
  * - `handleChildReadRequest`: binds each `frame-read-request` to the exact
  *   origin captured from that event (`responseOrigin`). The capacity failure
@@ -29,7 +29,6 @@ import {
   OA_TOP_ORIGIN,
   createFrameReadResultFail,
   createFrameReadResultOk,
-  isApprovedOrigin,
   type FrameReadRequest,
   type FrameReadResult,
   type WpsReadErrorCode,
@@ -116,11 +115,11 @@ export interface AcceptAckParams {
 
 /**
  * Child-side: a child accepts a `frame-ack` only when it originates from
- * `window.top`, from an approved origin, and names this frame's own instance.
+ * `window.top`, from the OA origin, and names this frame's own instance.
  */
 export function shouldAcceptAck(params: AcceptAckParams): boolean {
   if (!params.eventSourceIsTop) return false;
-  if (!isApprovedOrigin(params.eventOrigin)) return false;
+  if (params.eventOrigin !== OA_TOP_ORIGIN) return false;
   return params.ackFrameInstanceId === params.ownFrameInstanceId;
 }
 
